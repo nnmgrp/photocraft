@@ -1444,28 +1444,70 @@ fn surface_luma(surface: &Surface, x: i32, y: i32) -> f32 {
 }
 
 /// Exact full-resolution bright bbox inside `area` (used to undo the <=256-cell downsampling).
-fn refine_bright_bbox(surface: &Surface, area: Rect) -> Option<Rect> {
+/// A flood starts from a cell of the opened body and grows over bright pixels inside `area`, so
+/// boundary pixels that min-pooling marked dark still count, while the white page behind a thin
+/// closed outline stays in another component and never joins the balloon.
+#[allow(clippy::too_many_arguments)]
+fn refine_bright_bbox(surface: &Surface, area: Rect, body: &[u8], gw: usize, gh: usize, window: Rect, w: usize, h: usize) -> Option<Rect> {
     if area.is_empty() {
         return None;
     }
     let channels = surface.channels();
     let mut sample = vec![0.0f32; channels.max(1)];
-    let (mut x0, mut y0, mut x1, mut y1) = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
-    for y in area.y0..area.y1 {
-        for x in area.x0..area.x1 {
-            surface.read_pixel(x, y, &mut sample);
-            let luma = match sample.as_slice() {
-                [r, g, b, ..] => 0.299 * r + 0.587 * g + 0.114 * b,
-                [value, ..] => *value,
-                [] => 0.0,
-            };
-            if luma >= BUBBLE_FILL_LUMA {
-                x0 = x0.min(x);
-                y0 = y0.min(y);
-                x1 = x1.max(x + 1);
-                y1 = y1.max(y + 1);
+    let luma_at = |sample: &mut [f32], x: i32, y: i32| {
+        surface.read_pixel(x, y, sample);
+        match &sample[..] {
+            [r, g, b, ..] => 0.299 * r + 0.587 * g + 0.114 * b,
+            [value, ..] => *value,
+            [] => 0.0,
+        }
+    };
+    // Seed: the opened-body cell nearest the middle of the refined area. Its centre is bright by
+    // construction (a min-pooled bright cell has no dark pixel).
+    let (cx, cy) = (area.x0 + area.width() as i32 / 2, area.y0 + area.height() as i32 / 2);
+    let mut seed: Option<(i32, i32, i64)> = None;
+    for gy in 0..gh {
+        for gx in 0..gw {
+            if body.get(gy * gw + gx).copied().unwrap_or(0) == 0 {
+                continue;
+            }
+            let px = window.x0 + ((gx as i64 * w as i64 + w as i64 / 2) / gw as i64) as i32;
+            let py = window.y0 + ((gy as i64 * h as i64 + h as i64 / 2) / gh as i64) as i32;
+            if !area.contains(px, py) {
+                continue;
+            }
+            let d = i64::from(px - cx).pow(2) + i64::from(py - cy).pow(2);
+            if seed.is_none_or(|(_, _, best)| d < best) {
+                seed = Some((px, py, d));
             }
         }
+    }
+    let (seed_x, seed_y, _) = seed?;
+    let aw = area.width() as usize;
+    let ah = area.height() as usize;
+    let mut visited = vec![false; aw * ah];
+    let mut stack = vec![(seed_x, seed_y)];
+    let (mut x0, mut y0, mut x1, mut y1) = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
+    while let Some((x, y)) = stack.pop() {
+        if !area.contains(x, y) {
+            continue;
+        }
+        let idx = (y - area.y0) as usize * aw + (x - area.x0) as usize;
+        if visited[idx] {
+            continue;
+        }
+        visited[idx] = true;
+        if luma_at(&mut sample, x, y) < BUBBLE_FILL_LUMA {
+            continue;
+        }
+        x0 = x0.min(x);
+        y0 = y0.min(y);
+        x1 = x1.max(x + 1);
+        y1 = y1.max(y + 1);
+        stack.push((x - 1, y));
+        stack.push((x + 1, y));
+        stack.push((x, y - 1));
+        stack.push((x, y + 1));
     }
     if x1 <= x0 || y1 <= y0 {
         None
@@ -1585,7 +1627,7 @@ pub fn detect_speech_bubble_bounds_in_surface(surface: &Surface, anchor_x: i32, 
             mask[i] = 1;
         }
     }
-    let (_, bbox) = open_bubble_body_mask(&mask, gw, gh)?;
+    let (body, bbox) = open_bubble_body_mask(&mask, gw, gh)?;
     let cell = ((w as f32 / gw as f32).ceil() as i32).max(1);
     let coarse = Rect::new(
         window.x0 + (bbox[0] as i64 * w as i64 / gw as i64) as i32,
@@ -1594,7 +1636,7 @@ pub fn detect_speech_bubble_bounds_in_surface(surface: &Surface, anchor_x: i32, 
         window.y0 + ((bbox[3] as i64 * h as i64 + gh as i64 - 1) / gh as i64) as i32,
     );
     let area = Rect::new(coarse.x0 - cell, coarse.y0 - cell, coarse.x1 + cell, coarse.y1 + cell).intersect(&window);
-    let refined = refine_bright_bbox(surface, area)?;
+    let refined = refine_bright_bbox(surface, area, &body, gw, gh, window, w, h)?;
     let width = refined.width();
     let height = refined.height();
     if width >= 20 && height >= 20 && width <= 2400 && height <= 2400 {
@@ -3890,5 +3932,38 @@ mod tests {
             "profile rows leaked into the tail: {:?}",
             profile.iter().filter(|(y, _, _)| *y > 1560).collect::<Vec<_>>()
         );
+    }
+
+    /// A white balloon with a thin black outline on a white page must not grow onto the page
+    /// behind the outline (the fallback growth is clipped back through the opened body mask), and
+    /// its long tail must stay outside the detected body.
+    #[test]
+    fn detect_speech_bubble_bounds_keeps_thin_outline_on_white_page() {
+        let (w, h) = (1200usize, 900usize);
+        let (cx, cy, rx, ry) = (600.0f32, 450.0f32, 300.0f32, 180.0f32);
+        let mut pixels = vec![1.0f32; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let dx = (x as f32 - cx) / rx;
+                let dy = (y as f32 - cy) / ry;
+                let q = dx * dx + dy * dy;
+                let grad = 2.0 * ((dx / rx).powi(2) + (dy / ry).powi(2)).sqrt();
+                let distance = (q - 1.0).abs() / grad.max(1e-6);
+                let on_tail = (630..860).contains(&y) && (x as f32 - cx).abs() <= ((y as f32 - 630.0) * 0.3).max(1.0);
+                if distance <= 2.5 || on_tail {
+                    let i = (y * w + x) * 4;
+                    pixels[i..i + 4].copy_from_slice(&[0.0, 0.0, 0.0, 1.0]);
+                }
+            }
+        }
+        let mut surface = Surface::new(photocraft_color::PixelFormat::RGBA32F);
+        surface.write_region(Rect::new(0, 0, w as i32, h as i32), &pixels);
+
+        let body = detect_speech_bubble_bounds_in_surface(&surface, cx as i32, cy as i32, 600).expect("the outlined balloon is closed");
+        assert!(body.width() > 500 && body.height() > 300, "the balloon body is found: {body:?}");
+        assert!(body.x0 >= 600 - 300, "the white page left of the outline is not part of the body: {body:?}");
+        assert!(body.x1 <= 600 + 300, "the white page right of the outline is not part of the body: {body:?}");
+        assert!(body.y0 >= 450 - 180, "the white page above the outline is not part of the body: {body:?}");
+        assert!(body.y1 <= 450 + 180, "the tail stays out of the body: {body:?}");
     }
 }

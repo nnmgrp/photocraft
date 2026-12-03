@@ -2829,7 +2829,8 @@ mod native {
         if rect.is_empty() {
             return None;
         }
-        let mut surface = Surface::new(PixelFormat::RGBA32F);
+        // A coverage mask only needs one channel: GRAY8 keeps a full-page contour mask cheap.
+        let mut surface = Surface::new(PixelFormat::GRAY8);
         for y in rect.y0..rect.y1 {
             let sample_y = f64::from(y) + 0.5;
             let mut crossings: Vec<f64> = Vec::new();
@@ -2855,7 +2856,7 @@ mod native {
                 let row = photocraft_geom::Rect::new(pair[0].floor() as i32, y, pair[1].ceil() as i32, y + 1);
                 let row = row.intersect(&rect);
                 if !row.is_empty() {
-                    surface.fill_rect(row, &[1.0, 1.0, 1.0, 1.0]);
+                    surface.fill_rect(row, &[1.0]);
                 }
             }
         }
@@ -2899,6 +2900,15 @@ mod native {
         let id = st.active_layer?;
         let layer = st.doc.layer(id)?;
         (layer.visible && matches!(layer.content, LayerContent::Text(_))).then_some(id)
+    }
+
+    /// The balloon a `linked_chamber_for_text`/`balloon_at_point` target belongs to is dark.
+    fn linked_target_is_dark(app: &PhotocraftApp, linked: Option<(LayerId, u32, BalloonTextFitMode)>) -> bool {
+        let Some((blid, bid, _)) = linked else { return false };
+        let Some(st) = app.session.active() else { return false };
+        let Some(layer) = st.doc.layer(blid) else { return false };
+        let LayerContent::Shape(sh) = &layer.content else { return false };
+        balloon_of(st, blid, bid).is_some() && vector_balloon_is_dark(sh)
     }
 
     /// The chamber linked to `text_id`, if any, with the mode its text is fitted in.
@@ -3796,21 +3806,32 @@ mod native {
             let [cx, cy] = center?;
             balloon_at_point(app, cx, cy).map(|hit| (hit.layer_id, hit.balloon_id, hit.text_fit_mode))
         });
-        let (selection_box, fit_surface) = match linked {
-            Some((blid, bid, mode)) => {
-                let target = app.session.active().and_then(|st| balloon_of(st, blid, bid)).cloned().map(|b| match mode {
-                    BalloonTextFitMode::Contour => match synthetic_contour_selection(&b) {
-                        Some((surface, r)) => (surface, [r.x0 as f64, r.y0 as f64, r.width() as f64, r.height() as f64]),
-                        None => (synthetic_bubble_selection(rect_from_xywh_f64(balloon_fit_target(&b)), balloon_body_is_rect(&b)), balloon_fit_target(&b)),
-                    },
-                    _ => (synthetic_bubble_selection(rect_from_xywh_f64(balloon_fit_target(&b)), balloon_body_is_rect(&b)), balloon_fit_target(&b)),
-                });
-                match target {
-                    Some((surface, rect)) => (Some([rect[0] as f32, rect[1] as f32, rect[2] as f32, rect[3] as f32]), Some(surface)),
-                    None => (None, None),
+        // A `Box` keeps its own document frame while the Type tool edits it: TypeR replaces the
+        // text, it must not re-target the layer to the balloon's safe rect (which would shift a
+        // box at x=300 y=400) nor shrink the layer's 150 pt type to the preset's small size.
+        let has_box = box_rect.is_some();
+        let (frame_box, fit_box, fit_surface) = if let Some(box_rect) = box_rect {
+            (Some(box_rect), None, None)
+        } else {
+            match linked {
+                Some((blid, bid, mode)) => {
+                    let target = app.session.active().and_then(|st| balloon_of(st, blid, bid)).cloned().map(|b| match mode {
+                        BalloonTextFitMode::Contour => match synthetic_contour_selection(&b) {
+                            Some((surface, r)) => (surface, [r.x0 as f64, r.y0 as f64, r.width() as f64, r.height() as f64]),
+                            None => (synthetic_bubble_selection(rect_from_xywh_f64(balloon_fit_target(&b)), balloon_body_is_rect(&b)), balloon_fit_target(&b)),
+                        },
+                        _ => (synthetic_bubble_selection(rect_from_xywh_f64(balloon_fit_target(&b)), balloon_body_is_rect(&b)), balloon_fit_target(&b)),
+                    });
+                    match target {
+                        Some((surface, rect)) => {
+                            let rect = [rect[0] as f32, rect[1] as f32, rect[2] as f32, rect[3] as f32];
+                            (Some(rect), Some(rect), Some(surface))
+                        }
+                        None => (None, None, None),
+                    }
                 }
+                None => (None, None, None),
             }
-            None => (box_rect, None),
         };
         let (doc_dpi, doc_bounds) = match app.session.active() {
             Some(st) => (st.doc.resolution_dpi, st.doc.bounds()),
@@ -3833,7 +3854,7 @@ mod native {
             raw_text: &plain_text,
             preset: &preset,
             fit_surface: fit_surface.as_ref(),
-            selection_box,
+            selection_box: fit_box,
             doc_bounds,
             doc_dpi,
             line_spacing_sync,
@@ -3846,7 +3867,7 @@ mod native {
         let final_len = final_text.chars().count();
         let markup_runs = script_markup_run_params(&final_text, &markup_words);
         let invert = app.manga.ui.balloon_ui.auto_contrast
-            && linked_balloon_is_dark(app, LayerId(ed.layer))
+            && (linked_balloon_is_dark(app, LayerId(ed.layer)) || linked_target_is_dark(app, linked))
             && typesetter_text_is_dark(action.preset.text_color);
         let hex_color = if invert {
             "#ffffffff".to_string()
@@ -3861,7 +3882,7 @@ mod native {
             "replace": { "start": 0, "end": char_count, "text": final_text },
             "coalesce": ed.session.clone(),
         });
-        if let Some([bx, by, bw, bh]) = selection_box {
+        if let Some([bx, by, bw, bh]) = frame_box {
             edit["box"] = json!([bx, by, bw, bh]);
         }
         if !markup_runs.is_empty() {
@@ -3875,12 +3896,13 @@ mod native {
         style["size"] = json!(font_size);
         style["leading"] = json!(leading);
         style["coalesce"] = json!(ed.session.clone());
-        if selection_box.is_some() {
+        if frame_box.is_some() {
             style["verticalAlign"] = json!("center");
         }
         let _ = app.run("type.setStyle", style);
         apply_chamber_runs_and_stroke(app, ed.layer, &[], &action.preset, invert, Some(ed.session.as_str()));
-        if let Some((blid, bid, BalloonTextFitMode::Contour)) = linked
+        if !has_box
+            && let Some((blid, bid, BalloonTextFitMode::Contour)) = linked
             && let Some(path) = balloon_text_area_path(app, blid, bid)
         {
             let _ = app.run("type.fillPath", json!({ "layer": ed.layer, "path": path, "coalesce": ed.session.clone() }));
@@ -3954,13 +3976,16 @@ mod native {
                     .collect()
             };
             let rect_box = |r: photocraft_geom::Rect| [r.x0 as f32, r.y0 as f32, r.width() as f32, r.height() as f32];
-            let sel_box = selection
-                .as_ref()
-                .and_then(|sel| {
+            // The chamber rect (already trimmed through the opened bubble body) wins over the raw
+            // selection bounds: a long tail must not stretch the lettering box to its tip. The
+            // selection bounds stay as the fallback for a selection without chambers.
+            let ordered_box = box_target.then(|| ordered.first().map(|c| rect_box(c.rect))).flatten();
+            let sel_box = ordered_box.or_else(|| {
+                selection.as_ref().and_then(|sel| {
                     let b = sel.content_bounds();
                     (!b.is_empty()).then(|| rect_box(b))
                 })
-                .or_else(|| box_target.then(|| ordered.first().map(|c| rect_box(c.rect))).flatten());
+            });
             let fit_surface = selection
                 .clone()
                 .or_else(|| box_target.then(|| ordered.first().and_then(|c| fit_surface_for_chamber(st, c))).flatten());
@@ -5049,6 +5074,106 @@ mod native {
             assert!(size_72 < 300.0 && size_600 < 300.0, "both sizes shrink to the narrow box: {size_72} / {size_600}");
             assert!(size_600 < size_72, "600 dpi fits a smaller pt size: {size_600} vs {size_72}");
             assert!(size_72 / size_600 > 7.0, "the pt/px conversion is applied: {size_72} / {size_600}");
+        }
+
+        /// A raster selection that includes a long tail must not stretch the lettering box to the
+        /// tail tip: the trimmed chamber rect wins over the raw selection bounds.
+        #[test]
+        fn typesetter_box_stays_in_body_when_selection_has_a_tail() {
+            let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), Services::default());
+            app.background_jobs = false;
+            app.run("file.new", json!({ "name": "TailSel", "width": 800, "height": 800 })).unwrap();
+            let (w, h) = (800usize, 800usize);
+            let mut coverage = vec![0.0f32; w * h];
+            for y in 0..h {
+                for x in 0..w {
+                    let dx = (x as f32 - 400.0) / 180.0;
+                    let dy = (y as f32 - 260.0) / 110.0;
+                    let mut on = dx * dx + dy * dy <= 1.0;
+                    if (360..760).contains(&y) {
+                        let half = 30.0 - (y as f32 - 360.0) * 0.06;
+                        on |= (x as f32 - 400.0).abs() <= half.max(2.0);
+                    }
+                    if on {
+                        coverage[y * w + x] = 1.0;
+                    }
+                }
+            }
+            let mut selection = Surface::new(PixelFormat::GRAY8);
+            selection.write_region(photocraft_geom::Rect::new(0, 0, 800, 800), &coverage);
+            app.session
+                .edit("select", |doc, _| {
+                    doc.selection = Some(selection);
+                    Ok(())
+                })
+                .unwrap();
+
+            let preset = TextStylePreset { all_caps: false, font_size: 14.0, ..TextStylePreset::default() };
+            handle_typesetter_action(&mut app, TypesetterAction { text: "Tail body".to_string(), preset });
+
+            let (_, t) = newest_text_layer(&app);
+            let (w_box, h_box) = match &t.shape {
+                photocraft_doc::text::TextShape::Box { width, height, .. } => (f32::from(*width), f32::from(*height)),
+                other => panic!("a selection target creates box text, got {other:?}"),
+            };
+            let bottom = t.transform.m[5] + f64::from(h_box);
+            assert!(
+                bottom <= 390.0,
+                "the lettering box stays in the bubble body, not at the 760 px tail tip: bottom {bottom}, box {w_box}x{h_box}"
+            );
+            assert!(t.transform.m[5] >= 140.0, "the box starts inside the body: {}", t.transform.m[5]);
+        }
+
+        /// A Box layer keeps its document frame and its 150 pt size when TypeR replaces the text
+        /// in an active Text tool session, even inside a balloon and with a shifted transform.
+        #[test]
+        fn typesetter_text_edit_box_keeps_frame_and_size_inside_balloon() {
+            let mut app = new_balloon_app();
+            app.background_jobs = false;
+            let created_balloon = app.run("shape.balloon.create", json!({ "balloon": ellipse_balloon(21, [280.0, 380.0, 300.0, 220.0]) })).unwrap();
+            let balloon_id = created_balloon["layer"].as_u64().unwrap();
+            let created = app.run("type.create", json!({ "text": "Lorem", "size": 150.0, "box": [300.0, 400.0, 180.0, 120.0] })).unwrap();
+            let text_id = created["layer"].as_u64().unwrap();
+            let doc_id = app.session.active().unwrap().doc.id.0;
+            app.ui.text_edit = Some(crate::state::TextEdit {
+                layer: text_id,
+                document: Some(doc_id),
+                caret: 5,
+                anchor: 0,
+                session: "box-frame".into(),
+                created: false,
+                mask: false,
+                dragging: false,
+                resize: None,
+                preedit: None,
+            });
+
+            let preset = TextStylePreset { all_caps: false, font_size: 14.0, ..TextStylePreset::default() };
+            handle_typesetter_action(&mut app, TypesetterAction { text: "Hi".to_string(), preset });
+
+            let st = app.session.active().unwrap();
+            let LayerContent::Text(t) = &st.doc.layer(LayerId(text_id)).unwrap().content else { panic!("expected text") };
+            assert_eq!(t.text, "Hi");
+            let photocraft_doc::text::TextShape::Box { width, height, .. } = &t.shape else {
+                panic!("the box stays paragraph text, got {:?}", t.shape)
+            };
+            assert!((*width - 180.0).abs() < 0.5 && (*height - 120.0).abs() < 0.5, "the box keeps its frame: {width}x{height}");
+            assert!((t.transform.m[4] - 300.0).abs() < 0.5, "box x stays at 300, got {}", t.transform.m[4]);
+            assert!((t.transform.m[5] - 400.0).abs() < 0.5, "box y stays at 400, got {}", t.transform.m[5]);
+            assert!(
+                (t.runs[0].style.size_pt - 150.0).abs() < 0.5,
+                "the layer's 150 pt size is preserved, got {}",
+                t.runs[0].style.size_pt
+            );
+            // The box is inside the balloon but deliberately not relinked: `shape.balloon.update`
+            // would refit it to the safe rect and move the frame this fix preserves.
+            let layer = st.doc.layer(LayerId(text_id)).unwrap();
+            let center = text_layer_center(layer).expect("box centre");
+            assert!(
+                balloon_at_point(&app, center[0], center[1]).is_some_and(|hit| hit.layer_id == LayerId(balloon_id)),
+                "the box still sits inside the balloon at {balloon_id}"
+            );
+            assert!(linked_chamber_for_text(&app, LayerId(text_id)).is_none(), "TypeR must not relink and move the box");
         }
     }
 }

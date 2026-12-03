@@ -11,7 +11,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use photocraft_algo::{PatternType, SatelliteLayout, ScreentoneBackend, ScreentoneMode, ScreentoneSpec};
+use photocraft_algo::{DotShape, PatternType, SatelliteLayout, ScreentoneBackend, ScreentoneMode, ScreentoneSpec};
 
 use crate::theme::Tokens;
 
@@ -256,14 +256,20 @@ fn draw_core_grid(ui: &mut egui::Ui, st: &mut ScreentoneUi, t: Tokens) {
         ui.end_row();
 
         row(ui, t, &crate::i18n::param_label("dotShape"));
-        let mut cur = id_of(&st.spec.dot_shape);
-        let labels: Vec<String> = SHAPES.iter().map(|s| crate::i18n::source_label(s)).collect();
-        let opts: Vec<(String, &str)> = SHAPES.iter().map(|s| s.to_string()).zip(labels.iter().map(String::as_str)).collect();
-        if crate::widgets::dropdown(ui, "screentone-shape", &mut cur, &opts, 176.0)
-            && let Some(s) = from_id(&cur)
-        {
-            st.spec.dot_shape = s;
-        }
+        ui.horizontal(|ui| {
+            let mut cur = id_of(&st.spec.dot_shape);
+            let labels: Vec<String> = SHAPES.iter().map(|s| crate::i18n::source_label(s)).collect();
+            let opts: Vec<(String, &str)> = SHAPES.iter().map(|s| s.to_string()).zip(labels.iter().map(String::as_str)).collect();
+            if crate::widgets::dropdown(ui, "screentone-shape", &mut cur, &opts, 110.0)
+                && let Some(s) = from_id(&cur)
+            {
+                st.spec.dot_shape = s;
+            }
+            let is_eucl = st.spec.pattern_type == PatternType::Dots && st.spec.dot_shape == DotShape::Euclidean;
+            if ui.selectable_label(is_eucl, tl!("Euclidean")).clicked() {
+                crate::comic_canvas_capsule::toggle_euclidean_dot_shape(&mut st.spec);
+            }
+        });
         ui.end_row();
 
         row(ui, t, tl!("Auto dot size"));

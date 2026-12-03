@@ -145,9 +145,38 @@ fn gpu() -> Option<Gpu> {
 /// The returned guard holds [`GPU_LOCK`] until the device is dropped.
 fn any_device() -> Option<(wgpu::Adapter, wgpu::Device, wgpu::Queue, std::sync::MutexGuard<'static, ()>)> {
     let lock = GPU_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let adapter = pollster::block_on(crate::instance().request_adapter(&wgpu::RequestAdapterOptions::default())).ok()?;
-    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).ok()?;
+    let required = std::env::var_os("WGPU_BACKEND").is_some();
+    let adapter = match pollster::block_on(crate::instance().request_adapter(&wgpu::RequestAdapterOptions::default())) {
+        Ok(a) => a,
+        Err(e) => {
+            assert!(!required, "WGPU_BACKEND is set but has no adapter: {e}");
+            eprintln!("skipping GPU device tests: no adapter ({e})");
+            return None;
+        }
+    };
+    let (device, queue) = match pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())) {
+        Ok(d) => d,
+        Err(e) => {
+            assert!(!required, "WGPU_BACKEND is set but {} has no device: {e}", adapter.get_info().name);
+            eprintln!("skipping GPU device tests: no device ({e})");
+            return None;
+        }
+    };
     Some((adapter, device, queue, lock))
+}
+
+/// The compositor's WGSL modules must build on the device: a rejected module (a reserved WGSL
+/// keyword, a broken pipeline) makes the app silently fall back to CPU rendering, so every
+/// pipeline is built here explicitly and any wgpu validation error fails the test (with
+/// `WGPU_BACKEND` set, `any_device` fails instead of skipping).
+#[test]
+fn compositor_shader_compiles_without_wgsl_errors() {
+    let Some((_adapter, device, _queue, _lock)) = any_device() else { return };
+    let health = photocraft_gpu::DeviceHealth::watch(&device);
+    let comp = Compositor::try_new_with_format(&device, wgpu::TextureFormat::Rgba32Float);
+    assert!(comp.is_ok(), "Compositor failed to build: {:?}", comp.err());
+    assert_eq!(health.errors(), 0, "wgpu validation errors during compositor build: {:?}", health.fault());
+    assert!(health.fault().is_none(), "device fault during compositor build: {:?}", health.fault());
 }
 
 /// Deterministic pseudo-random values in 0..1.
@@ -4140,4 +4169,79 @@ fn screentone_block_c_gpu_cpu_parity() {
 
     assert_eq!(health.errors(), 0, "Block C GPU parity must produce 0 wgpu errors: {:?}", health.fault());
     assert!(health.fault().is_none(), "Block C GPU parity must produce no device fault: {:?}", health.fault());
+}
+
+/// A `Shading` screentone reads the luminance of the pixels below it. On GPU that backdrop rides
+/// `pass.a`: the plain path feeds it since Block C, and the clipped (`atop_any`) and effect
+/// (`effects`) paths must feed it too instead of letting `fs_screentone` read the 1x1 stub.
+#[test]
+fn screentone_clipped_and_effects_shading_parity() {
+    use photocraft_doc::{DotShape, PatternType, ScreentoneBackend, ScreentoneLayer, ScreentoneMode, ScreentoneSpec};
+
+    let Some(mut g) = gpu() else { return };
+    let health = photocraft_gpu::DeviceHealth::watch(&g.device);
+    let bounds = Rect::from_xywh(0, 0, 96, 64);
+
+    let base = || {
+        let mut l = Layer::raster("base", PixelFormat::RGBA8);
+        let mut px = vec![0.0f32; (bounds.width() * bounds.height() * 4) as usize];
+        for y in 0..bounds.height() {
+            for x in 0..bounds.width() {
+                let i = ((y * bounds.width() + x) * 4) as usize;
+                let v = x as f32 / (bounds.width() - 1) as f32;
+                px[i] = 0.15 + 0.7 * v;
+                px[i + 1] = 0.2 + 0.5 * (1.0 - v);
+                px[i + 2] = 0.85 - 0.6 * v;
+                px[i + 3] = 1.0;
+            }
+        }
+        l.surface_mut().unwrap().write_region(bounds, &px);
+        l
+    };
+
+    let shade_spec = || ScreentoneSpec {
+        pattern_type: PatternType::Dots,
+        dot_shape: DotShape::Circle,
+        spacing_x: 10.0,
+        spacing_y: 10.0,
+        dot_size: 4.0,
+        smoothness: 0.5,
+        mode: ScreentoneMode::Shading,
+        use_source_luminance: true,
+        backend: ScreentoneBackend::Gpu,
+        ..Default::default()
+    };
+
+    // 1. Clipped to a coloured raster base: `atop_any` must hand the base to the shader. The CPU
+    // reference for clipped layers reads the baked surface (`composite_atop_any` → `render_content`,
+    // which live-evaluates without a backdrop), so the sheet is baked from the same base first.
+    {
+        let mut d = Document::new("clipped_shading", Size::new(96, 64), ColorMode::Rgb, SampleType::U8);
+        let base = base();
+        let origin = (48.0, 32.0);
+        let spec = shade_spec();
+        let mut surface = base.surface().unwrap().clone();
+        let _ = photocraft_algo::comic_screentone::render_screentone_to_surface(&mut surface, bounds, &spec, origin);
+        d.layers.push(base);
+        let mut l = Layer::new("tone", LayerContent::Screentone(ScreentoneLayer::new(spec, origin, surface)));
+        l.clipped = true;
+        d.layers.push(l);
+        check(&mut g, &d, "Shading screentone clipped to a raster base");
+    }
+
+    // 2. With a DropShadow: the effects path must hand the backdrop to the shader as well.
+    {
+        let mut d = base_doc(96, 64);
+        let origin = (48.0, 32.0);
+        let spec = shade_spec();
+        let mut surface = d.layers[0].surface().unwrap().clone();
+        let _ = photocraft_algo::comic_screentone::render_screentone_to_surface(&mut surface, bounds, &spec, origin);
+        let mut l = Layer::new("tone_fx", LayerContent::Screentone(ScreentoneLayer::new(spec, origin, surface)));
+        l.effects.items.push(Effect::DropShadow(shadow(BlendMode::Multiply, 0.75, 120.0, 6.0, 8.0, 0.0)));
+        d.layers.push(l);
+        check(&mut g, &d, "Shading screentone with DropShadow");
+    }
+
+    assert_eq!(health.errors(), 0, "clipped/effects shading parity must produce 0 wgpu errors: {:?}", health.fault());
+    assert!(health.fault().is_none(), "clipped/effects shading parity must produce no device fault: {:?}", health.fault());
 }

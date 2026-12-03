@@ -18,7 +18,7 @@
 use egui::{Color32, CornerRadius, DragValue, Frame, Id, Margin, Order, Pos2, Rect, RichText, Sense, Stroke, Ui, pos2, vec2};
 use photocraft_doc::sfx::{SfxData, SfxFreeTransform};
 use photocraft_doc::vector::BalloonTextFitMode;
-use photocraft_doc::{Document, LayerContent, LayerId};
+use photocraft_doc::{Document, DotShape, LayerContent, LayerId, PatternType, ScreentoneSpec};
 use photocraft_geom::Rect as DocRect;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -373,16 +373,41 @@ fn draw_selection_actions(ui: &mut Ui, out: &mut CapsuleOutput) {
     }
 }
 
+/// Flips a tone between the Euclidean (CSP) dot shape and the plain circle. Turning Euclidean on
+/// also switches the pattern to dots, since the dot shape only applies to `PatternType::Dots`.
+pub(crate) fn toggle_euclidean_dot_shape(spec: &mut ScreentoneSpec) {
+    if spec.pattern_type == PatternType::Dots && spec.dot_shape == DotShape::Euclidean {
+        spec.dot_shape = DotShape::Circle;
+    } else {
+        spec.pattern_type = PatternType::Dots;
+        spec.dot_shape = DotShape::Euclidean;
+    }
+}
+
 /// Screentone-layer controls: quick tone edits, Sync, full panel, Freeze and selection actions.
 fn draw_screentone(ui: &mut Ui, screentone: &mut ScreentoneUi, view: &CapsuleView<'_>, out: &mut CapsuleOutput) {
     ui.label(RichText::new(tl!("Tone")).strong().color(Color32::from_rgb(100, 200, 255)));
     let mut changed = false;
-    let lpi_label = ui.label(tl!("LPI:"));
-    changed |= ui.add(DragValue::new(&mut screentone.spec.spacing_x).speed(0.2).range(2.0..=64.0)).labelled_by(lpi_label.id).changed();
+    let spacing_label = ui.label(format!("{}:", tl!("Spacing X")));
+    changed |= ui
+        .add(
+            DragValue::new(&mut screentone.spec.spacing_x)
+                .speed(0.25)
+                .range(1.0..=2000.0)
+                .clamp_existing_to_range(false)
+                .suffix("px"),
+        )
+        .labelled_by(spacing_label.id)
+        .changed();
     let angle_label = ui.label(tl!("Angle:"));
     let angle = ui.add(DragValue::new(&mut screentone.spec.angle).speed(1.0).suffix("°")).labelled_by(angle_label.id);
     if angle.changed() {
         screentone.spec.angle = screentone.spec.angle.rem_euclid(360.0);
+        changed = true;
+    }
+    let is_eucl = screentone.spec.pattern_type == PatternType::Dots && screentone.spec.dot_shape == DotShape::Euclidean;
+    if ui.selectable_label(is_eucl, tl!("Euclidean")).clicked() {
+        toggle_euclidean_dot_shape(&mut screentone.spec);
         changed = true;
     }
     changed |= ui.checkbox(&mut screentone.spec.preserve_lines, tl!("LineArt")).changed();
@@ -706,5 +731,34 @@ mod tests {
             let _ = show(ui.ctx(), &mut state, &mut tone, &sfx_view, &mut callbacks);
         });
         out.textures_delta.clear();
+    }
+
+    #[test]
+    fn capsule_spacing_keeps_values_above_64px() {
+        let ctx = Context::default();
+        let mut tone = ScreentoneUi::default();
+        tone.spec.spacing_x = 120.0;
+        let view = sample_view(true, "move", Some(tone_target()));
+        let mut out = CapsuleOutput::default();
+        let mut full = ctx.run_ui(Default::default(), |ui| {
+            super::draw_screentone(ui, &mut tone, &view, &mut out);
+        });
+        full.textures_delta.clear();
+        assert_eq!(tone.spec.spacing_x, 120.0);
+    }
+
+    #[test]
+    fn euclidean_toggle_sets_dots_and_restores_circle() {
+        let mut spec = photocraft_doc::ScreentoneSpec {
+            pattern_type: photocraft_doc::PatternType::Lines,
+            dot_shape: photocraft_doc::DotShape::Square,
+            ..Default::default()
+        };
+        super::toggle_euclidean_dot_shape(&mut spec);
+        assert_eq!(spec.pattern_type, photocraft_doc::PatternType::Dots);
+        assert_eq!(spec.dot_shape, photocraft_doc::DotShape::Euclidean);
+        super::toggle_euclidean_dot_shape(&mut spec);
+        assert_eq!(spec.pattern_type, photocraft_doc::PatternType::Dots);
+        assert_eq!(spec.dot_shape, photocraft_doc::DotShape::Circle);
     }
 }

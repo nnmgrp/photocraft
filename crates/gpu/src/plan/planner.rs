@@ -562,20 +562,7 @@ impl<'a> Planner<'a> {
             p
         } else {
             let start = self.passes.len();
-            let mut content = self.content(layer)?;
-            if let LayerContent::Screentone(tone) = &layer.content
-                && tone.spec.mode == ScreentoneMode::Shading
-                && tone.spec.use_source_luminance
-            {
-                let retained = self.retain(backdrop);
-                if let Some(pass) = self.passes.get_mut(start)
-                    && pass.kernel == Kernel::Screentone
-                {
-                    pass.a = Some(retained);
-                } else {
-                    self.release(retained);
-                }
-            }
+            let mut content = self.content_with_screentone_backdrop(layer, Some(backdrop))?;
             for c in visible_clipped {
                 content = self.atop(c, content)?;
             }
@@ -697,6 +684,27 @@ impl<'a> Planner<'a> {
                 Ok(self.emit(p))
             }
         }
+    }
+
+    /// `content`, hooking the layer's source backdrop up as `pass.a` when a Shading screentone
+    /// reads the source luminance (compose::render_content keeps `legend.a` for the same case).
+    fn content_with_screentone_backdrop(
+        &mut self,
+        layer: &'a Layer,
+        source_slot: Option<Slot>,
+    ) -> Result<Slot, Unsupported> {
+        let start = self.passes.len();
+        let content = self.content(layer)?;
+        if let Some(src) = source_slot
+            && let LayerContent::Screentone(tone) = &layer.content
+            && tone.spec.mode == ScreentoneMode::Shading
+            && tone.spec.use_source_luminance
+            && self.passes.get(start).is_some_and(|pass| pass.kernel == Kernel::Screentone)
+        {
+            let retained = self.retain(src);
+            self.passes[start].a = Some(retained);
+        }
+        Ok(content)
     }
 
     /// The Content pass of a raster / text / shape / smart / fill layer.
@@ -844,7 +852,7 @@ impl<'a> Planner<'a> {
         if has_effects(layer) {
             return self.effects(layer, &[], base, true);
         }
-        let content = self.content(layer)?;
+        let content = self.content_with_screentone_backdrop(layer, Some(base))?;
         let mut p = Pass::new(Kernel::Atop, 0);
         p.a = Some(base);
         p.b = Some(content);
@@ -894,7 +902,7 @@ impl<'a> Planner<'a> {
                 let s = self.shape_part(layer, Role::Stroke, stroke);
                 (f, Some(s))
             }
-            None => (self.content(layer)?, None),
+            None => (self.content_with_screentone_backdrop(layer, Some(backdrop))?, None),
         };
         for p in self.passes.iter_mut().rev().take(if vstroke.is_some() { 2 } else { 1 }) {
             if !matches!(layer.content, LayerContent::Group(_)) {

@@ -2313,12 +2313,12 @@ fn st_eval_sand_noise(
     sand_aspect_x: f32,
     sand_aspect_y: f32,
     octaves_mix: f32,
-    target: f32,
+    target_cov: f32,
     smoothness: f32,
     seed: u32,
 ) -> f32 {
-    if (target <= 1e-5) { return 0.0; }
-    if (target >= 1.0 - 1e-5) { return 1.0; }
+    if (target_cov <= 1e-5) { return 0.0; }
+    if (target_cov >= 1.0 - 1e-5) { return 1.0; }
     let gx = max(spacing_x * 0.25 * clamp(sand_aspect_x, 0.1, 10.0), 0.5);
     let gy = max(spacing_y * 0.25 * clamp(sand_aspect_y, 0.1, 10.0), 0.5);
     let n1 = st_value_noise_2d(grid_x / gx, grid_y / gy, seed + 1901u);
@@ -2326,9 +2326,9 @@ fn st_eval_sand_noise(
     let mix_w = clamp(octaves_mix, 0.0, 1.0);
     let val = mix(n1, n2, mix_w);
     if (smoothness < 0.05) {
-        return select(0.0, 1.0, val <= target);
+        return select(0.0, 1.0, val <= target_cov);
     }
-    return clamp((target - val) / (0.12 * smoothness) + 0.5, 0.0, 1.0);
+    return clamp((target_cov - val) / (0.12 * smoothness) + 0.5, 0.0, 1.0);
 }
 
 // Tiled custom texture halftone via `pat_tex` (`eval_custom_texture` mirror).
@@ -2340,12 +2340,12 @@ fn st_eval_custom_texture(
     mod_size: f32,
     mod_aspect_x: f32,
     mod_aspect_y: f32,
-    target: f32,
+    target_cov: f32,
     smoothness: f32,
     pat_w: f32,
     pat_h: f32,
 ) -> f32 {
-    if (pat_w < 1.0 || pat_h < 1.0 || target <= 1e-5) {
+    if (pat_w < 1.0 || pat_h < 1.0 || target_cov <= 1e-5) {
         return 0.0;
     }
     let tex_scale = max((spacing_x / 16.0) * clamp(custom_tex_scale, 0.05, 20.0) * max(mod_size, 0.01), 0.05);
@@ -2358,7 +2358,7 @@ fn st_eval_custom_texture(
     let b = clamp(s.b + (1.0 - a), 0.0, 1.0);
     let luma = clamp(0.299 * r + 0.587 * g + 0.114 * b, 0.0, 1.0);
     let dark = 1.0 - luma;
-    let thresh = 1.0 - clamp(target, 0.0, 1.0) * 0.99;
+    let thresh = 1.0 - clamp(target_cov, 0.0, 1.0) * 0.99;
     if (smoothness < 0.05) {
         return select(0.0, 1.0, dark >= thresh);
     }
@@ -2783,17 +2783,17 @@ fn screentone_tone(d: vec2<i32>, loc: vec2<i32>) -> vec4<f32> {
                 );
             }
             case 13: { // PatternType::SandNoise
-                let target = clamp(ink * density * mod_size, 0.0, 1.0);
+                let target_cov = clamp(ink * density * mod_size, 0.0, 1.0);
                 cov = st_eval_sand_noise(
                     grid_x, grid_y, spacing_x, spacing_y,
-                    sand_aspect_x, sand_aspect_y, sand_octaves_mix, target, smoothness, seed,
+                    sand_aspect_x, sand_aspect_y, sand_octaves_mix, target_cov, smoothness, seed,
                 );
             }
             case 14: { // PatternType::CustomTexture
-                let target = clamp(ink * density, 0.0, 1.0);
+                let target_cov = clamp(ink * density, 0.0, 1.0);
                 cov = st_eval_custom_texture(
                     grid_x, grid_y, spacing_x, custom_tex_scale, mod_size,
-                    mod_aspect_x, mod_aspect_y, target, smoothness, pat_w, pat_h,
+                    mod_aspect_x, mod_aspect_y, target_cov, smoothness, pat_w, pat_h,
                 );
             }
         case 3: { // PatternType::Noise

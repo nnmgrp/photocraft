@@ -1042,6 +1042,139 @@ fn gpu_sugomi_v3_solid_hollow_modes_and_direct_max_inner_teeth() {
     assert!(health.fault().is_none(), "expected healthy device, got {:?}", health.fault());
 }
 
+#[test]
+fn gpu_v3_32_new_geometry_controls_render_healthy() {
+    let Some(mut g) = gpu() else { return };
+    let health = DeviceHealth::watch(&g.device);
+    g.renderer.set_health(health.clone());
+
+    let face = holed_square_contours(64.0, 64.0, 128.0);
+    let kado_quads = vec![vec![(56.0, 56.0), (200.0, 56.0), (200.0, 70.0), (56.0, 70.0)]];
+    let splatter = vec![vec![(30.0, 44.0), (40.0, 44.0), (40.0, 54.0), (30.0, 54.0)]];
+
+    for profile in [SfxShibufudeProfile::Kado, SfxShibufudeProfile::Maru] {
+        for bias in [0.0_f32, 70.0, 100.0] {
+            let mut data = SfxData { fill: SfxFillSource::None, ..SfxData::default() };
+            data.line_effect.style = SfxLineStyle::ShibufudeV3;
+            data.line_effect.line_width_px = 14.0;
+            data.line_effect.halo_width_px = 0.0;
+            data.line_effect.shibufude_profile = profile;
+            data.line_effect.shibufude_edge_mode = SfxV3EdgeMode::Rough;
+            data.line_effect.shibufude_knockout = false;
+            data.line_effect.shibufude_seed = 11;
+            data.line_effect.shibufude_inner_bias_pct = bias;
+            data.line_effect.shibufude_miter_limit = 4.2;
+            data.line_effect.shibufude_core_protect_pct = 150.0;
+            data.line_effect.line_grain_pct = 40.0;
+            data.validate();
+
+            let scene = SfxGpuScene {
+                data: &data,
+                full_bounds: Rect::from_xywh(16, 16, 224, 224),
+                glyph_em_px: 128.0,
+                face_contours: &face,
+                line_polygons: if profile == SfxShibufudeProfile::Kado { &kado_quads } else { &[] },
+                primary_shtack_polygons: &[],
+                secondary_shtack_polygons: &[],
+                effect_shtack_polygons: &[],
+                seg_contours: Vec::new(),
+                primary_dry_vector_cuts: &[],
+                effect_dry_vector_cuts: &[],
+                shibufude_splatter_polygons: &splatter,
+                sugomi_hole_polygons: &[],
+                sugomi_inner_teeth_polygons: &[],
+                sugomi_band_w_px: 0.0,
+                sugomi_hw_in_px: 0.0,
+                v3_body_ribbons: Vec::new(),
+                heavy_bite_polygons: &[],
+                heavy_tail_ribbons: Vec::new(),
+                heavy_slit_ribbons: Vec::new(),
+                v3_stroke_w_px: 0.0,
+                kakeami_w_scale: 1.0,
+                kakeami_grad_axis: [0.0, 1.0],
+                kakeami_grad_range: [0.0, 32.0],
+                kakeami_perp_range: [0.0, 32.0],
+            };
+            let surf = g
+                .renderer
+                .render_tiled_to_surface(&g.device, &g.queue, &scene, PixelFormat::RGBA8)
+                .unwrap_or_else(|e| panic!("Shibufude bias={bias}/{profile:?} failed: {}", e.0));
+            let bounds = surf.content_bounds();
+            assert!(!bounds.is_empty(), "Shibufude bias={bias}/{profile:?} empty");
+            assert!(
+                bounds.x1.saturating_sub(bounds.x0) <= 4096 && bounds.y1.saturating_sub(bounds.y0) <= 4096,
+                "exploding Shibufude bounds at bias={bias}/{profile:?}"
+            );
+        }
+    }
+
+    let outer_spiky = vec![vec![
+        (36.0, 36.0),
+        (128.0, 24.0),
+        (220.0, 36.0),
+        (232.0, 128.0),
+        (220.0, 220.0),
+        (128.0, 232.0),
+        (36.0, 220.0),
+        (24.0, 128.0),
+    ]];
+    let hole_cut = vec![vec![(98.0, 98.0), (158.0, 98.0), (158.0, 158.0), (98.0, 158.0)]];
+    let inner_teeth = vec![
+        vec![(62.0, 62.0), (84.0, 62.0), (80.0, 74.0), (73.0, 82.0), (66.0, 74.0)],
+        vec![(70.0, 62.0), (74.0, 74.0), (81.0, 82.0), (88.0, 74.0), (92.0, 62.0)],
+    ];
+    for dir in [SfxSugomiDirection::Fude, SfxSugomiDirection::Tate, SfxSugomiDirection::Yoko] {
+        let mut data = SfxData { fill: SfxFillSource::None, ..SfxData::default() };
+        data.line_effect.style = SfxLineStyle::SugomiV3;
+        data.line_effect.halo_width_px = 0.0;
+        data.line_effect.sugomi_direction = dir;
+        data.line_effect.sugomi_hollow = true;
+        data.line_effect.sugomi_edge_mode = SfxV3EdgeMode::Rough;
+        data.line_effect.sugomi_seed = 11;
+        data.line_effect.sugomi_band_scale_pct = 180.0;
+        data.line_effect.sugomi_inner_tooth_pct = 60.0;
+        data.line_effect.sugomi_spike_pitch_pct = 160.0;
+        data.line_effect.sugomi_lean_pct = 140.0;
+        data.line_effect.line_grain_pct = 35.0;
+        data.validate();
+
+        let scene = SfxGpuScene {
+            data: &data,
+            full_bounds: Rect::from_xywh(16, 16, 224, 224),
+            glyph_em_px: 160.0,
+            face_contours: &face,
+            line_polygons: &outer_spiky,
+            primary_shtack_polygons: &[],
+            secondary_shtack_polygons: &[],
+            effect_shtack_polygons: &[],
+            seg_contours: Vec::new(),
+            primary_dry_vector_cuts: &[],
+            effect_dry_vector_cuts: &[],
+            shibufude_splatter_polygons: &[],
+            sugomi_hole_polygons: &hole_cut,
+            sugomi_inner_teeth_polygons: &inner_teeth,
+            sugomi_band_w_px: 28.8,
+            sugomi_hw_in_px: 10.4,
+            v3_body_ribbons: Vec::new(),
+            heavy_bite_polygons: &[],
+            heavy_tail_ribbons: Vec::new(),
+            heavy_slit_ribbons: Vec::new(),
+            v3_stroke_w_px: 0.0,
+            kakeami_w_scale: 1.0,
+            kakeami_grad_axis: [0.0, 1.0],
+            kakeami_grad_range: [0.0, 32.0],
+            kakeami_perp_range: [0.0, 32.0],
+        };
+        let surf = g
+            .renderer
+            .render_tiled_to_surface(&g.device, &g.queue, &scene, PixelFormat::RGBA8)
+            .unwrap_or_else(|e| panic!("Sugomi controls {dir:?} failed: {}", e.0));
+        assert!(!surf.content_bounds().is_empty(), "Sugomi controls {dir:?} empty");
+    }
+    assert_eq!(health.errors(), 0, "expected 0 uncaptured wgpu errors");
+    assert!(health.fault().is_none(), "expected healthy device, got {:?}", health.fault());
+}
+
 fn build_arc_ribbon(cx: f32, cy: f32, r_mid: f32, hw: f32, a0: f32, a1: f32, steps: usize) -> (Vec<[f32; 2]>, Vec<[f32; 2]>) {
     let mut left = Vec::with_capacity(steps + 1);
     let mut right = Vec::with_capacity(steps + 1);

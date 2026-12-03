@@ -183,6 +183,14 @@ fn default_26() -> f32 {
     26.0
 }
 
+fn default_2_8() -> f32 {
+    2.8
+}
+
+fn default_40() -> f32 {
+    40.0
+}
+
 fn default_4() -> f32 {
     4.0
 }
@@ -545,6 +553,15 @@ pub struct SfxLineEffect {
     pub shibufude_knockout: bool,
     #[serde(default = "default_seed_one")]
     pub shibufude_seed: u32,
+    /// Miter limit for `Kado` angular joins (`1.2..=5.0`, default `2.8`).
+    #[serde(default = "default_2_8")]
+    pub shibufude_miter_limit: f32,
+    /// Inner/outer band split (`0..=100%`, default `40%`): `hw_in = line_w * pct/100`, `hw_out = line_w * (1 - pct/100)`.
+    #[serde(default = "default_40")]
+    pub shibufude_inner_bias_pct: f32,
+    /// Kasure core-protection radius multiplier (`0..=200%`, default `100%`; base `1.8` in `OneBit`, `2.9` in `Rough`).
+    #[serde(default = "default_100")]
+    pub shibufude_core_protect_pct: f32,
 
     // --- Style 2: Sugomi Spiky Ink v3 (凄みベタ, rev 5) ---
     #[serde(default)]
@@ -566,6 +583,18 @@ pub struct SfxLineEffect {
     pub sugomi_sharpness_pct: f32,
     #[serde(default = "default_seed_one")]
     pub sugomi_seed: u32,
+    /// Hollow band width multiplier (`30..=250%`, default `100%`).
+    #[serde(default = "default_100")]
+    pub sugomi_band_scale_pct: f32,
+    /// Inner mini-teeth amplitude as a PERCENT of spike amp (`0..=100%`, default `26%`); `<=0.5` disables them.
+    #[serde(default = "default_26")]
+    pub sugomi_inner_tooth_pct: f32,
+    /// Spike pitch multiplier in `Fude`/`Tate`/`Yoko` (`45..=220%`, default `100%`).
+    #[serde(default = "default_100")]
+    pub sugomi_spike_pitch_pct: f32,
+    /// Spike lean multiplier (`0..=180%`, default `100%`).
+    #[serde(default = "default_100")]
+    pub sugomi_lean_pct: f32,
 
     // --- Style 3: Heavy Stacked Brush v3 (重みベタ / FGSFDS, rev 3) ---
     #[serde(default)]
@@ -657,6 +686,9 @@ impl Default for SfxLineEffect {
             shibufude_sharpness_pct: 50.0,
             shibufude_knockout: false,
             shibufude_seed: 1,
+            shibufude_miter_limit: 2.8,
+            shibufude_inner_bias_pct: 40.0,
+            shibufude_core_protect_pct: 100.0,
             sugomi_direction: SfxSugomiDirection::Fude,
             sugomi_edge_mode: SfxV3EdgeMode::OneBit,
             sugomi_hollow: false,
@@ -665,6 +697,10 @@ impl Default for SfxLineEffect {
             sugomi_dryness_pct: 48.0,
             sugomi_sharpness_pct: 58.0,
             sugomi_seed: 1,
+            sugomi_band_scale_pct: 100.0,
+            sugomi_inner_tooth_pct: 26.0,
+            sugomi_spike_pitch_pct: 100.0,
+            sugomi_lean_pct: 100.0,
             heavy_stack_mode: SfxHeavyStackMode::Fude,
             heavy_stack_edge_mode: SfxV3EdgeMode::OneBit,
             heavy_stack_intensity_pct: 70.0,
@@ -728,11 +764,18 @@ impl SfxLineEffect {
         self.shibufude_splat_size_pct = finite_f32(self.shibufude_splat_size_pct, 110.0).clamp(30.0, 250.0);
         self.shibufude_dryness_pct = finite_f32(self.shibufude_dryness_pct, 60.0).clamp(0.0, 100.0);
         self.shibufude_sharpness_pct = finite_f32(self.shibufude_sharpness_pct, 50.0).clamp(0.0, 100.0);
+        self.shibufude_miter_limit = finite_f32(self.shibufude_miter_limit, 2.8).clamp(1.2, 5.0);
+        self.shibufude_inner_bias_pct = finite_f32(self.shibufude_inner_bias_pct, 40.0).clamp(0.0, 100.0);
+        self.shibufude_core_protect_pct = finite_f32(self.shibufude_core_protect_pct, 100.0).clamp(0.0, 200.0);
 
         self.sugomi_spike_amp_pct = finite_f32(self.sugomi_spike_amp_pct, 78.0).clamp(10.0, 160.0);
         self.sugomi_cleft_dip_pct = finite_f32(self.sugomi_cleft_dip_pct, 34.0).clamp(0.0, 80.0);
         self.sugomi_dryness_pct = finite_f32(self.sugomi_dryness_pct, 48.0).clamp(0.0, 100.0);
         self.sugomi_sharpness_pct = finite_f32(self.sugomi_sharpness_pct, 58.0).clamp(0.0, 100.0);
+        self.sugomi_band_scale_pct = finite_f32(self.sugomi_band_scale_pct, 100.0).clamp(30.0, 250.0);
+        self.sugomi_inner_tooth_pct = finite_f32(self.sugomi_inner_tooth_pct, 26.0).clamp(0.0, 100.0);
+        self.sugomi_spike_pitch_pct = finite_f32(self.sugomi_spike_pitch_pct, 100.0).clamp(45.0, 220.0);
+        self.sugomi_lean_pct = finite_f32(self.sugomi_lean_pct, 100.0).clamp(0.0, 180.0);
 
         self.heavy_stack_intensity_pct = finite_f32(self.heavy_stack_intensity_pct, 70.0).clamp(0.0, 100.0);
         self.heavy_stack_edge_bite_pct = finite_f32(self.heavy_stack_edge_bite_pct, 0.0).clamp(0.0, 100.0);
@@ -2568,6 +2611,33 @@ mod tests {
         scale_new_sfx_for_document(&mut data, 24_063, 17_266);
         assert!(data.line_effect.line_width_px <= 140.0, "2400 DPI default line width must be capped");
         assert!(data.line_effect.line_width_px > 13.5, "line width must still scale with the document");
+    }
+
+    #[test]
+    fn v3_32_controls_deserialize_with_defaults_and_roundtrip() {
+        let legacy: SfxLineEffect = serde_json::from_str("{}").unwrap();
+        assert_eq!(legacy.shibufude_miter_limit, 2.8);
+        assert_eq!(legacy.shibufude_inner_bias_pct, 40.0);
+        assert_eq!(legacy.shibufude_core_protect_pct, 100.0);
+        assert_eq!(legacy.sugomi_band_scale_pct, 100.0);
+        assert_eq!(legacy.sugomi_inner_tooth_pct, 26.0);
+        assert_eq!(legacy.sugomi_spike_pitch_pct, 100.0);
+        assert_eq!(legacy.sugomi_lean_pct, 100.0);
+
+        let custom: SfxLineEffect = serde_json::from_str(
+            r#"{"shibufudeMiterLimit":4.4,"shibufudeInnerBiasPct":10.0,"shibufudeCoreProtectPct":175.0,"sugomiBandScalePct":210.0,"sugomiInnerToothPct":63.0,"sugomiSpikePitchPct":55.0,"sugomiLeanPct":140.0}"#,
+        )
+        .unwrap();
+        assert_eq!(custom.shibufude_miter_limit, 4.4);
+        assert_eq!(custom.shibufude_inner_bias_pct, 10.0);
+        assert_eq!(custom.shibufude_core_protect_pct, 175.0);
+        assert_eq!(custom.sugomi_band_scale_pct, 210.0);
+        assert_eq!(custom.sugomi_inner_tooth_pct, 63.0);
+        assert_eq!(custom.sugomi_spike_pitch_pct, 55.0);
+        assert_eq!(custom.sugomi_lean_pct, 140.0);
+
+        let roundtrip: SfxLineEffect = serde_json::from_str(&serde_json::to_string(&custom).unwrap()).unwrap();
+        assert_eq!(roundtrip, custom);
     }
 
     #[test]

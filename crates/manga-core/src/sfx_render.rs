@@ -33,7 +33,7 @@ use crate::sfx_shibufude::{build_shibufude_v3_vector, effective_shibufude_line_w
 use crate::sfx_stroke_flow::{
     FlowEndKind, FlowStroke, catmull_rom_resample_flow, catmull_rom_sample_closed_sweep, extract_glyph_flow_strokes,
 };
-use crate::sfx_sugomi::{build_sugomi_v3_vector, render_sugomi_v3_cpu};
+use crate::sfx_sugomi::{build_sugomi_v3_vector, compute_sugomi_band_w, render_sugomi_v3_cpu};
 use crate::sfx_v3_common::{RibbonStrip, normalize_glyph_winding_by_depth};
 
 /// A closed ink polygon in document space.
@@ -547,12 +547,14 @@ pub fn compute_render_bounds(data: &SfxData, geom: &PreparedSfx) -> Rect {
         }
         SfxLineStyle::ShibufudeV3 => {
             let lw = f64::from(effective_shibufude_line_w(le));
-            lw * 1.25 + f64::from(le.shibufude_spread_px.max(0.0)) + 16.0
+            let miter = f64::from(le.shibufude_miter_limit).clamp(1.2, 5.0);
+            lw * miter + f64::from(le.shibufude_spread_px.max(0.0)) + 16.0
         }
         SfxLineStyle::SugomiV3 => {
             let gh = (geom.warped_box[3] - geom.warped_box[1]).abs().max(24.0);
             let amp = (f64::from(le.sugomi_spike_amp_pct).clamp(0.0, 200.0) / 100.0).max(0.8);
-            gh * 0.45 * amp + 32.0
+            let band = compute_sugomi_band_w(gh * 0.10, gh, f64::from(le.sugomi_band_scale_pct));
+            gh * 0.45 * amp + band + 32.0
         }
         SfxLineStyle::HeavyStackV3 => {
             let gh = (geom.warped_box[3] - geom.warped_box[1]).abs().max(24.0);
@@ -4446,6 +4448,9 @@ fn sfx_stage_key(data: &SfxData, dpi: f32, preview: bool) -> Vec<u8> {
     k.push("shibufude_dryness_pct", &le.shibufude_dryness_pct.to_bits());
     k.push("shibufude_sharpness_pct", &le.shibufude_sharpness_pct.to_bits());
     k.push("shibufude_seed", &le.shibufude_seed);
+    k.push("shibufude_miter_limit", &le.shibufude_miter_limit.to_bits());
+    k.push("shibufude_inner_bias_pct", &le.shibufude_inner_bias_pct.to_bits());
+    k.push("shibufude_core_protect_pct", &le.shibufude_core_protect_pct.to_bits());
     k.push("sugomi_direction", &format!("{:?}", le.sugomi_direction));
     k.push("sugomi_hollow", &le.sugomi_hollow);
     k.push("sugomi_edge_mode", &format!("{:?}", le.sugomi_edge_mode));
@@ -4454,6 +4459,10 @@ fn sfx_stage_key(data: &SfxData, dpi: f32, preview: bool) -> Vec<u8> {
     k.push("sugomi_dryness_pct", &le.sugomi_dryness_pct.to_bits());
     k.push("sugomi_sharpness_pct", &le.sugomi_sharpness_pct.to_bits());
     k.push("sugomi_seed", &le.sugomi_seed);
+    k.push("sugomi_band_scale_pct", &le.sugomi_band_scale_pct.to_bits());
+    k.push("sugomi_inner_tooth_pct", &le.sugomi_inner_tooth_pct.to_bits());
+    k.push("sugomi_spike_pitch_pct", &le.sugomi_spike_pitch_pct.to_bits());
+    k.push("sugomi_lean_pct", &le.sugomi_lean_pct.to_bits());
     // SFX v3 Style 3 (Heavy Stack v3) & Style 4 (Kakeami v4) parameters.
     k.push("heavy_stack_mode", &format!("{:?}", le.heavy_stack_mode));
     k.push("heavy_stack_edge_mode", &format!("{:?}", le.heavy_stack_edge_mode));
@@ -5382,11 +5391,20 @@ fn sfx_line_vec_sig(le: &SfxLineEffect) -> u64 {
         le.shibufude_spread_px.to_bits(),
         le.shibufude_splat_size_pct.to_bits(),
         le.shibufude_seed,
+        le.shibufude_miter_limit.to_bits(),
+        le.shibufude_inner_bias_pct.to_bits(),
+        le.shibufude_core_protect_pct.to_bits(),
         le.sugomi_direction,
         le.sugomi_hollow,
         le.sugomi_spike_amp_pct.to_bits(),
         le.sugomi_cleft_dip_pct.to_bits(),
         le.sugomi_seed,
+    );
+    let v3c_part = (
+        le.sugomi_band_scale_pct.to_bits(),
+        le.sugomi_inner_tooth_pct.to_bits(),
+        le.sugomi_spike_pitch_pct.to_bits(),
+        le.sugomi_lean_pct.to_bits(),
     );
     let v3b_part = (
         le.heavy_stack_mode,
@@ -5399,7 +5417,7 @@ fn sfx_line_vec_sig(le: &SfxLineEffect) -> u64 {
         le.kakeami_feather_pct.to_bits(),
         le.kakeami_seed,
     );
-    hash_serialize(&(base_part, pen_part, brush_part, shtack_part, v3_part, v3b_part))
+    hash_serialize(&(base_part, pen_part, brush_part, shtack_part, v3_part, v3b_part, v3c_part))
 }
 
 fn fill_vector_only_sig(fill: &SfxFillSource) -> u64 {

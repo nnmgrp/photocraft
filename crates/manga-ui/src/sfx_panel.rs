@@ -1053,12 +1053,18 @@ fn draw_line_effect_card(ui: &mut Ui, st: &mut SfxPanelState, t: Tokens) {
         ui.columns(2, |cols| {
             if seg_button(&mut cols[0], cur == SfxLineStyle::ShibufudeV3, ACCENT_AMBER, "🖌 Shibufude v3", t).clicked() {
                 st.draft.line_effect.style = SfxLineStyle::ShibufudeV3;
+                if st.draft.line_effect.line_grain_pct <= 0.5 {
+                    st.draft.line_effect.line_grain_pct = 28.0;
+                }
                 if st.draft.line_effect.line_width_px < 4.0 {
                     st.draft.line_effect.line_width_px = (13.5 * scale.sqrt()).round().clamp(8.0, 96.0);
                 }
             }
             if seg_button(&mut cols[1], cur == SfxLineStyle::SugomiV3, ACCENT_AMBER, "⚡ Sugomi v3", t).clicked() {
                 st.draft.line_effect.style = SfxLineStyle::SugomiV3;
+                if st.draft.line_effect.line_grain_pct <= 0.5 {
+                    st.draft.line_effect.line_grain_pct = 18.0;
+                }
             }
         });
         ui.add_space(2.0);
@@ -1238,6 +1244,16 @@ fn draw_shibufude_v3_controls(ui: &mut Ui, le: &mut SfxLineEffect, scale: f32, t
     } else {
         slider_row_f32(ui, t, "Зерно 1-Bit:", &mut le.line_grain_pct, 0.0..=100.0, "%");
     }
+    egui::CollapsingHeader::new(RichText::new("Тонкие настройки").size(10.0).color(t.text_dim))
+        .id_salt("shibufude_v3_fine")
+        .default_open(false)
+        .show(ui, |ui| {
+            slider_row_f32(ui, t, "Внутрь / Наружу:", &mut le.shibufude_inner_bias_pct, 0.0..=100.0, "%");
+            if le.shibufude_profile == SfxShibufudeProfile::Kado {
+                slider_row_f32(ui, t, "Острота углов:", &mut le.shibufude_miter_limit, 1.2..=5.0, "");
+            }
+            slider_row_f32(ui, t, "Защита ядра:", &mut le.shibufude_core_protect_pct, 0.0..=200.0, "%");
+        });
 }
 
 fn draw_sugomi_v3_controls(ui: &mut Ui, le: &mut SfxLineEffect, t: Tokens) {
@@ -1280,6 +1296,17 @@ fn draw_sugomi_v3_controls(ui: &mut Ui, le: &mut SfxLineEffect, t: Tokens) {
     } else {
         slider_row_f32(ui, t, "Зерно 1-Bit:", &mut le.line_grain_pct, 0.0..=100.0, "%");
     }
+    egui::CollapsingHeader::new(RichText::new("Тонкие настройки").size(10.0).color(t.text_dim))
+        .id_salt("sugomi_v3_fine")
+        .default_open(false)
+        .show(ui, |ui| {
+            slider_row_f32(ui, t, "Шаг шипов:", &mut le.sugomi_spike_pitch_pct, 45.0..=220.0, "%");
+            slider_row_f32(ui, t, "Наклон шипов:", &mut le.sugomi_lean_pct, 0.0..=180.0, "%");
+            if le.sugomi_hollow {
+                slider_row_f32(ui, t, "Толщина обода:", &mut le.sugomi_band_scale_pct, 30.0..=250.0, "%");
+            }
+            slider_row_f32(ui, t, "Внутр. зубцы:", &mut le.sugomi_inner_tooth_pct, 0.0..=100.0, "%");
+        });
 }
 
 fn draw_heavy_stack_v3_controls(ui: &mut Ui, le: &mut SfxLineEffect, t: Tokens) {

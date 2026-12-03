@@ -29,6 +29,23 @@ pub fn effective_shibufude_line_w(le: &SfxLineEffect) -> f32 {
     scaled.max(2.0)
 }
 
+/// `(hw_out, hw_in)` band split: `bias = 0%` puts the whole band outside, `100%` entirely inside.
+#[inline]
+pub fn shibufude_band_hw(le: &SfxLineEffect, line_w: f64) -> (f64, f64) {
+    let bias = f64::from(le.shibufude_inner_bias_pct).clamp(0.0, 100.0) / 100.0;
+    (line_w * (1.0 - bias), line_w * bias)
+}
+
+#[inline]
+pub fn effective_shibufude_miter(le: &SfxLineEffect) -> f64 {
+    f64::from(le.shibufude_miter_limit).clamp(1.2, 5.0)
+}
+
+#[inline]
+pub fn shibufude_core_protect_px(le: &SfxLineEffect, base: f32) -> f32 {
+    base * (le.shibufude_core_protect_pct.clamp(0.0, 200.0) / 100.0)
+}
+
 /// Clean angular (`角`) stroke band: convex segment quads + analytical miter-clip joins (`miter_limit = 2.8`).
 ///
 /// Deduplicates coincident points after flattening and guards degenerate `~180°` hairpins (`bl < 1e-5`)
@@ -215,7 +232,7 @@ pub fn build_shibufude_splatter(contour_groups: &[Vec<PolyRing>], vsdf: &VectorG
     let seed = le.shibufude_seed;
     let spread_px = f64::from(le.shibufude_spread_px).max(4.0);
     let size_pct = f64::from(le.shibufude_splat_size_pct) / 100.0;
-    let hw_out = line_w * 0.60;
+    let (hw_out, _) = shibufude_band_hw(le, line_w);
     let min_glyph_clear = hw_out + 0.30 * line_w;
     let mut polys = Vec::new();
     let mut ci = 0u32;
@@ -384,10 +401,9 @@ pub fn build_shibufude_v3_vector(geom: &PreparedSfx, le: &SfxLineEffect) -> (Vec
         .collect();
     let vsdf = VectorGlyphSdf::from_prepared(geom);
     let line_w = f64::from(effective_shibufude_line_w(le));
-    let hw_out = line_w * 0.60;
-    let hw_in = line_w * 0.40;
+    let (hw_out, hw_in) = shibufude_band_hw(le, line_w);
     let band_polys = match le.shibufude_profile {
-        SfxShibufudeProfile::Kado => build_kado_base_polys(&groups, &vsdf, hw_out, hw_in, SHIBUFUDE_MITER_LIMIT),
+        SfxShibufudeProfile::Kado => build_kado_base_polys(&groups, &vsdf, hw_out, hw_in, effective_shibufude_miter(le)),
         SfxShibufudeProfile::Maru => Vec::new(),
     };
     let splat_polys = build_shibufude_splatter(&groups, &vsdf, line_w, le);
@@ -402,8 +418,8 @@ pub fn render_shibufude_v3_cpu(geom: &PreparedSfx, face_cov: &[f32], bounds: Rec
         return Vec::new();
     }
     let line_w = effective_shibufude_line_w(le);
-    let hw_out = line_w * 0.60;
-    let hw_in = line_w * 0.40;
+    let (hw_out, hw_in) = shibufude_band_hw(le, f64::from(line_w));
+    let (hw_out, hw_in) = (hw_out as f32, hw_in as f32);
     let (band_polys, splat_polys) = build_shibufude_v3_vector(geom, le);
 
     let band_sdf = match le.shibufude_profile {
@@ -441,7 +457,7 @@ pub fn render_shibufude_v3_cpu(geom: &PreparedSfx, face_cov: &[f32], bounds: Rec
                     dryness_pct: grain_pct,
                     sharpness_pct: 100.0,
                     seed: le.shibufude_seed,
-                    core_protect_px: 1.8,
+                    core_protect_px: shibufude_core_protect_px(le, 1.8),
                     one_bit: true,
                 },
             );
@@ -455,7 +471,7 @@ pub fn render_shibufude_v3_cpu(geom: &PreparedSfx, face_cov: &[f32], bounds: Rec
                     dryness_pct: dry,
                     sharpness_pct: le.shibufude_sharpness_pct,
                     seed: le.shibufude_seed,
-                    core_protect_px: 2.9,
+                    core_protect_px: shibufude_core_protect_px(le, 2.9),
                     one_bit: false,
                 },
             );
@@ -491,6 +507,92 @@ mod tests {
             for &(x, y) in poly {
                 assert!(x.is_finite() && y.is_finite(), "non-finite vertex ({x}, {y}) in kado miter-clip");
                 assert!(x.abs() < 1e4 && y.abs() < 1e4, "exploding miter vertex ({x}, {y})");
+            }
+        }
+    }
+
+    #[test]
+    fn bias_extremes_of_zero_and_hundred_keep_band_splatter_and_render_finite() {
+        use photocraft_doc::sfx::{SfxLineEffect, SfxLineStyle, SfxShibufudeProfile, SfxV3EdgeMode};
+        use photocraft_geom::Rect;
+        use photocraft_vector::Polyline;
+
+        use super::{build_kado_base_polys, build_shibufude_splatter, build_shibufude_v3_vector, render_shibufude_v3_cpu};
+        use crate::sfx_geom::{PreparedGlyph, PreparedSfx};
+
+        let ring = vec![(20.0, 20.0), (120.0, 20.0), (120.0, 120.0), (20.0, 120.0)];
+        let groups = vec![vec![ring.clone()]];
+        let vsdf = VectorGlyphSdf::from_contour_groups(&groups);
+
+        let poly = Polyline { pts: ring.clone(), knot: vec![true; 4], closed: true };
+        let bounds = Rect::from_xywh(0, 0, 160, 160);
+        let mut face = vec![0.0_f32; 160 * 160];
+        for y in 20..120 {
+            for x in 20..120 {
+                face[y * 160 + x] = 1.0;
+            }
+        }
+        let mut geom = PreparedSfx::default();
+        geom.rest_box = [20.0, 20.0, 120.0, 120.0];
+        geom.warped_box = [20.0, 20.0, 120.0, 120.0];
+        geom.world_corners = [[20.0, 20.0], [120.0, 20.0], [120.0, 120.0], [20.0, 120.0]];
+        geom.glyphs = vec![PreparedGlyph {
+            glyph_index: 0,
+            rest_bounds: [20.0, 20.0, 120.0, 120.0],
+            rest_center: [70.0, 70.0],
+            warped_bounds: [20.0, 20.0, 120.0, 120.0],
+            warped_center: [70.0, 70.0],
+            arc_angle_rad: 0.0,
+            quad_doc: [[20.0, 20.0], [120.0, 20.0], [120.0, 120.0], [20.0, 120.0]],
+            polylines: vec![poly.clone()],
+        }];
+        geom.polylines = vec![poly];
+
+        for profile in [SfxShibufudeProfile::Kado, SfxShibufudeProfile::Maru] {
+            for (bias, miter) in [(0.0_f32, 1.2_f32), (100.0, 5.0)] {
+                let mut le = SfxLineEffect::default();
+                le.style = SfxLineStyle::ShibufudeV3;
+                le.line_width_px = 14.0;
+                le.shibufude_profile = profile;
+                le.shibufude_inner_bias_pct = bias;
+                le.shibufude_miter_limit = miter;
+                le.shibufude_core_protect_pct = 0.0;
+                le.shibufude_splatter_pct = 100.0;
+                le.shibufude_spread_px = 24.0;
+                le.shibufude_edge_mode = SfxV3EdgeMode::OneBit;
+                le.validate();
+
+                let (band, splat) = build_shibufude_v3_vector(&geom, &le);
+                for poly in band.iter().chain(splat.iter()) {
+                    assert!(poly.len() >= 3);
+                    for (x, y) in poly {
+                        assert!(x.is_finite() && y.is_finite(), "non-finite vertex at bias {bias} ({x}, {y})");
+                    }
+                }
+
+                let (hw_out, hw_in) = if bias == 0.0 { (14.0, 0.0) } else { (0.0, 14.0) };
+                for limit in [1.2_f64, 5.0] {
+                    let direct = build_kado_base_polys(&groups, &vsdf, hw_out, hw_in, limit);
+                    for poly in &direct {
+                        for (x, y) in poly {
+                            assert!(x.is_finite() && y.is_finite(), "non-finite Kado vertex at bias {bias} limit {limit}");
+                        }
+                    }
+                }
+
+                let splat_direct = build_shibufude_splatter(&groups, &vsdf, 14.0, &le);
+                for poly in &splat_direct {
+                    for (x, y) in poly {
+                        assert!(x.is_finite() && y.is_finite(), "non-finite splatter vertex at bias {bias}");
+                    }
+                }
+
+                let cov = render_shibufude_v3_cpu(&geom, &face, bounds, &le);
+                assert!(!cov.is_empty());
+                assert!(
+                    cov.iter().all(|c| c.is_finite() && (0.0..=1.0).contains(c)),
+                    "non-finite coverage at bias {bias} / {profile:?}"
+                );
             }
         }
     }

@@ -2270,11 +2270,14 @@ fn max_tile_apron_px(data: &SfxData) -> u32 {
     let mut pad = data.line_effect.halo_width_px.max(0.0);
     match data.line_effect.style {
         SfxLineStyle::ShibufudeV3 => {
-            let lw = effective_shibufude_line_w_gpu(&data.line_effect);
-            pad = pad.max(lw * 1.25 + 16.0);
+            let le = &data.line_effect;
+            let lw = effective_shibufude_line_w_gpu(le);
+            let miter = le.shibufude_miter_limit.clamp(1.2, 5.0);
+            pad = pad.max(lw * miter + le.shibufude_spread_px.max(0.0) + 16.0);
         }
         SfxLineStyle::SugomiV3 => {
-            pad = pad.max(48.0);
+            let band_scale = (data.line_effect.sugomi_band_scale_pct / 100.0).clamp(0.3, 2.5);
+            pad = pad.max(48.0 * band_scale);
         }
         SfxLineStyle::HeavyStackV3 => {
             pad = pad.max(36.0);
@@ -2589,8 +2592,9 @@ fn record_shibufude_v3_passes(rec: &mut CmdRecorder<'_>, scene: &SfxGpuScene<'_>
     let le = &scene.data.line_effect;
     let px_per_doc = rec.region.px_per_doc();
     let line_w = effective_shibufude_line_w_gpu(le);
-    let hw_out = line_w * 0.60;
-    let hw_in = line_w * 0.40;
+    let bias = (le.shibufude_inner_bias_pct / 100.0).clamp(0.0, 1.0);
+    let hw_out = line_w * (1.0 - bias);
+    let hw_in = line_w * bias;
     let c_off = (hw_out - hw_in) * 0.5;
     let hw = (hw_out + hw_in) * 0.5;
 
@@ -2604,9 +2608,10 @@ fn record_shibufude_v3_passes(rec: &mut CmdRecorder<'_>, scene: &SfxGpuScene<'_>
         }
         SfxShibufudeProfile::Kado => {
             rec.raster_tris_max(MaskSlot::ScratchA, scene.line_polygons);
-            let reach = ((line_w * 0.60 + 8.0) * px_per_doc).max(4.0);
-            let _ = rec.run_jfa_from_mask_mode(TexSlot::ScratchA, 0, reach, Some(TexSlot::JfaExt));
-            let _ = rec.run_jfa_from_mask_mode(TexSlot::ScratchA, 2, reach, Some(TexSlot::JfaInt));
+            let reach_out = ((hw_out + 8.0) * px_per_doc).max(4.0);
+            let reach_in = ((hw_in + 8.0) * px_per_doc).max(4.0);
+            let _ = rec.run_jfa_from_mask_mode(TexSlot::ScratchA, 0, reach_out, Some(TexSlot::JfaExt));
+            let _ = rec.run_jfa_from_mask_mode(TexSlot::ScratchA, 2, reach_in, Some(TexSlot::JfaInt));
             TexSlot::ScratchA
         }
     };
@@ -2628,11 +2633,13 @@ fn record_shibufude_v3_passes(rec: &mut CmdRecorder<'_>, scene: &SfxGpuScene<'_>
     match le.shibufude_edge_mode {
         SfxV3EdgeMode::OneBit => {
             let grain_pct = if le.line_grain_pct > 0.5 { le.line_grain_pct } else { 28.0 };
-            apply_v3_edge_kasure_pass(rec, grain_pct, 100.0, le.shibufude_seed, 1.8, true);
+            let core = 1.8 * (le.shibufude_core_protect_pct.clamp(0.0, 200.0) / 100.0);
+            apply_v3_edge_kasure_pass(rec, grain_pct, 100.0, le.shibufude_seed, core, true);
         }
         SfxV3EdgeMode::Rough => {
             let dry = le.shibufude_dryness_pct.max(le.line_grain_pct);
-            apply_v3_edge_kasure_pass(rec, dry, le.shibufude_sharpness_pct, le.shibufude_seed, 2.9, false);
+            let core = 2.9 * (le.shibufude_core_protect_pct.clamp(0.0, 200.0) / 100.0);
+            apply_v3_edge_kasure_pass(rec, dry, le.shibufude_sharpness_pct, le.shibufude_seed, core, false);
         }
     }
     true

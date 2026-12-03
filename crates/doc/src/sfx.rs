@@ -2156,6 +2156,18 @@ impl SfxData {
         // and cap during preset application; the manual halo slider stays free up to
         // `MAX_SFX_EFFECT_PX`.
         let preset_halo = finite_f32(preset.line_effect.halo_width_px, 0.0).max(0.0);
+        let preset_line = finite_f32(preset.line_effect.line_width_px, 0.0).max(0.0);
+        let preset_pass_widths: Vec<(usize, f32)> = preset
+            .styles
+            .iter()
+            .enumerate()
+            .filter_map(|(index, pass)| match pass {
+                SfxStylePass::Stroke { width_px, .. } | SfxStylePass::InnerGlow { width_px, .. } => {
+                    Some((index, finite_f32(*width_px, 0.0).max(0.0)))
+                }
+                _ => None,
+            })
+            .collect();
         self.line_effect = preset.line_effect;
         self.dry_brush = preset.dry_brush;
         self.vector_shadow = preset.vector_shadow;
@@ -2167,6 +2179,18 @@ impl SfxData {
         // Apply the sub-linear halo / sanity cap AFTER the generic pixel scaling so it cannot be
         // re-scaled by `scale_sfx_pixel_effects` on large documents.
         self.line_effect.halo_width_px = (f64::from(preset_halo) * scale.powf(0.7)).clamp(0.0, 64.0) as f32;
+        let preset_line_cap = (f64::from(kept_size) * 0.15).clamp(64.0, 140.0);
+        self.line_effect.line_width_px = (f64::from(preset_line) * scale.powf(0.65)).clamp(0.0, preset_line_cap) as f32;
+        for (index, width) in preset_pass_widths {
+            if let Some(pass) = self.styles.get_mut(index) {
+                match pass {
+                    SfxStylePass::Stroke { width_px, .. } | SfxStylePass::InnerGlow { width_px, .. } => {
+                        *width_px = (f64::from(width) * scale.powf(0.65)).clamp(0.0, preset_line_cap) as f32;
+                    }
+                    _ => {}
+                }
+            }
+        }
         self.validate();
     }
 }
@@ -2220,6 +2244,7 @@ pub fn scale_new_sfx_for_document(data: &mut SfxData, doc_width: u32, doc_height
     }
     data.size_pt = (f64::from(finite_f32(data.size_pt, 54.0)) * scale).clamp(4.0, f64::from(MAX_SFX_SIZE_PT)) as f32;
     scale_sfx_pixel_effects(data, scale);
+    data.line_effect.line_width_px = data.line_effect.line_width_px.min(140.0);
 }
 
 /// Clear per-instance warps when a *new* SFX layer is created from tool state.
@@ -2508,6 +2533,41 @@ mod tests {
         manual.line_effect.halo_width_px = 512.0;
         manual.validate();
         assert_eq!(manual.line_effect.halo_width_px, 512.0);
+    }
+
+    #[test]
+    fn apply_preset_caps_line_and_stroke_widths_on_huge_documents() {
+        let mut preset = SfxPreset { size_pt: 54.0, ..SfxPreset::default() };
+        preset.line_effect.line_width_px = 14.0;
+        preset.line_effect.halo_width_px = 10.0;
+        preset.styles = vec![SfxStylePass::Stroke {
+            enabled: true,
+            width_px: 12.0,
+            join: SfxLineJoin::Round,
+            miter_limit: 4.0,
+            fill: SfxFillSource::Solid { color: Color::BLACK },
+        }];
+        let mut data = SfxData { size_pt: 1800.0, ..SfxData::default() };
+        data.apply_preset(&preset);
+        assert!(data.line_effect.halo_width_px <= 64.0, "halo must stay within the dilation cap");
+        assert!(data.line_effect.line_width_px <= 140.0, "line width must never reach the old ~450 px blow-up");
+        assert!(data.line_effect.line_width_px > 14.0, "line width must still grow with the glyph size");
+        match &data.styles[0] {
+            SfxStylePass::Stroke { width_px, .. } => {
+                assert!(*width_px <= 140.0, "Stroke width must be capped on 2400 DPI pages");
+                assert!(*width_px > 12.0, "Stroke width must still grow sub-linearly");
+            }
+            other => panic!("expected Stroke pass, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn new_sfx_line_width_is_capped_on_a_24k_document() {
+        let mut data = SfxData { size_pt: 54.0, ..SfxData::default() };
+        data.line_effect.line_width_px = 13.5;
+        scale_new_sfx_for_document(&mut data, 24_063, 17_266);
+        assert!(data.line_effect.line_width_px <= 140.0, "2400 DPI default line width must be capped");
+        assert!(data.line_effect.line_width_px > 13.5, "line width must still scale with the document");
     }
 
     #[test]

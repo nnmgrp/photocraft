@@ -543,7 +543,16 @@ fn draw_header_and_tabs(ui: &mut Ui, st: &mut SfxPanelState, t: Tokens, target: 
         ui.add_space(4.0);
         dim_label(ui, t, "Лайн:");
         color_swatch_compact(ui, &mut st.draft.line_effect.line_color);
-        crate::widgets::value_field(ui, &mut st.draft.line_effect.line_width_px, 0.0..=64.0 * scale, "px", 46.0);
+        let width_from_style = matches!(
+            st.draft.line_effect.style,
+            SfxLineStyle::SugomiV3 | SfxLineStyle::HeavyStackV3 | SfxLineStyle::KakeamiV4
+        );
+        let width = ui.add_enabled_ui(!width_from_style, |ui| {
+            crate::widgets::value_field(ui, &mut st.draft.line_effect.line_width_px, 0.0..=64.0 * scale, "px", 46.0)
+        });
+        if width_from_style {
+            width.response.on_disabled_hover_text("Ширина этого стиля управляется в его параметрах ниже");
+        }
     });
 
     ui.add_space(2.0);
@@ -1044,25 +1053,21 @@ fn draw_line_effect_card(ui: &mut Ui, st: &mut SfxPanelState, t: Tokens) {
         ui.columns(2, |cols| {
             if seg_button(&mut cols[0], cur == SfxLineStyle::ShibufudeV3, ACCENT_AMBER, "🖌 Shibufude v3", t).clicked() {
                 st.draft.line_effect.style = SfxLineStyle::ShibufudeV3;
-                st.draft.fill = SfxFillSource::None;
                 if st.draft.line_effect.line_width_px < 4.0 {
                     st.draft.line_effect.line_width_px = (13.5 * scale.sqrt()).round().clamp(8.0, 96.0);
                 }
             }
             if seg_button(&mut cols[1], cur == SfxLineStyle::SugomiV3, ACCENT_AMBER, "⚡ Sugomi v3", t).clicked() {
                 st.draft.line_effect.style = SfxLineStyle::SugomiV3;
-                st.draft.fill = SfxFillSource::None;
             }
         });
         ui.add_space(2.0);
         ui.columns(2, |cols| {
             if seg_button(&mut cols[0], cur == SfxLineStyle::HeavyStackV3, ACCENT_AMBER, "🧱 Heavy Stack v3", t).clicked() {
                 st.draft.line_effect.style = SfxLineStyle::HeavyStackV3;
-                st.draft.fill = SfxFillSource::None;
             }
             if seg_button(&mut cols[1], cur == SfxLineStyle::KakeamiV4, ACCENT_AMBER, "🕸 Kakeami v4", t).clicked() {
                 st.draft.line_effect.style = SfxLineStyle::KakeamiV4;
-                st.draft.fill = SfxFillSource::None;
             }
         });
 

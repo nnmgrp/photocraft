@@ -866,6 +866,75 @@ fn gpu_shibufude_v3_kado_maru_modes_and_subviewport_grain_invariance() {
 }
 
 #[test]
+fn gpu_shibufude_v3_fill_solid_paints_glyph_interior_unlike_fill_none() {
+    let Some(mut g) = gpu() else { return };
+    let health = DeviceHealth::watch(&g.device);
+    g.renderer.set_health(health.clone());
+
+    let face = holed_square_contours(64.0, 64.0, 128.0);
+    let splatter = vec![vec![(30.0, 44.0), (40.0, 44.0), (40.0, 54.0), (30.0, 54.0)]];
+
+    let mut render = |fill: SfxFillSource| -> Vec<Vec<f32>> {
+        let mut data = SfxData { fill, ..SfxData::default() };
+        data.line_effect.style = SfxLineStyle::ShibufudeV3;
+        data.line_effect.line_width_px = 14.0;
+        data.line_effect.line_color = Color::rgb(0.05, 0.05, 0.08);
+        data.line_effect.halo_width_px = 0.0;
+        data.line_effect.shibufude_profile = SfxShibufudeProfile::Maru;
+        data.line_effect.shibufude_edge_mode = SfxV3EdgeMode::Rough;
+        data.line_effect.shibufude_knockout = false;
+        data.line_effect.shibufude_seed = 7;
+        data.validate();
+
+        let scene = SfxGpuScene {
+            data: &data,
+            full_bounds: Rect::from_xywh(16, 16, 224, 224),
+            glyph_em_px: 128.0,
+            face_contours: &face,
+            line_polygons: &[],
+            primary_shtack_polygons: &[],
+            secondary_shtack_polygons: &[],
+            effect_shtack_polygons: &[],
+            seg_contours: Vec::new(),
+            primary_dry_vector_cuts: &[],
+            effect_dry_vector_cuts: &[],
+            shibufude_splatter_polygons: &splatter,
+            sugomi_hole_polygons: &[],
+            sugomi_inner_teeth_polygons: &[],
+            sugomi_band_w_px: 0.0,
+            sugomi_hw_in_px: 0.0,
+            v3_body_ribbons: Vec::new(),
+            heavy_bite_polygons: &[],
+            heavy_tail_ribbons: Vec::new(),
+            heavy_slit_ribbons: Vec::new(),
+            v3_stroke_w_px: 0.0,
+            kakeami_w_scale: 1.0,
+            kakeami_grad_axis: [0.0, 1.0],
+            kakeami_grad_range: [0.0, 32.0],
+            kakeami_perp_range: [0.0, 32.0],
+        };
+        let surf = g
+            .renderer
+            .render_tiled_to_surface(&g.device, &g.queue, &scene, PixelFormat::RGBA8)
+            .unwrap_or_else(|e| panic!("Shibufude fill render failed: {}", e.0));
+        vec![surf.pixel(80, 128), surf.pixel(128, 80), surf.pixel(176, 128), surf.pixel(128, 176)]
+    };
+
+    let none_px = render(SfxFillSource::None);
+    let solid_px = render(SfxFillSource::Solid { color: Color::rgb(0.9, 0.12, 0.08) });
+    for (i, (none, solid)) in none_px.iter().zip(&solid_px).enumerate() {
+        assert!(none[3] < 0.05, "Fill::None must leave the letter interior transparent at probe {i} (got {none:?})");
+        assert!(solid[3] > 0.9, "Fill::Solid must paint the letter interior at probe {i} (got {solid:?})");
+        assert!(
+            solid[0] > none[0] + 0.25,
+            "Fill::Solid must visibly differ from Fill::None at probe {i} ({solid:?} vs {none:?})"
+        );
+    }
+    assert_eq!(health.errors(), 0, "expected 0 uncaptured wgpu errors");
+    assert!(health.fault().is_none(), "expected healthy device, got {:?}", health.fault());
+}
+
+#[test]
 fn gpu_sugomi_v3_solid_hollow_modes_and_direct_max_inner_teeth() {
     let Some(mut g) = gpu() else { return };
     let health = DeviceHealth::watch(&g.device);

@@ -683,7 +683,7 @@ fn draw_presets_card(ui: &mut Ui, st: &mut SfxPanelState, t: Tokens, target: &Sf
 
         ui.add_space(3.0);
         ui.horizontal(|ui| {
-            let field_w = (ui.available_width() - 92.0).max(90.0);
+            let field_w = (ui.available_width() - 96.0).max(60.0);
             ui.add(egui::TextEdit::singleline(&mut st.preset_name).hint_text("Имя пресета...").desired_width(field_w));
             let name = st.preset_name.trim().to_owned();
             if ui.add_enabled(!name.is_empty(), egui::Button::new("Save")).on_hover_text("Сохранить текущий SFX как пресет").clicked() {
@@ -697,6 +697,8 @@ fn draw_presets_card(ui: &mut Ui, st: &mut SfxPanelState, t: Tokens, target: &Sf
                 .clicked()
             {
                 out.commands.push(OutCommand::new("sfx.presets.delete", json!({ "name": name })));
+                ui.ctx().data_mut(|d| d.remove::<String>(egui::Id::new(SELECTED_PRESET_ID)));
+                st.preset_name.clear();
             }
         });
     });
@@ -850,6 +852,29 @@ fn draw_gizmo_card(ui: &mut Ui, st: &mut SfxPanelState, gizmo: &mut SfxGizmoStat
             .id_salt("sfx-gizmo-collapse")
             .default_open(false)
             .show(ui, |ui| {
+                // Resize is the default & first selectable mode (FT / per-glyph / mesh / liquify follow).
+                ui.columns(2, |cols| {
+                    if seg_button(&mut cols[0], st.draft.warp_mode == SfxWarpMode::Resize, ACCENT_SKY, "Resize", t).clicked() {
+                        st.draft.warp_mode = SfxWarpMode::Resize;
+                    }
+                    if seg_button(&mut cols[1], st.draft.warp_mode == SfxWarpMode::FreeTransform, ACCENT_SKY, "FT 4-Corner + Дуга", t).clicked() {
+                        st.draft.warp_mode = SfxWarpMode::FreeTransform;
+                    }
+                });
+                ui.add_space(2.0);
+                ui.columns(2, |cols| {
+                    if seg_button(&mut cols[0], st.draft.warp_mode == SfxWarpMode::PerGlyph, ACCENT_SKY, "По точкам (Alt)", t).clicked() {
+                        st.draft.warp_mode = SfxWarpMode::PerGlyph;
+                    }
+                    if seg_button(&mut cols[1], st.draft.warp_mode == SfxWarpMode::MeshLattice, ACCENT_SKY, "Mesh Grid", t).clicked() {
+                        st.draft.warp_mode = SfxWarpMode::MeshLattice;
+                    }
+                });
+                ui.add_space(2.0);
+                if seg_button(ui, st.draft.warp_mode == SfxWarpMode::LiquifyField, ACCENT_SKY, "Liquify", t).clicked() {
+                    st.draft.warp_mode = SfxWarpMode::LiquifyField;
+                }
+
                 ui.add_space(4.0);
                 match st.draft.warp_mode {
                     SfxWarpMode::Resize => {

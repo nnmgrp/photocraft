@@ -72,6 +72,7 @@ mod native {
     use photocraft_manga_ui::comic_screentone_gizmo::{self, GizmoView, PreviewInput};
     use photocraft_manga_ui::comic_screentone_panel::{self, ScreentoneTargetInfo, ScreentoneUi, SfxScreentoneBanner};
     use photocraft_manga_ui::layer_search::{self, SearchActivation, SearchDoc};
+    use photocraft_manga_ui::nakama_dock::{self, NakamaAction, NakamaActiveTool, NakamaDockConfig, NakamaDockMode, NakamaView};
     use photocraft_manga_ui::snow_clean;
     use photocraft_manga_ui::snow_fx_scrub::{self, FxDragTarget, FxHudState};
     use photocraft_manga_ui::snow_typesetter_ui::{FontSampleSpec, TypesetterAction, TypesetterHost};
@@ -103,6 +104,8 @@ mod native {
         pub typesetter_text_shape_source: Option<u64>,
         pub typesetter_paste_fingerprint: Option<u64>,
         pub typesetter_paste_on_click_was_enabled: bool,
+        /// The Nakama Dock config has been read from `prefs.panel_layout` once this session.
+        pub nakama_dock_loaded: bool,
         /// Active `Tool::Sfx` drag-to-create box (document coordinates).
         pub sfx_create_drag: Option<SfxCreateDrag>,
         /// Isolated Gentonik (Screentone) panel state used ONLY when live-editing an SFX layer's
@@ -2194,8 +2197,10 @@ mod native {
     /// Applies any queued typesetter requests, renders the Canvas Capsule and Layer Search palette.
     pub fn frame_overlays(app: &mut PhotocraftApp, ctx: &egui::Context) {
         sync_tokens(app, ctx);
+        ensure_nakama_dock_loaded(app);
         typesetter_requests(app, ctx);
         draw_typesetter_aux_windows(app, ctx);
+        show_nakama_dock(app, ctx);
         show_canvas_capsule(app, ctx);
         flush_pending_sfx_full_render(app, ctx);
         show_layer_search(app, ctx);
@@ -2260,61 +2265,65 @@ mod native {
         }
     }
 
-    fn show_canvas_capsule(app: &mut PhotocraftApp, ctx: &egui::Context) {
-        let seam = app.session.seam_flags();
-        if !seam.canvas_capsule
-            || !app.ui.panels.canvas_capsule
-            || app.ui.view.hides_chrome()
-            || !app.ui.dialogs.is_empty()
-            || app.ui.canvas_tool_menu.is_some()
-            || app.ui.layer_menu.is_some()
-            || app.ui.brush_picker.is_some()
-            || app.session.active().is_none()
-        {
-            return;
+    /// Everything a [`CapsuleView`] borrows for one frame, owned so the standalone capsule and the
+    /// Nakama joined island build exactly the same view without borrowing the app.
+    struct CapsuleFrame {
+        doc_id: Option<BridgeDocId>,
+        doc: Option<Arc<Document>>,
+        active_layer: Option<LayerId>,
+        has_selection: bool,
+        xf: CanvasViewXform,
+        tool_name: &'static str,
+        screentone_target: Option<ScreentoneTargetInfo>,
+        balloon_fit_mode: Option<(LayerId, u32, BalloonTextFitMode)>,
+        sfx_target: Option<(BridgeDocId, LayerId, SfxData)>,
+    }
+
+    impl CapsuleFrame {
+        fn view(&self) -> CapsuleView<'_> {
+            CapsuleView {
+                visible: true,
+                view_xform: self.xf,
+                doc: self.doc.as_deref(),
+                doc_id: self.doc_id,
+                active_layer: self.active_layer,
+                has_selection: self.has_selection,
+                tool_name: self.tool_name,
+                is_desktop: true,
+                screentone_target: self
+                    .screentone_target
+                    .as_ref()
+                    .map(|target| ScreentoneTargetInfo { doc_id: target.doc_id, layer_id: target.layer_id, spec: target.spec.clone() }),
+                balloon_fit_mode: self.balloon_fit_mode,
+                sfx_target: self.sfx_target.clone(),
+            }
         }
-        let Some(xf) = ViewXform::active(app) else {
-            return;
-        };
-        let active_tone = active_screentone_info(app);
-        let (doc_id, doc_arc, active_layer, has_selection) = match app.session.active() {
-            Some(st) => (
-                Some(BridgeDocId(st.doc.id.0)),
-                Some(st.doc.clone()),
-                st.active_layer,
-                st.doc.selection.as_ref().is_some_and(|s| !s.content_bounds().is_empty()),
-            ),
-            None => return,
-        };
-        let balloon_fit_mode = active_balloon_fit_context(app);
+    }
+
+    fn build_capsule_frame(app: &PhotocraftApp) -> Option<CapsuleFrame> {
+        let xf = ViewXform::active(app)?;
+        let st = app.session.active()?;
+        let doc_id = Some(BridgeDocId(st.doc.id.0));
+        let doc = Some(st.doc.clone());
+        let active_layer = st.active_layer;
         let sfx_target = doc_id.zip(active_layer).and_then(|(did, lid)| {
-            doc_arc
-                .as_deref()
-                .and_then(|d| d.layer(lid))
-                .and_then(|l| l.sfx.as_deref().cloned())
-                .map(|sfx| (did, lid, sfx))
+            doc.as_deref().and_then(|d| d.layer(lid)).and_then(|l| l.sfx.as_deref().cloned()).map(|sfx| (did, lid, sfx))
         });
-        let view = CapsuleView {
-            visible: true,
-            view_xform: to_manga_xf(&xf),
-            doc: doc_arc.as_deref(),
+        Some(CapsuleFrame {
             doc_id,
+            doc,
             active_layer,
-            has_selection,
+            has_selection: st.doc.selection.as_ref().is_some_and(|s| !s.content_bounds().is_empty()),
+            xf: to_manga_xf(&xf),
             tool_name: tool_capsule_name(app.active_tool()),
-            is_desktop: true,
-            screentone_target: active_tone,
-            balloon_fit_mode,
+            screentone_target: active_screentone_info(app),
+            balloon_fit_mode: active_balloon_fit_context(app),
             sfx_target,
-        };
-        let mut capsule = std::mem::take(&mut app.manga.ui.canvas_capsule);
-        let mut tone = app.manga.ui.screentone_ui.clone();
-        let out = {
-            let mut cb = AppCapsuleCallbacks { app };
-            comic_canvas_capsule::show(ctx, &mut capsule, &mut tone, &view, &mut cb)
-        };
-        app.manga.ui.canvas_capsule = capsule;
-        app.manga.ui.screentone_ui = tone;
+        })
+    }
+
+    /// Applies a capsule's deferred output. Shared by the standalone capsule and the Nakama island.
+    fn apply_capsule_output(app: &mut PhotocraftApp, out: comic_canvas_capsule::CapsuleOutput) {
         if let Some(pending) = out.sfx_preview_pending {
             app.manga.ui.sfx_panel.pending_full_render = true;
             app.manga.ui.sfx_panel.pending_full_target = Some(pending);
@@ -2338,6 +2347,219 @@ mod native {
             app.ui.status = msg;
             app.ui.status_error = false;
         }
+    }
+
+    /// The joined island hosts the capsule only in `FloatingJoinedIsland`; ordinary modes keep the
+    /// standalone capsule.
+    fn capsule_is_embedded_in_island(app: &PhotocraftApp) -> bool {
+        let dock = app.manga.ui.nakama_dock.clone();
+        dock.visible && dock.mode == NakamaDockMode::FloatingJoinedIsland
+    }
+
+    fn ensure_nakama_dock_loaded(app: &mut PhotocraftApp) {
+        if app.manga.nakama_dock_loaded {
+            return;
+        }
+        if let Some(value) = app.session.prefs().panel_layout.get(nakama_dock::CONFIG_KEY).cloned()
+            && let Ok(config) = serde_json::from_value::<NakamaDockConfig>(value)
+        {
+            app.manga.ui.nakama_dock = config.sanitized();
+        }
+        app.manga.nakama_dock_loaded = true;
+    }
+
+    fn save_nakama_dock(app: &mut PhotocraftApp) {
+        let Ok(value) = serde_json::to_value(&app.manga.ui.nakama_dock) else { return };
+        app.session.edit_prefs(|prefs| {
+            if !prefs.panel_layout.is_object() {
+                prefs.panel_layout = json!({});
+            }
+            prefs.panel_layout[nakama_dock::CONFIG_KEY] = value;
+        });
+    }
+
+    fn nakama_active_tool(app: &PhotocraftApp) -> NakamaActiveTool {
+        match app.active_tool() {
+            Tool::Balloon => NakamaActiveTool::Balloon,
+            Tool::Screentone if app.manga.ui.kakeami_ui.active_tab == ToneDockTab::Kakeami => NakamaActiveTool::Kakeami,
+            Tool::Screentone => NakamaActiveTool::Screentone,
+            Tool::VectorCurve => NakamaActiveTool::Linework,
+            Tool::Sfx => NakamaActiveTool::Sfx,
+            Tool::Brush => NakamaActiveTool::Brush,
+            Tool::Pencil => NakamaActiveTool::Pencil,
+            _ => NakamaActiveTool::Other,
+        }
+    }
+
+    fn apply_nakama_action(app: &mut PhotocraftApp, action: NakamaAction) {
+        match action {
+            NakamaAction::SelectBalloon => {
+                if app.active_tool() == Tool::Balloon {
+                    let _ = app.run("window.panel.activate", json!({ "panel": "balloon" }));
+                } else {
+                    app.ui.tool = Tool::Balloon;
+                    app.ui.remember_group_tool(Tool::Balloon);
+                }
+            }
+            NakamaAction::SelectScreentone => {
+                app.manga.ui.kakeami_ui.active_tab = ToneDockTab::Screentones;
+                if app.active_tool() == Tool::Screentone {
+                    let _ = app.run("window.panel.activate", json!({ "panel": "screentone" }));
+                } else {
+                    app.ui.tool = Tool::Screentone;
+                    app.ui.remember_group_tool(Tool::Screentone);
+                }
+            }
+            NakamaAction::SelectKakeami => {
+                app.manga.ui.kakeami_ui.active_tab = ToneDockTab::Kakeami;
+                let _ = app.run("window.panel.activate", json!({ "panel": "screentone" }));
+            }
+            NakamaAction::SelectLinework => {
+                let _ = app.run("window.panel.activate", json!({ "panel": "linework" }));
+                app.ui.tool = Tool::VectorCurve;
+                app.ui.remember_group_tool(Tool::VectorCurve);
+            }
+            NakamaAction::SelectSfx => {
+                if app.active_tool() == Tool::Sfx {
+                    let _ = app.run("window.panel.activate", json!({ "panel": "sfx" }));
+                } else {
+                    app.ui.tool = Tool::Sfx;
+                    app.ui.remember_group_tool(Tool::Sfx);
+                }
+            }
+            NakamaAction::SetBlack => {
+                let _ = app.run("tools.setColors", json!({ "foreground": [0.0, 0.0, 0.0, 1.0] }));
+                app.ui.tool_options.brush_clear = false;
+                app.ui.tool_options.pencil_clear = false;
+            }
+            NakamaAction::SetWhite => {
+                let _ = app.run("tools.setColors", json!({ "foreground": [1.0, 1.0, 1.0, 1.0] }));
+                app.ui.tool_options.brush_clear = false;
+                app.ui.tool_options.pencil_clear = false;
+            }
+            NakamaAction::ToggleClear => match app.active_tool() {
+                Tool::Brush => app.ui.tool_options.brush_clear = !app.ui.tool_options.brush_clear,
+                Tool::Pencil => app.ui.tool_options.pencil_clear = !app.ui.tool_options.pencil_clear,
+                _ => {
+                    app.ui.tool = Tool::Brush;
+                    app.ui.remember_group_tool(Tool::Brush);
+                    app.ui.tool_options.brush_clear = true;
+                }
+            },
+            NakamaAction::ResetPosition => {
+                app.manga.ui.nakama_dock.floating_rel_pos = [0.5, 0.85];
+                app.manga.ui.nakama_dock.locker_rel_pos = [0.04, 0.25];
+            }
+            NakamaAction::ConfigChanged => {}
+        }
+    }
+
+    fn apply_nakama_actions(app: &mut PhotocraftApp, actions: Vec<NakamaAction>) {
+        for action in actions {
+            apply_nakama_action(app, action);
+        }
+    }
+
+    fn show_nakama_dock(app: &mut PhotocraftApp, ctx: &egui::Context) {
+        ensure_nakama_dock_loaded(app);
+        let dock = app.manga.ui.nakama_dock.clone();
+        if !dock.visible
+            || app.ui.view.hides_chrome()
+            || !app.ui.dialogs.is_empty()
+            || app.ui.canvas_tool_menu.is_some()
+            || app.ui.layer_menu.is_some()
+            || app.ui.brush_picker.is_some()
+            || app.session.active().is_none()
+        {
+            return;
+        }
+        let canvas_rect = app.last_canvas_rect;
+        if canvas_rect.width() <= 64.0 || canvas_rect.height() <= 64.0 {
+            return;
+        }
+        // Small test viewports keep the canvas free: the dock would cover the whole document.
+        if canvas_rect.width() <= 320.0 || canvas_rect.height() <= 240.0 {
+            return;
+        }
+        let Some(frame) = build_capsule_frame(app) else { return };
+        let is_stroke_active = app.live_stroke.is_some()
+            || app.press_stroke
+            || app.drag.is_some()
+            || app.manga.sfx_create_drag.is_some()
+            || app.manga.ui.sfx_gizmo.has_active_drag()
+            || app.manga.ui.screentone_gizmo.has_active_drag()
+            || app.manga.ui.balloon_gizmo.drag.is_some();
+        let view = NakamaView {
+            canvas_rect,
+            is_stroke_active,
+            active_tool: nakama_active_tool(app),
+            foreground: app.session.tools.foreground,
+            clear_active: match app.active_tool() {
+                Tool::Brush => app.ui.tool_options.brush_clear,
+                Tool::Pencil => app.ui.tool_options.pencil_clear,
+                _ => false,
+            },
+        };
+        let embed = dock.mode == NakamaDockMode::FloatingJoinedIsland
+            && app.session.seam_flags().canvas_capsule
+            && app.ui.panels.canvas_capsule
+            && comic_canvas_capsule::has_active_context(&frame.view());
+        let mut config = std::mem::take(&mut app.manga.ui.nakama_dock);
+        let mut capsule_state = std::mem::take(&mut app.manga.ui.canvas_capsule);
+        let mut tone = app.manga.ui.screentone_ui.clone();
+        let out = if embed {
+            let capsule_view = frame.view();
+            let mut cb = AppCapsuleCallbacks { app };
+            let mut render =
+                |ui: &mut egui::Ui| comic_canvas_capsule::show_embedded(ui, &mut capsule_state, &mut tone, &capsule_view, &mut cb);
+            let capsule: Option<&mut dyn FnMut(&mut egui::Ui) -> comic_canvas_capsule::CapsuleOutput> = Some(&mut render);
+            nakama_dock::show(ctx, &mut config, &view, capsule)
+        } else {
+            nakama_dock::show(ctx, &mut config, &view, None)
+        };
+        app.manga.ui.nakama_dock = config;
+        app.manga.ui.canvas_capsule = capsule_state;
+        app.manga.ui.screentone_ui = tone;
+        if let Some(capsule_out) = out.capsule {
+            apply_capsule_output(app, capsule_out);
+        }
+        apply_nakama_actions(app, out.actions);
+        if out.config_changed || out.drag_stopped {
+            save_nakama_dock(app);
+        }
+    }
+
+    fn show_canvas_capsule(app: &mut PhotocraftApp, ctx: &egui::Context) {
+        // The joined Nakama island draws the capsule itself; never duplicate it.
+        if capsule_is_embedded_in_island(app) {
+            return;
+        }
+        let seam = app.session.seam_flags();
+        if !seam.canvas_capsule
+            || !app.ui.panels.canvas_capsule
+            || app.ui.view.hides_chrome()
+            || !app.ui.dialogs.is_empty()
+            || app.ui.canvas_tool_menu.is_some()
+            || app.ui.layer_menu.is_some()
+            || app.ui.brush_picker.is_some()
+            || app.session.active().is_none()
+        {
+            return;
+        }
+        let Some(frame) = build_capsule_frame(app) else { return };
+        let view = frame.view();
+        let mut capsule = std::mem::take(&mut app.manga.ui.canvas_capsule);
+        let mut tone = app.manga.ui.screentone_ui.clone();
+        let dock = app.manga.ui.nakama_dock.clone();
+        // A pinned macOS bar sits at the bottom edge; raise the capsule above it.
+        let clearance = if dock.visible && !dock.collapsed && dock.mode == NakamaDockMode::PinnedMacOs { 52.0 } else { 0.0 };
+        let out = {
+            let mut cb = AppCapsuleCallbacks { app };
+            comic_canvas_capsule::show_with_clearance(ctx, &mut capsule, &mut tone, &view, &mut cb, clearance)
+        };
+        app.manga.ui.canvas_capsule = capsule;
+        app.manga.ui.screentone_ui = tone;
+        apply_capsule_output(app, out);
     }
 
     fn show_layer_search(app: &mut PhotocraftApp, ctx: &egui::Context) {
@@ -5174,6 +5396,92 @@ mod native {
                 "the box still sits inside the balloon at {balloon_id}"
             );
             assert!(linked_chamber_for_text(&app, LayerId(text_id)).is_none(), "TypeR must not relink and move the box");
+        }
+
+        /// The dock's Clear toggle drives the real Brush/Pencil clear strokes: on live manga layers
+        /// the engine redirects them into a GRAY8 layer mask, never rasterizing the layer.
+        #[test]
+        fn nakama_toggle_clear_drives_real_clear_strokes_on_live_layers() {
+            let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), Services::default());
+            app.background_jobs = false;
+            app.run("file.new", json!({ "name": "Nakama", "width": 800, "height": 600 })).unwrap();
+
+            app.ui.tool = Tool::Brush;
+            assert!(!app.ui.tool_options.brush_clear);
+            apply_nakama_action(&mut app, NakamaAction::ToggleClear);
+            assert!(app.ui.tool_options.brush_clear);
+            apply_nakama_action(&mut app, NakamaAction::SetBlack);
+            assert!(!app.ui.tool_options.brush_clear && !app.ui.tool_options.pencil_clear, "SetBlack resets both clear flags");
+
+            // Live Screentone: a clear Brush stroke lands in a GRAY8 mask, not in pixels.
+            app.ui.tool = Tool::Screentone;
+            screentone_drag_finish(&mut app, [20.0, 20.0], [120.0, 120.0]);
+            let tone_id = {
+                let st = app.session.active().unwrap();
+                let id = st.active_layer.expect("the created tone is active");
+                assert!(st.doc.layer(id).unwrap().is_screentone());
+                id
+            };
+            app.ui.tool = Tool::Brush;
+            app.ui.tool_options.brush_clear = true;
+            let mode = if app.ui.tool_options.brush_clear { "clear" } else { "normal" };
+            app.run("paint.stroke", json!({ "points": [[60.0, 60.0]], "size": 24.0, "mode": mode })).unwrap();
+            let st = app.session.active().unwrap();
+            let layer = st.doc.layer(tone_id).unwrap();
+            assert!(layer.is_screentone(), "clear painting must not rasterize the live tone");
+            let mask = layer.mask.as_ref().expect("a GRAY8 auto-mask was created");
+            assert_eq!(mask.surface.format(), PixelFormat::GRAY8);
+            assert!(mask.value(60, 60) < 0.5, "the stroke erased the mask there");
+            assert!(mask.value(400, 300) > 0.5, "the rest of the mask stays revealed");
+
+            // Live Balloon: the Pencil's clear mode uses its own flag and the same non-destructive mask.
+            app.ui.tool = Tool::Balloon;
+            let created = app.run("shape.balloon.create", json!({ "balloon": ellipse_balloon(41, [120.0, 120.0, 240.0, 160.0]) })).unwrap();
+            let balloon_layer = created["layer"].as_u64().unwrap();
+            app.run("layer.select", json!({ "layer": balloon_layer })).unwrap();
+            app.ui.tool = Tool::Pencil;
+            apply_nakama_action(&mut app, NakamaAction::ToggleClear);
+            assert!(app.ui.tool_options.pencil_clear);
+            let mode = if app.ui.tool_options.pencil_clear { "clear" } else { "normal" };
+            app.run("paint.pencil", json!({ "points": [[200.0, 190.0]], "size": 18.0, "mode": mode })).unwrap();
+            let st = app.session.active().unwrap();
+            let layer = st.doc.layer(LayerId(balloon_layer)).unwrap();
+            assert!(matches!(layer.content, LayerContent::Shape(_)), "the balloon stays a live shape");
+            let mask = layer.mask.as_ref().expect("a GRAY8 auto-mask was created");
+            assert_eq!(mask.surface.format(), PixelFormat::GRAY8);
+            assert!(mask.value(200, 190) < 0.5, "the pencil erased the mask there");
+        }
+
+        /// In `FloatingJoinedIsland` the standalone capsule yields, and the island renders the
+        /// capsule's balloon context (`Text fit:` strip) as its second floor.
+        #[test]
+        fn nakama_island_hosts_the_capsule_and_skips_the_separate_one() {
+            use egui_kittest::Harness;
+            use egui_kittest::kittest::Queryable;
+
+            let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), Services::default());
+            app.background_jobs = false;
+            app.run("file.new", json!({ "width": 800, "height": 600 })).unwrap();
+            let created = app.run("shape.balloon.create", json!({ "balloon": ellipse_balloon(51, [160.0, 120.0, 240.0, 160.0]) })).unwrap();
+            let balloon_layer = created["layer"].as_u64().unwrap();
+            app.run("layer.select", json!({ "layer": balloon_layer })).unwrap();
+            app.manga.ui.nakama_dock.mode = NakamaDockMode::FloatingJoinedIsland;
+            app.manga.ui.nakama_dock.visible = true;
+            app.session.edit_prefs(|prefs| prefs.seam.canvas_capsule = true);
+            app.ui.panels.canvas_capsule = true;
+
+            assert!(capsule_is_embedded_in_island(&app), "the standalone capsule must yield to the island");
+            // The separate capsule returns before drawing in this mode.
+            let ctx = egui::Context::default();
+            show_canvas_capsule(&mut app, &ctx);
+
+            let mut h = Harness::builder()
+                .with_size(egui::vec2(1000.0, 720.0))
+                .with_max_steps(8)
+                .allow_missing_glyphs()
+                .build_ui_state(|ui, app: &mut PhotocraftApp| show_nakama_dock(app, ui.ctx()), app);
+            h.run_steps(4);
+            assert!(h.query_by_label("Text fit:").is_some(), "the balloon capsule context is rendered inside the island");
         }
     }
 }

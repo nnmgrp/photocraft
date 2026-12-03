@@ -129,7 +129,7 @@ pub trait CapsuleCallbacks {
 
 /// Which contextual control set the capsule shows this frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum CapsuleMode {
+pub enum CapsuleMode {
     Idle,
     Selection,
     Type,
@@ -157,6 +157,11 @@ fn capsule_mode(view: &CapsuleView<'_>) -> CapsuleMode {
         return CapsuleMode::Balloon;
     }
     if view.has_selection { CapsuleMode::Selection } else { CapsuleMode::Idle }
+}
+
+/// Does the capsule have something contextual to show (anything but its idle actions)?
+pub fn has_active_context(view: &CapsuleView<'_>) -> bool {
+    capsule_mode(view) != CapsuleMode::Idle
 }
 
 /// Compact `Safe | Outer | Contour` strip, shown for a balloon layer and for a linked text layer.
@@ -295,9 +300,9 @@ fn draw_sfx_ft(ui: &mut Ui, view: &CapsuleView<'_>, out: &mut CapsuleOutput) {
 }
 
 /// Computes the final, clamped capsule position from its state and the current context.
-fn anchor_position(state: &CanvasCapsuleState, view: &CapsuleView<'_>, mode: CapsuleMode) -> Pos2 {
+fn anchor_position(state: &CanvasCapsuleState, view: &CapsuleView<'_>, mode: CapsuleMode, bottom_clearance: f32) -> Pos2 {
     let rect = view.view_xform.rect;
-    let mut base = pos2(rect.center().x, rect.max.y - 56.0);
+    let mut base = pos2(rect.center().x, rect.max.y - 56.0 - bottom_clearance.max(0.0));
     if !state.pinned {
         if view.has_selection {
             if let Some(bounds) = selection_bounds(view) {
@@ -549,9 +554,73 @@ fn draw_context(
     }
 }
 
+/// Draws the capsule's single content row. The floating capsule adds the grip and pin controls;
+/// the embedded (Nakama island) floor draws only the context and settings.
+fn draw_capsule_row(
+    ui: &mut Ui,
+    mode: CapsuleMode,
+    state: &mut CanvasCapsuleState,
+    screentone: &mut ScreentoneUi,
+    view: &CapsuleView<'_>,
+    callbacks: &mut dyn CapsuleCallbacks,
+    t: Tokens,
+    out: &mut CapsuleOutput,
+    grip_and_pin: bool,
+) {
+    ui.spacing_mut().item_spacing = vec2(6.0, 0.0);
+    if grip_and_pin {
+        draw_grip(ui, state, t);
+    }
+    draw_sparkle(ui, callbacks);
+    ui.separator();
+    draw_context(ui, mode, state, screentone, view, callbacks, out);
+    if grip_and_pin {
+        draw_pin(ui, state, callbacks);
+    }
+    draw_settings(ui, state, t, out);
+}
+
 /// Renders the floating Canvas Capsule and returns the actions the host should perform.
 pub fn show(
     ctx: &egui::Context,
+    state: &mut CanvasCapsuleState,
+    screentone: &mut ScreentoneUi,
+    view: &CapsuleView<'_>,
+    callbacks: &mut dyn CapsuleCallbacks,
+) -> CapsuleOutput {
+    show_with_clearance(ctx, state, screentone, view, callbacks, 0.0)
+}
+
+/// [`show`] with the bottom edge raised by `bottom_clearance` px, so a pinned Nakama Dock does not
+/// overlap the capsule (Phase 2A).
+pub fn show_with_clearance(
+    ctx: &egui::Context,
+    state: &mut CanvasCapsuleState,
+    screentone: &mut ScreentoneUi,
+    view: &CapsuleView<'_>,
+    callbacks: &mut dyn CapsuleCallbacks,
+    bottom_clearance: f32,
+) -> CapsuleOutput {
+    let mut out = CapsuleOutput::default();
+    if !view.visible {
+        return out;
+    }
+    let t = Tokens::get(ctx);
+    let mode = capsule_mode(view);
+    let capsule_pos = anchor_position(state, view, mode, bottom_clearance);
+    let frame = capsule_frame(t, state.opacity.clamp(0.3, 1.0));
+    egui::Area::new(Id::unique("canvas_capsule_area")).order(Order::Middle).pivot(egui::Align2::CENTER_TOP).fixed_pos(capsule_pos).show(ctx, |ui| {
+        frame.show(ui, |ui| {
+            ui.horizontal(|ui| draw_capsule_row(ui, mode, state, screentone, view, callbacks, t, &mut out, true));
+        });
+    });
+    out
+}
+
+/// The capsule's content without the floating card, grip or pin: the second floor of the Nakama
+/// Dock's joined island. The host owns the island's frame, position and drag handle.
+pub fn show_embedded(
+    ui: &mut Ui,
     state: &mut CanvasCapsuleState,
     screentone: &mut ScreentoneUi,
     view: &CapsuleView<'_>,
@@ -561,23 +630,9 @@ pub fn show(
     if !view.visible {
         return out;
     }
-    let t = Tokens::get(ctx);
+    let t = Tokens::get(ui.ctx());
     let mode = capsule_mode(view);
-    let capsule_pos = anchor_position(state, view, mode);
-    let frame = capsule_frame(t, state.opacity.clamp(0.3, 1.0));
-    egui::Area::new(Id::unique("canvas_capsule_area")).order(Order::Middle).pivot(egui::Align2::CENTER_TOP).fixed_pos(capsule_pos).show(ctx, |ui| {
-        frame.show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing = vec2(6.0, 0.0);
-                draw_grip(ui, state, t);
-                draw_sparkle(ui, callbacks);
-                ui.separator();
-                draw_context(ui, mode, state, screentone, view, callbacks, &mut out);
-                draw_pin(ui, state, callbacks);
-                draw_settings(ui, state, t, &mut out);
-            });
-        });
-    });
+    ui.horizontal(|ui| draw_capsule_row(ui, mode, state, screentone, view, callbacks, t, &mut out, false));
     out
 }
 
@@ -586,7 +641,10 @@ mod tests {
     use egui::{Context, Rect, Response, Ui, pos2, vec2};
     use photocraft_doc::LayerId;
 
-    use super::{AiBackendChoice, CapsuleMode, CanvasCapsuleState, CapsuleCallbacks, CapsuleOutput, CapsuleView, PANEL, capsule_mode, show};
+    use super::{
+        AiBackendChoice, CapsuleMode, CanvasCapsuleState, CapsuleCallbacks, CapsuleOutput, CapsuleView, PANEL, capsule_mode, has_active_context, show,
+        show_embedded,
+    };
     use crate::BridgeDocId;
     use crate::comic_screentone_panel::{ScreentoneTargetInfo, ScreentoneUi};
     use crate::view::CanvasViewXform;
@@ -731,6 +789,49 @@ mod tests {
             let _ = show(ui.ctx(), &mut state, &mut tone, &sfx_view, &mut callbacks);
         });
         out.textures_delta.clear();
+    }
+
+    /// The Nakama island draws the capsule's content without the floating card: the same context
+    /// sets must render for every mode, and only a non-idle view counts as active context.
+    #[test]
+    fn embedded_capsule_renders_in_all_workflow_contexts() {
+        let ctx = Context::default();
+        let mut state = CanvasCapsuleState::default();
+        let mut tone = ScreentoneUi::default();
+
+        let render = |ctx: &Context, state: &mut CanvasCapsuleState, tone: &mut ScreentoneUi, view: &CapsuleView<'_>| {
+            let mut callbacks = TestCallbacks;
+            let mut out = ctx.run_ui(Default::default(), |ui| {
+                let _ = show_embedded(ui, state, tone, view, &mut callbacks);
+            });
+            out.textures_delta.clear();
+        };
+
+        let idle = sample_view(false, "move", None);
+        assert!(!has_active_context(&idle));
+        render(&ctx, &mut state, &mut tone, &idle);
+
+        let selection = sample_view(true, "marquee", None);
+        assert!(has_active_context(&selection));
+        render(&ctx, &mut state, &mut tone, &selection);
+
+        let type_view = sample_view(false, "type", None);
+        assert_eq!(capsule_mode(&type_view), CapsuleMode::Type);
+        render(&ctx, &mut state, &mut tone, &type_view);
+
+        let tone_view = sample_view(false, "move", Some(tone_target()));
+        assert_eq!(capsule_mode(&tone_view), CapsuleMode::Screentone);
+        render(&ctx, &mut state, &mut tone, &tone_view);
+
+        let mut balloon_view = sample_view(false, "move", None);
+        balloon_view.balloon_fit_mode = Some((LayerId(1), 3, photocraft_doc::vector::BalloonTextFitMode::Outer));
+        assert_eq!(capsule_mode(&balloon_view), CapsuleMode::Balloon);
+        render(&ctx, &mut state, &mut tone, &balloon_view);
+
+        let mut sfx_view = sample_view(false, "move", None);
+        sfx_view.sfx_target = Some((BridgeDocId(1), LayerId(1), photocraft_doc::sfx::SfxData::default()));
+        assert_eq!(capsule_mode(&sfx_view), CapsuleMode::Sfx);
+        render(&ctx, &mut state, &mut tone, &sfx_view);
     }
 
     #[test]

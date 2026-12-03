@@ -573,3 +573,28 @@ Texture:	Текстура:
 Texture Scale:	Масштаб текстуры:
 Reflect Layer Opacity	Прозрачность слоя → размер точек
 Layer opacity shrinks dot size while keeping ink 100% black	Прозрачность слоя уменьшает точки, сохраняя тушь на 100% чёрной
+Nakama Dock	Док «Накама»
+Balloon tool	Инструмент «Баллон»
+Screentone tool	Инструмент «Скринтон»
+Kakeami tool	Инструмент «Какеами»
+Linework tool	Инструмент «Штриховка»
+SFX tool	Инструмент «Звук»
+Set black foreground	Чёрный цвет переднего плана
+Set white foreground	Белый цвет переднего плана
+Erase (clear mode)	Стереть (режим Clear)
+Pinned (macOS)	Закреплён (macOS)
+Floating joined island	Плавающий остров
+Docked toolbar	Встроенная панель
+Floating locker	Плавающий шкафчик
+Sections	Секции
+Tools → Colors	Инструменты → Цвета
+Colors → Tools	Цвета → Инструменты
+Alignment	Выравнивание
+Left	Слева
+Center	По центру
+Right	Справа
+Idle opacity	Прозрачность покоя
+Dim while drawing	Тускнеть при рисовании
+Collapse to tab	Свернуть в язычок
+Reset position	Сбросить позицию
+Expand the Nakama Dock	Развернуть док «Накама»

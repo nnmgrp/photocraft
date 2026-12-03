@@ -11,6 +11,7 @@ pub mod comic_sai_panel;
 pub mod comic_screentone_gizmo;
 pub mod comic_screentone_panel;
 pub mod layer_search;
+pub mod nakama_dock;
 pub mod scrub_wrap;
 pub mod snow_breaks_ui;
 pub mod snow_clean;
@@ -34,6 +35,7 @@ pub struct MangaUiState {
     pub kakeami_ui: comic_kakeami_panel::KakeamiPanelUi,
     pub pages_panel: comic_pages_panel::PagesPanelState,
     pub canvas_capsule: comic_canvas_capsule::CanvasCapsuleState,
+    pub nakama_dock: nakama_dock::NakamaDockConfig,
     pub sfx_panel: sfx_panel::SfxPanelState,
     pub sfx_gizmo: sfx_gizmo::SfxGizmoState,
     pub layer_search_open: bool,
@@ -54,6 +56,7 @@ impl Default for MangaUiState {
             kakeami_ui: comic_kakeami_panel::KakeamiPanelUi::default(),
             pages_panel: comic_pages_panel::PagesPanelState::default(),
             canvas_capsule: comic_canvas_capsule::CanvasCapsuleState::default(),
+            nakama_dock: nakama_dock::NakamaDockConfig::default(),
             sfx_panel: sfx_panel::SfxPanelState::default(),
             sfx_gizmo: sfx_gizmo::SfxGizmoState::default(),
             layer_search_open: false,

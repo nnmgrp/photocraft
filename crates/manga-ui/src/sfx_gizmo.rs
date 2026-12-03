@@ -10,10 +10,10 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 
-use egui::{Color32, CursorIcon, Pos2, Rect, Stroke, pos2, vec2};
+use egui::{Color32, CursorIcon, Pos2, Rect, Stroke, Vec2, pos2, vec2};
 use photocraft_doc::sfx::{
     MAX_SFX_EFFECT_PX, MAX_SFX_LIQUIFY_STROKES, MAX_SFX_SIZE_PT, MAX_SFX_SPLINE_POINTS, SfxBlendEffect, SfxData, SfxFillSource, SfxFreeTransform,
-    SfxGlyphTransform, SfxLiquifyBrush, SfxMeshLattice, SfxShtackFillMode, SfxShtackFillSpec, SfxWarpMode,
+    SfxGlyphTransform, SfxKakeamiV4Mode, SfxLineStyle, SfxLiquifyBrush, SfxMeshLattice, SfxShtackFillMode, SfxShtackFillSpec, SfxWarpMode,
 };
 use photocraft_doc::{Document, LayerId};
 use photocraft_manga_core::sfx_geom::{
@@ -105,6 +105,12 @@ enum DragMode {
     MeshNode { row: usize, col: usize, multi: bool },
     MeshMarquee { start_doc: [f64; 2], cur_doc: [f64; 2], additive: bool },
     Liquify { stroke_start_idx: usize, last_stamp_doc: [f64; 2] },
+    /// `[◈]` halo ring: `normal_doc` is the frozen outward normal of the bottom edge.
+    HaloRing { start_halo: f32, normal_doc: [f64; 2] },
+    /// `[▶]` v3 style expressive handle: screen-space delta is projected onto `normal_scr`.
+    StyleExpressive { start_value: f32, normal_scr: [f32; 2], start_scr: [f32; 2] },
+    /// `KakeEdge` gradient axis: arrow endpoint rotates the angle, round knob moves the ink balance.
+    KakeEdgeAxis { endpoint: bool, center_doc: [f64; 2], dir_doc: [f64; 2], half: f64 },
 }
 
 #[derive(Clone, Debug)]
@@ -316,6 +322,148 @@ fn shadow_center_and_knob_doc(data: &SfxData, rb: [f64; 4]) -> ([f64; 2], [f64; 
     let vis_dist = f64::from(data.vector_shadow.distance_px).max(26.0);
     let knob = [center[0] + rad.cos() * vis_dist, center[1] + rad.sin() * vis_dist];
     (center, knob)
+}
+
+fn quad_center_doc(wc: [[f64; 2]; 4]) -> [f64; 2] {
+    [
+        (wc[0][0] + wc[1][0] + wc[2][0] + wc[3][0]) * 0.25,
+        (wc[0][1] + wc[1][1] + wc[2][1] + wc[3][1]) * 0.25,
+    ]
+}
+
+fn scr_quad(wc: [[f64; 2]; 4], xf: &CanvasViewXform) -> [Pos2; 4] {
+    std::array::from_fn(|i| xf.to_screen(wc[i][0] as f32, wc[i][1] as f32))
+}
+
+fn quad_center_scr(scr: &[Pos2; 4]) -> Pos2 {
+    pos2(
+        (scr[0].x + scr[1].x + scr[2].x + scr[3].x) * 0.25,
+        (scr[0].y + scr[1].y + scr[2].y + scr[3].y) * 0.25,
+    )
+}
+
+/// Outward normal (screen space) of edge `a -> b`, independent of quad winding.
+fn edge_outward_dir_scr(scr: &[Pos2; 4], a: usize, b: usize) -> Vec2 {
+    let d = scr[b] - scr[a];
+    let mut n = vec2(d.y, -d.x);
+    let len = n.length();
+    if len < 1e-4 {
+        return vec2(0.0, 1.0);
+    }
+    n /= len;
+    let mid = scr[a] + d * 0.5;
+    if n.dot(mid - quad_center_scr(scr)) < 0.0 { -n } else { n }
+}
+
+/// Outward normal (doc space) of edge `a -> b`, independent of quad winding.
+fn edge_outward_dir_doc(wc: [[f64; 2]; 4], a: usize, b: usize) -> [f64; 2] {
+    let dx = wc[b][0] - wc[a][0];
+    let dy = wc[b][1] - wc[a][1];
+    let len = dx.hypot(dy).max(1e-9);
+    let mut n = [dy / len, -dx / len];
+    let mid = [(wc[a][0] + wc[b][0]) * 0.5, (wc[a][1] + wc[b][1]) * 0.5];
+    let c = quad_center_doc(wc);
+    if n[0] * (mid[0] - c[0]) + n[1] * (mid[1] - c[1]) < 0.0 {
+        n = [-n[0], -n[1]];
+    }
+    n
+}
+
+fn halo_marker_scr(data: &SfxData, wc: [[f64; 2]; 4], xf: &CanvasViewXform) -> Pos2 {
+    let scr = scr_quad(wc, xf);
+    let n = edge_outward_dir_scr(&scr, 3, 2);
+    let mid = pos2((scr[3].x + scr[2].x) * 0.5, (scr[3].y + scr[2].y) * 0.5);
+    mid + n * (data.line_effect.halo_width_px.max(0.0) * xf.zoom.max(0.05)).max(14.0)
+}
+
+fn hit_halo_ring(data: &SfxData, wc: [[f64; 2]; 4], xf: &CanvasViewXform, at_doc: [f64; 2]) -> bool {
+    let p = xf.to_screen(at_doc[0] as f32, at_doc[1] as f32);
+    halo_marker_scr(data, wc, xf).distance(p) <= HANDLE_HIT_PX
+}
+
+fn expressive_style(data: &SfxData) -> bool {
+    matches!(
+        data.line_effect.style,
+        SfxLineStyle::ShibufudeV3 | SfxLineStyle::SugomiV3 | SfxLineStyle::HeavyStackV3 | SfxLineStyle::KakeamiV4
+    )
+}
+
+fn expressive_value(data: &SfxData) -> f32 {
+    match data.line_effect.style {
+        SfxLineStyle::ShibufudeV3 => data.line_effect.line_width_px,
+        SfxLineStyle::SugomiV3 => data.line_effect.sugomi_spike_amp_pct,
+        SfxLineStyle::HeavyStackV3 => data.line_effect.heavy_stack_intensity_pct,
+        SfxLineStyle::KakeamiV4 => data.line_effect.kakeami_pitch_pct,
+        _ => 0.0,
+    }
+}
+
+fn style_handle_scr(wc: [[f64; 2]; 4], xf: &CanvasViewXform) -> Pos2 {
+    let scr = scr_quad(wc, xf);
+    let n = edge_outward_dir_scr(&scr, 1, 2);
+    let mid = pos2((scr[1].x + scr[2].x) * 0.5, (scr[1].y + scr[2].y) * 0.5);
+    mid + n * 20.0
+}
+
+fn hit_style_expressive(data: &SfxData, wc: [[f64; 2]; 4], xf: &CanvasViewXform, at_doc: [f64; 2]) -> bool {
+    if !expressive_style(data) {
+        return false;
+    }
+    let p = xf.to_screen(at_doc[0] as f32, at_doc[1] as f32);
+    style_handle_scr(wc, xf).distance(p) <= HANDLE_HIT_PX
+}
+
+#[derive(Clone, Copy)]
+struct KakeAxisGeom {
+    center_doc: [f64; 2],
+    dir_doc: [f64; 2],
+    half: f64,
+}
+
+fn kake_edge_active(data: &SfxData) -> bool {
+    data.line_effect.style == SfxLineStyle::KakeamiV4 && data.line_effect.kakeami_mode == SfxKakeamiV4Mode::KakeEdge
+}
+
+fn kake_axis_geom(data: &SfxData, wc: [[f64; 2]; 4]) -> KakeAxisGeom {
+    let center_doc = quad_center_doc(wc);
+    let diag = (wc[2][0] - wc[0][0]).hypot(wc[2][1] - wc[0][1]).max(1.0);
+    let rad = f64::from(data.line_effect.kakeami_gradient_angle_deg).to_radians();
+    KakeAxisGeom { center_doc, dir_doc: [rad.cos(), rad.sin()], half: 0.42 * diag }
+}
+
+fn kake_axis_screen(g: &KakeAxisGeom, xf: &CanvasViewXform) -> (Pos2, Pos2, Pos2) {
+    let s = [g.center_doc[0] - g.dir_doc[0] * g.half, g.center_doc[1] - g.dir_doc[1] * g.half];
+    let e = [g.center_doc[0] + g.dir_doc[0] * g.half, g.center_doc[1] + g.dir_doc[1] * g.half];
+    let s_scr = xf.to_screen(s[0] as f32, s[1] as f32);
+    let e_scr = xf.to_screen(e[0] as f32, e[1] as f32);
+    let d = e_scr - s_scr;
+    let len = d.length();
+    let dir = if len > 1e-4 { d / len } else { vec2(1.0, 0.0) };
+    (s_scr, e_scr, e_scr + dir * 20.0)
+}
+
+fn kake_balance_knob_scr(data: &SfxData, wc: [[f64; 2]; 4], xf: &CanvasViewXform) -> Pos2 {
+    let g = kake_axis_geom(data, wc);
+    let (s, e, _) = kake_axis_screen(&g, xf);
+    let t = (data.line_effect.kakeami_edge_balance_pct / 100.0).clamp(0.0, 1.0);
+    s + (e - s) * t
+}
+
+/// `Some(true)` — gradient arrow endpoint, `Some(false)` — balance knob, `None` — no KakeEdge axis.
+fn hit_kake_axis(data: &SfxData, wc: [[f64; 2]; 4], xf: &CanvasViewXform, at_doc: [f64; 2]) -> Option<bool> {
+    if !kake_edge_active(data) {
+        return None;
+    }
+    let p = xf.to_screen(at_doc[0] as f32, at_doc[1] as f32);
+    let g = kake_axis_geom(data, wc);
+    let (_, _, arrow) = kake_axis_screen(&g, xf);
+    if arrow.distance(p) <= HANDLE_HIT_PX {
+        return Some(true);
+    }
+    if kake_balance_knob_scr(data, wc, xf).distance(p) <= HANDLE_HIT_PX {
+        return Some(false);
+    }
+    None
 }
 
 fn active_stroke_flow_spec(data: &SfxData) -> Option<&SfxShtackFillSpec> {
@@ -1066,6 +1214,77 @@ fn apply_shadow_drag(drag: &ActiveDrag, at_doc: [f64; 2], mods: egui::Modifiers,
     next.validate();
 }
 
+/// `[◈]` halo ring: outward drag grows `halo_width_px` in document pixels (`Shift` = `0.2x`).
+fn apply_halo_drag(drag: &ActiveDrag, at_doc: [f64; 2], mods: egui::Modifiers, next: &mut SfxData) {
+    let DragMode::HaloRing { start_halo, normal_doc } = drag.mode else { return };
+    let delta = (at_doc[0] - drag.start_doc[0]) * normal_doc[0] + (at_doc[1] - drag.start_doc[1]) * normal_doc[1];
+    let k = if mods.shift { 0.2 } else { 1.0 };
+    let v = f64::from(start_halo) + delta * k;
+    next.line_effect.halo_width_px = if v.is_finite() {
+        v.clamp(0.0, f64::from(MAX_SFX_EFFECT_PX)) as f32
+    } else {
+        start_halo
+    };
+    next.validate();
+}
+
+/// `[▶]` expressive v3 handle: screen-space delta drives the per-style parameter (`Shift` = `0.2x`).
+fn apply_style_expressive_drag(drag: &ActiveDrag, at_scr: Pos2, mods: egui::Modifiers, next: &mut SfxData) {
+    let DragMode::StyleExpressive { start_value, normal_scr, start_scr } = drag.mode else { return };
+    let (step, lo, hi) = match next.line_effect.style {
+        SfxLineStyle::ShibufudeV3 => (0.4_f64, 2.0_f64, 140.0_f64),
+        SfxLineStyle::SugomiV3 => (0.5, 10.0, 160.0),
+        SfxLineStyle::HeavyStackV3 => (0.5, 0.0, 100.0),
+        SfxLineStyle::KakeamiV4 => (0.5, 45.0, 250.0),
+        _ => return,
+    };
+    let delta = f64::from(at_scr.x - start_scr[0]) * f64::from(normal_scr[0])
+        + f64::from(at_scr.y - start_scr[1]) * f64::from(normal_scr[1]);
+    let k = if mods.shift { 0.2 } else { 1.0 };
+    let v = f64::from(start_value) + delta * k * step;
+    if !v.is_finite() {
+        return;
+    }
+    let v = v.clamp(lo, hi) as f32;
+    match next.line_effect.style {
+        SfxLineStyle::ShibufudeV3 => next.line_effect.line_width_px = v,
+        SfxLineStyle::SugomiV3 => next.line_effect.sugomi_spike_amp_pct = v,
+        SfxLineStyle::HeavyStackV3 => next.line_effect.heavy_stack_intensity_pct = v,
+        SfxLineStyle::KakeamiV4 => next.line_effect.kakeami_pitch_pct = v,
+        _ => {}
+    }
+    next.validate();
+}
+
+/// `KakeEdge` gradient axis: endpoint rotates the angle (`Shift` snaps 15°), knob moves ink balance.
+fn apply_kake_axis_drag(drag: &ActiveDrag, at_doc: [f64; 2], mods: egui::Modifiers, next: &mut SfxData) {
+    let DragMode::KakeEdgeAxis { endpoint, center_doc, dir_doc, half } = drag.mode else { return };
+    if endpoint {
+        let dx = at_doc[0] - center_doc[0];
+        let dy = at_doc[1] - center_doc[1];
+        if dx.abs() < 1e-9 && dy.abs() < 1e-9 {
+            return;
+        }
+        let mut deg = dy.atan2(dx).to_degrees();
+        if mods.shift {
+            deg = (deg / 15.0).round() * 15.0;
+        }
+        if deg.is_finite() {
+            next.line_effect.kakeami_gradient_angle_deg = deg.clamp(-180.0, 180.0) as f32;
+        }
+    } else {
+        let denom = 2.0 * half;
+        if denom <= 1e-6 {
+            return;
+        }
+        let t = ((at_doc[0] - center_doc[0]) * dir_doc[0] + (at_doc[1] - center_doc[1]) * dir_doc[1] + half) / denom;
+        if t.is_finite() {
+            next.line_effect.kakeami_edge_balance_pct = (t.clamp(0.0, 1.0) * 100.0) as f32;
+        }
+    }
+    next.validate();
+}
+
 /// Steers a single `StrokeFlow` needle's custom angle offset (`Shift` snaps 15°) and length scale.
 fn apply_flow_needle_drag(h: SfxFlowNeedleHandle, at_doc: [f64; 2], mods: egui::Modifiers, next: &mut SfxData) {
     let dx = at_doc[0] - h.end_doc[0];
@@ -1360,8 +1579,28 @@ pub fn pointer(gizmo: &mut SfxGizmoState, view: &SfxView<'_>, ev: CanvasToolEven
 
             let mode = match sfx.warp_mode {
                 SfxWarpMode::Resize => {
-                    if let Some(h) = hit_free_transform(&sfx, rb, geom.world_corners, xf, [x, y]) {
+                    let hit = hit_free_transform(&sfx, rb, geom.world_corners, xf, [x, y]);
+                    if let Some(endpoint) = hit_kake_axis(&sfx, geom.world_corners, xf, [x, y]) {
+                        let g = kake_axis_geom(&sfx, geom.world_corners);
+                        DragMode::KakeEdgeAxis { endpoint, center_doc: g.center_doc, dir_doc: g.dir_doc, half: g.half }
+                    } else if let Some(h) = hit.filter(|h| *h != FreeHandle::Body) {
                         DragMode::Free(h)
+                    } else if hit_style_expressive(&sfx, geom.world_corners, xf, [x, y]) {
+                        let scr = scr_quad(geom.world_corners, xf);
+                        let n = edge_outward_dir_scr(&scr, 1, 2);
+                        let start_scr = xf.to_screen(x as f32, y as f32);
+                        DragMode::StyleExpressive {
+                            start_value: expressive_value(&sfx),
+                            normal_scr: [n.x, n.y],
+                            start_scr: [start_scr.x, start_scr.y],
+                        }
+                    } else if hit_halo_ring(&sfx, geom.world_corners, xf, [x, y]) {
+                        DragMode::HaloRing {
+                            start_halo: sfx.line_effect.halo_width_px,
+                            normal_doc: edge_outward_dir_doc(geom.world_corners, 3, 2),
+                        }
+                    } else if hit == Some(FreeHandle::Body) {
+                        DragMode::Free(FreeHandle::Body)
                     } else {
                         return out;
                     }
@@ -1380,11 +1619,46 @@ pub fn pointer(gizmo: &mut SfxGizmoState, view: &SfxView<'_>, ev: CanvasToolEven
                             return out;
                         }
                         DragMode::SplinePoint { index: sp_idx }
-                    } else if let Some(h) = hit_free_transform(&sfx, rb, geom.world_corners, xf, [x, y]) {
-                        // Allow clicking directly on the Catmull-Rom curve to insert a point when not on a frame handle.
-                        if h == FreeHandle::Body
-                            && let Some(seg_idx) = hit_spline_curve(&sfx, rb, xf, [x, y])
-                        {
+                    } else if let Some(endpoint) = hit_kake_axis(&sfx, geom.world_corners, xf, [x, y]) {
+                        let g = kake_axis_geom(&sfx, geom.world_corners);
+                        DragMode::KakeEdgeAxis { endpoint, center_doc: g.center_doc, dir_doc: g.dir_doc, half: g.half }
+                    } else {
+                        let hit = hit_free_transform(&sfx, rb, geom.world_corners, xf, [x, y]);
+                        if let Some(h) = hit.filter(|h| *h != FreeHandle::Body) {
+                            DragMode::Free(h)
+                        } else if hit_style_expressive(&sfx, geom.world_corners, xf, [x, y]) {
+                            let scr = scr_quad(geom.world_corners, xf);
+                            let n = edge_outward_dir_scr(&scr, 1, 2);
+                            let start_scr = xf.to_screen(x as f32, y as f32);
+                            DragMode::StyleExpressive {
+                                start_value: expressive_value(&sfx),
+                                normal_scr: [n.x, n.y],
+                                start_scr: [start_scr.x, start_scr.y],
+                            }
+                        } else if hit_halo_ring(&sfx, geom.world_corners, xf, [x, y]) {
+                            DragMode::HaloRing {
+                                start_halo: sfx.line_effect.halo_width_px,
+                                normal_doc: edge_outward_dir_doc(geom.world_corners, 3, 2),
+                            }
+                        } else if hit == Some(FreeHandle::Body) {
+                            // Allow clicking directly on the Catmull-Rom curve to insert a point when not on a frame handle.
+                            if let Some(seg_idx) = hit_spline_curve(&sfx, rb, xf, [x, y]) {
+                                let cx = (rb[0] + rb[2]) * 0.5;
+                                let cy = (rb[1] + rb[3]) * 0.5;
+                                let local = apply_homography(&init_inv_h, [x, y]);
+                                let insert_at = seg_idx + 1;
+                                sfx.spline.points.insert(insert_at, [local[0] - cx, local[1] - cy]);
+                                sfx.validate();
+                                out.commands.push(OutCommand::new(
+                                    "sfx.update",
+                                    json!({ "layer": layer_id.0, "sfx": sfx, "coalesce": coalesce, "preview": true }),
+                                ));
+                                out.updated_sfx = Some(sfx.clone());
+                                DragMode::SplinePoint { index: insert_at }
+                            } else {
+                                DragMode::Free(FreeHandle::Body)
+                            }
+                        } else if let Some(seg_idx) = hit_spline_curve(&sfx, rb, xf, [x, y]) {
                             let cx = (rb[0] + rb[2]) * 0.5;
                             let cy = (rb[1] + rb[3]) * 0.5;
                             let local = apply_homography(&init_inv_h, [x, y]);
@@ -1398,46 +1672,40 @@ pub fn pointer(gizmo: &mut SfxGizmoState, view: &SfxView<'_>, ev: CanvasToolEven
                             out.updated_sfx = Some(sfx.clone());
                             DragMode::SplinePoint { index: insert_at }
                         } else {
-                            DragMode::Free(h)
+                            return out;
                         }
-                    } else if let Some(seg_idx) = hit_spline_curve(&sfx, rb, xf, [x, y]) {
-                        let cx = (rb[0] + rb[2]) * 0.5;
-                        let cy = (rb[1] + rb[3]) * 0.5;
-                        let local = apply_homography(&init_inv_h, [x, y]);
-                        let insert_at = seg_idx + 1;
-                        sfx.spline.points.insert(insert_at, [local[0] - cx, local[1] - cy]);
-                        sfx.validate();
-                        out.commands.push(OutCommand::new(
-                            "sfx.update",
-                            json!({ "layer": layer_id.0, "sfx": sfx, "coalesce": coalesce, "preview": true }),
-                        ));
-                        out.updated_sfx = Some(sfx.clone());
-                        DragMode::SplinePoint { index: insert_at }
-                    } else {
-                        return out;
                     }
                 }
                 SfxWarpMode::PerGlyph => {
-                    let tool = gizmo.current_glyph_tool();
-                    let Some(gh) = hit_glyph(&geom, gizmo.selected_glyph, tool, xf, [x, y]) else {
-                        gizmo.selected_glyph = None;
-                        return out;
-                    };
-                    let g_idx = match gh {
-                        GlyphHandle::Body(i)
-                        | GlyphHandle::Rotate(i)
-                        | GlyphHandle::Scale(i)
-                        | GlyphHandle::SkewX(i)
-                        | GlyphHandle::SkewY(i)
-                        | GlyphHandle::Corner(i, _) => i,
-                    };
-                    gizmo.selected_glyph = Some(g_idx);
-                    let (arc_angle_rad, rest_center) = geom
-                        .glyphs
-                        .iter()
-                        .find(|g| g.glyph_index == g_idx)
-                        .map_or((0.0, [(rb[0] + rb[2]) * 0.5, (rb[1] + rb[3]) * 0.5]), |g| (g.arc_angle_rad, g.rest_center));
-                    DragMode::Glyph { handle: gh, arc_angle_rad, rest_center }
+                    // `[◈]` must win over `hit_glyph`: the marker sits next to the frame, but its
+                    // hitbox may still overlap a wide glyph body.
+                    if hit_halo_ring(&sfx, geom.world_corners, xf, [x, y]) {
+                        DragMode::HaloRing {
+                            start_halo: sfx.line_effect.halo_width_px,
+                            normal_doc: edge_outward_dir_doc(geom.world_corners, 3, 2),
+                        }
+                    } else {
+                        let tool = gizmo.current_glyph_tool();
+                        let Some(gh) = hit_glyph(&geom, gizmo.selected_glyph, tool, xf, [x, y]) else {
+                            gizmo.selected_glyph = None;
+                            return out;
+                        };
+                        let g_idx = match gh {
+                            GlyphHandle::Body(i)
+                            | GlyphHandle::Rotate(i)
+                            | GlyphHandle::Scale(i)
+                            | GlyphHandle::SkewX(i)
+                            | GlyphHandle::SkewY(i)
+                            | GlyphHandle::Corner(i, _) => i,
+                        };
+                        gizmo.selected_glyph = Some(g_idx);
+                        let (arc_angle_rad, rest_center) = geom
+                            .glyphs
+                            .iter()
+                            .find(|g| g.glyph_index == g_idx)
+                            .map_or((0.0, [(rb[0] + rb[2]) * 0.5, (rb[1] + rb[3]) * 0.5]), |g| (g.arc_angle_rad, g.rest_center));
+                        DragMode::Glyph { handle: gh, arc_angle_rad, rest_center }
+                    }
                 }
                 SfxWarpMode::MeshLattice => {
                     if let Some((row, col)) = hit_mesh_node(&sfx, rb, xf, [x, y]) {
@@ -1507,6 +1775,19 @@ pub fn pointer(gizmo: &mut SfxGizmoState, view: &SfxView<'_>, ev: CanvasToolEven
                     next = drag.initial_sfx.clone();
                     apply_shadow_drag(&drag, [x, y], mods, &mut next);
                 }
+                DragMode::HaloRing { .. } => {
+                    next = drag.initial_sfx.clone();
+                    apply_halo_drag(&drag, [x, y], mods, &mut next);
+                }
+                DragMode::StyleExpressive { .. } => {
+                    next = drag.initial_sfx.clone();
+                    let cur_scr = view.view_xform.to_screen(x as f32, y as f32);
+                    apply_style_expressive_drag(&drag, cur_scr, mods, &mut next);
+                }
+                DragMode::KakeEdgeAxis { .. } => {
+                    next = drag.initial_sfx.clone();
+                    apply_kake_axis_drag(&drag, [x, y], mods, &mut next);
+                }
                 DragMode::FlowNeedle { handle, moved } => {
                     let h = *handle;
                     let start_scr = view.view_xform.to_screen(drag.start_doc[0] as f32, drag.start_doc[1] as f32);
@@ -1567,6 +1848,29 @@ pub fn pointer(gizmo: &mut SfxGizmoState, view: &SfxView<'_>, ev: CanvasToolEven
                     next = drag.initial_sfx.clone();
                     apply_shadow_drag(&drag, [x, y], mods, &mut next);
                     push_update(&mut drag, next, &mut out, false);
+                }
+                DragMode::HaloRing { .. } | DragMode::StyleExpressive { .. } | DragMode::KakeEdgeAxis { .. } => {
+                    next = drag.initial_sfx.clone();
+                    match &drag.mode {
+                        DragMode::HaloRing { .. } => apply_halo_drag(&drag, [x, y], mods, &mut next),
+                        DragMode::StyleExpressive { .. } => {
+                            let cur_scr = view.view_xform.to_screen(x as f32, y as f32);
+                            apply_style_expressive_drag(&drag, cur_scr, mods, &mut next);
+                        }
+                        DragMode::KakeEdgeAxis { .. } => apply_kake_axis_drag(&drag, [x, y], mods, &mut next),
+                        _ => {}
+                    }
+                    // Always commit one non-preview command on release, even if the last Move
+                    // already reported the same preview state.
+                    if next != drag.initial_sfx {
+                        let mut s = next.clone();
+                        s.validate();
+                        out.commands.push(OutCommand::new(
+                            "sfx.update",
+                            json!({ "layer": drag.layer_id.0, "sfx": s, "coalesce": drag.coalesce, "preview": false }),
+                        ));
+                        out.updated_sfx = Some(next);
+                    }
                 }
                 DragMode::FlowNeedle { handle, moved } => {
                     let start_scr = view.view_xform.to_screen(drag.start_doc[0] as f32, drag.start_doc[1] as f32);
@@ -1644,10 +1948,11 @@ fn free_style_hover_cursor(data: &SfxData, rb: [f64; 4], world_corners: [[f64; 2
     if allow_spline && hit_spline_point(data, rb, xf, at_doc).is_some() {
         return Some(CursorIcon::Grab);
     }
-    if let Some(h) = hit_free_transform(data, rb, world_corners, xf, at_doc) {
-        if allow_spline && h == FreeHandle::Body && hit_spline_curve(data, rb, xf, at_doc).is_some() {
-            return Some(CursorIcon::Crosshair);
-        }
+    if let Some(endpoint) = hit_kake_axis(data, world_corners, xf, at_doc) {
+        return Some(if endpoint { CursorIcon::Alias } else { CursorIcon::ResizeHorizontal });
+    }
+    let hit = hit_free_transform(data, rb, world_corners, xf, at_doc);
+    if let Some(h) = hit.filter(|h| *h != FreeHandle::Body) {
         return Some(match h {
             FreeHandle::Body => CursorIcon::Move,
             FreeHandle::Rotate => CursorIcon::Alias,
@@ -1656,6 +1961,18 @@ fn free_style_hover_cursor(data: &SfxData, rb: [f64; 4], world_corners: [[f64; 2
             FreeHandle::Corner(0) | FreeHandle::Corner(2) => CursorIcon::ResizeNwSe,
             FreeHandle::Corner(_) => CursorIcon::ResizeNeSw,
         });
+    }
+    if hit_style_expressive(data, world_corners, xf, at_doc) {
+        return Some(CursorIcon::ResizeHorizontal);
+    }
+    if hit_halo_ring(data, world_corners, xf, at_doc) {
+        return Some(CursorIcon::ResizeVertical);
+    }
+    if let Some(h) = hit {
+        if allow_spline && h == FreeHandle::Body && hit_spline_curve(data, rb, xf, at_doc).is_some() {
+            return Some(CursorIcon::Crosshair);
+        }
+        return Some(CursorIcon::Move);
     }
     if allow_spline && hit_spline_curve(data, rb, xf, at_doc).is_some() {
         return Some(CursorIcon::Crosshair);
@@ -1677,7 +1994,10 @@ pub fn hover_cursor(gizmo: &SfxGizmoState, view: &SfxView<'_>, cursor_scr: Pos2)
             | DragMode::MeshNode { .. }
             | DragMode::SplinePoint { .. }
             | DragMode::VectorShadow
-            | DragMode::FlowNeedle { .. } => CursorIcon::Grabbing,
+            | DragMode::FlowNeedle { .. }
+            | DragMode::HaloRing { .. }
+            | DragMode::StyleExpressive { .. }
+            | DragMode::KakeEdgeAxis { .. } => CursorIcon::Grabbing,
             DragMode::MeshMarquee { .. } | DragMode::Liquify { .. } => CursorIcon::Crosshair,
         });
     }
@@ -1701,13 +2021,19 @@ pub fn hover_cursor(gizmo: &SfxGizmoState, view: &SfxView<'_>, cursor_scr: Pos2)
     match sfx.warp_mode {
         SfxWarpMode::Resize => free_style_hover_cursor(&sfx, rb, geom.world_corners, xf, at_doc),
         SfxWarpMode::FreeTransform => free_style_hover_cursor(&sfx, rb, geom.world_corners, xf, at_doc),
-        SfxWarpMode::PerGlyph => match hit_glyph(&geom, gizmo.selected_glyph, gizmo.current_glyph_tool(), xf, at_doc)? {
-            GlyphHandle::Body(_) => Some(CursorIcon::Move),
-            GlyphHandle::Rotate(_) => Some(CursorIcon::Alias),
-            GlyphHandle::Scale(_) | GlyphHandle::Corner(_, _) => Some(CursorIcon::ResizeNwSe),
-            GlyphHandle::SkewX(_) => Some(CursorIcon::ResizeHorizontal),
-            GlyphHandle::SkewY(_) => Some(CursorIcon::ResizeVertical),
-        },
+        SfxWarpMode::PerGlyph => {
+            if hit_halo_ring(&sfx, geom.world_corners, xf, at_doc) {
+                Some(CursorIcon::ResizeVertical)
+            } else {
+                match hit_glyph(&geom, gizmo.selected_glyph, gizmo.current_glyph_tool(), xf, at_doc)? {
+                    GlyphHandle::Body(_) => Some(CursorIcon::Move),
+                    GlyphHandle::Rotate(_) => Some(CursorIcon::Alias),
+                    GlyphHandle::Scale(_) | GlyphHandle::Corner(_, _) => Some(CursorIcon::ResizeNwSe),
+                    GlyphHandle::SkewX(_) => Some(CursorIcon::ResizeHorizontal),
+                    GlyphHandle::SkewY(_) => Some(CursorIcon::ResizeVertical),
+                }
+            }
+        }
         SfxWarpMode::MeshLattice => {
             if hit_mesh_node(&sfx, rb, xf, at_doc).is_some() {
                 Some(CursorIcon::Grab)
@@ -1749,6 +2075,13 @@ pub fn draw(painter: &egui::Painter, gizmo: &SfxGizmoState, view: &SfxView<'_>) 
             draw_free_style_gizmo(painter, &sfx, rb, geom.world_corners, xf, accent);
             let flow_handles = gizmo.ensure_flow_handles(&sfx, dpi, &geom);
             draw_flow_needle_handles(painter, &flow_handles, xf, hover_scr);
+            draw_halo_ring(painter, &sfx, geom.world_corners, xf, accent);
+            if expressive_style(&sfx) {
+                draw_style_expressive(painter, geom.world_corners, xf);
+            }
+            if kake_edge_active(&sfx) {
+                draw_kake_axis(painter, &sfx, geom.world_corners, xf);
+            }
         }
         SfxWarpMode::PerGlyph => {
             let fill_handle = Color32::WHITE;
@@ -1794,6 +2127,7 @@ pub fn draw(painter: &egui::Painter, gizmo: &SfxGizmoState, view: &SfxView<'_>) 
             }
             let flow_handles = gizmo.ensure_flow_handles(&sfx, dpi, &geom);
             draw_flow_needle_handles(painter, &flow_handles, xf, hover_scr);
+            draw_halo_ring(painter, &sfx, geom.world_corners, xf, accent);
         }
         SfxWarpMode::MeshLattice => {
             draw_mesh_lattice(painter, &sfx, rb, xf, &gizmo.selected_nodes, accent);
@@ -1820,6 +2154,26 @@ pub fn draw(painter: &egui::Painter, gizmo: &SfxGizmoState, view: &SfxView<'_>) 
                 let r_scr = (gizmo.liquify_radius_px as f32 * xf.zoom).max(4.0);
                 painter.circle_stroke(c_scr, r_scr, Stroke::new(1.4, accent));
             }
+        }
+    }
+    if let Some(drag) = &gizmo.drag {
+        let label = match &drag.mode {
+            DragMode::HaloRing { .. } => Some(format!("Ореол: {:.1} px", sfx.line_effect.halo_width_px)),
+            DragMode::StyleExpressive { .. } => Some(match sfx.line_effect.style {
+                SfxLineStyle::ShibufudeV3 => format!("Лайн: {:.0} px", sfx.line_effect.line_width_px),
+                SfxLineStyle::SugomiV3 => format!("Шипы: {:.0}%", sfx.line_effect.sugomi_spike_amp_pct),
+                SfxLineStyle::HeavyStackV3 => format!("Сила: {:.0}%", sfx.line_effect.heavy_stack_intensity_pct),
+                SfxLineStyle::KakeamiV4 => format!("Шаг: {:.0}%", sfx.line_effect.kakeami_pitch_pct),
+                _ => String::new(),
+            }),
+            DragMode::KakeEdgeAxis { endpoint: true, .. } => {
+                Some(format!("Градиент: {:.0}°", sfx.line_effect.kakeami_gradient_angle_deg))
+            }
+            DragMode::KakeEdgeAxis { .. } => Some(format!("Баланс туши: {:.0}%", sfx.line_effect.kakeami_edge_balance_pct)),
+            _ => None,
+        };
+        if let Some(label) = label && !label.is_empty() {
+            draw_drag_badge(painter, label);
         }
     }
 }
@@ -1953,6 +2307,86 @@ fn draw_flow_needle_handles(painter: &egui::Painter, handles: &[SfxFlowNeedleHan
             }
         }
     }
+}
+
+fn draw_dashed_segment(painter: &egui::Painter, a: Pos2, b: Pos2, stroke: Stroke) {
+    let d = b - a;
+    let len = d.length();
+    if len < 1.0 {
+        return;
+    }
+    let dir = d / len;
+    let mut s = 0.0;
+    while s < len {
+        let e = (s + 6.0).min(len);
+        painter.line_segment([a + dir * s, a + dir * e], stroke);
+        s += 10.0;
+    }
+}
+
+/// Dashed halo contour expanded outward by `halo_width_px` plus the `[◈]` bottom marker.
+fn draw_halo_ring(painter: &egui::Painter, data: &SfxData, wc: [[f64; 2]; 4], xf: &CanvasViewXform, accent: Color32) {
+    let center = quad_center_doc(wc);
+    let halo = f64::from(data.line_effect.halo_width_px.max(0.0));
+    let expanded: [[f64; 2]; 4] = std::array::from_fn(|i| {
+        let dx = wc[i][0] - center[0];
+        let dy = wc[i][1] - center[1];
+        let len = dx.hypot(dy).max(1e-6);
+        [wc[i][0] + dx / len * halo, wc[i][1] + dy / len * halo]
+    });
+    let scr = scr_quad(expanded, xf);
+    let stroke = Stroke::new(1.2, accent.gamma_multiply(0.75));
+    for i in 0..4 {
+        draw_dashed_segment(painter, scr[i], scr[(i + 1) % 4], stroke);
+    }
+    let m = halo_marker_scr(data, wc, xf);
+    let d = 6.0;
+    let pts = vec![m + vec2(0.0, -d), m + vec2(d, 0.0), m + vec2(0.0, d), m + vec2(-d, 0.0)];
+    painter.add(egui::Shape::convex_polygon(pts, Color32::WHITE, Stroke::new(1.3, COLOR_CYAN)));
+    let galley = painter.layout_no_wrap("◈".to_owned(), egui::FontId::proportional(8.5), COLOR_CYAN);
+    painter.galley(m - galley.size() * 0.5, galley, COLOR_CYAN);
+}
+
+/// Amber `[▶]` triangle just outside the right frame edge.
+fn draw_style_expressive(painter: &egui::Painter, wc: [[f64; 2]; 4], xf: &CanvasViewXform) {
+    let scr = scr_quad(wc, xf);
+    let n = edge_outward_dir_scr(&scr, 1, 2);
+    let p = style_handle_scr(wc, xf);
+    let t = vec2(-n.y, n.x);
+    let pts = vec![p + n * 7.0, p - n * 4.0 + t * 6.0, p - n * 4.0 - t * 6.0];
+    painter.add(egui::Shape::convex_polygon(pts, COLOR_AMBER, Stroke::new(1.2, Color32::WHITE)));
+    let galley = painter.layout_no_wrap("▶".to_owned(), egui::FontId::proportional(8.5), Color32::WHITE);
+    painter.galley(p - galley.size() * 0.5, galley, Color32::WHITE);
+}
+
+/// `KakeEdge` gradient axis: angle arrow beyond `+dir` and an ink-balance knob on the axis.
+fn draw_kake_axis(painter: &egui::Painter, data: &SfxData, wc: [[f64; 2]; 4], xf: &CanvasViewXform) {
+    let g = kake_axis_geom(data, wc);
+    let (s, e, arrow) = kake_axis_screen(&g, xf);
+    let d = e - s;
+    let len = d.length();
+    let dir = if len > 1e-4 { d / len } else { vec2(1.0, 0.0) };
+    let line = Stroke::new(1.6, COLOR_CYAN);
+    painter.line_segment([s, e], line);
+    painter.circle_stroke(s, 3.0, Stroke::new(1.2, COLOR_CYAN));
+    let t = vec2(-dir.y, dir.x);
+    painter.add(egui::Shape::convex_polygon(
+        vec![arrow, arrow - dir * 9.0 + t * 4.5, arrow - dir * 9.0 - t * 4.5],
+        COLOR_CYAN,
+        Stroke::new(1.0, Color32::WHITE),
+    ));
+    let knob = kake_balance_knob_scr(data, wc, xf);
+    painter.circle_filled(knob, 5.0, Color32::WHITE);
+    painter.circle_stroke(knob, 5.0, Stroke::new(1.5, COLOR_AMBER));
+}
+
+fn draw_drag_badge(painter: &egui::Painter, label: String) {
+    let Some(pos) = painter.ctx().input(|i| i.pointer.hover_pos()) else { return };
+    let galley = painter.layout_no_wrap(label, egui::FontId::proportional(10.5), Color32::WHITE);
+    let bg = Rect::from_center_size(pos + vec2(0.0, -18.0), galley.size() + vec2(10.0, 6.0));
+    painter.rect_filled(bg, 3.0, Color32::from_rgba_unmultiplied(15, 23, 42, 230));
+    painter.rect_stroke(bg, 3.0, Stroke::new(1.0, COLOR_CYAN), egui::StrokeKind::Inside);
+    painter.galley(bg.min + vec2(5.0, 3.0), galley, Color32::WHITE);
 }
 
 fn draw_mesh_lattice(painter: &egui::Painter, data: &SfxData, rb: [f64; 4], xf: &CanvasViewXform, selected: &[(usize, usize)], accent: Color32) {
@@ -2509,5 +2943,178 @@ mod tests {
         let u_reset = reset.updated_sfx.expect("alt+click reset update");
         let SfxFillSource::ShtackHatch { spec: sr } = &u_reset.fill else { panic!("expected ShtackHatch") };
         assert!(sr.flow_overrides.is_empty(), "Alt+Click must clear manual needle vector");
+    }
+
+    #[test]
+    fn halo_ring_drag_updates_commits_and_cancel_restores_exact_value() {
+        let mut sfx = SfxData { origin: [120.0, 120.0], ..SfxData::default() };
+        sfx.line_effect.halo_width_px = 8.0;
+        let (doc, id) = sfx_doc(sfx.clone());
+        let mut gizmo = SfxGizmoState::default();
+        let geom = gizmo.ensure_geom(&sfx, 72.0).clone();
+        let view = view_for(&doc, id);
+        let marker = halo_marker_scr(&sfx, geom.world_corners, &view.view_xform);
+        let marker_doc = view.view_xform.to_doc(marker);
+        let n = edge_outward_dir_doc(geom.world_corners, 3, 2);
+
+        let down = pointer(&mut gizmo, &view, CanvasToolEvent::Down { x: marker_doc[0], y: marker_doc[1], pressure: 1.0 }, Modifiers::NONE);
+        assert!(down.handled, "[◈] must be clickable");
+        assert!(matches!(gizmo.drag.as_ref().map(|d| &d.mode), Some(DragMode::HaloRing { .. })), "halo must win over body/edge handles");
+
+        let target = [marker_doc[0] + n[0] * 12.0, marker_doc[1] + n[1] * 12.0];
+        let moved = pointer(&mut gizmo, &view, CanvasToolEvent::Move { x: target[0], y: target[1], pressure: 1.0 }, Modifiers::NONE);
+        let u = moved.updated_sfx.expect("halo preview update");
+        assert!(u.line_effect.halo_width_px > 8.0, "outward drag must grow the halo: {}", u.line_effect.halo_width_px);
+        assert!(u.line_effect.halo_width_px.is_finite());
+
+        let up = pointer(&mut gizmo, &view, CanvasToolEvent::Up { x: target[0], y: target[1] }, Modifiers::NONE);
+        assert_eq!(up.commands.len(), 1, "release must emit exactly one commit command");
+        assert_eq!(up.commands[0].id, "sfx.update");
+        assert!(up.updated_sfx.is_some());
+
+        // Fresh drag from the committed value, then cancel → exact restore.
+        let (doc2, id2) = sfx_doc(u.clone());
+        let view2 = view_for(&doc2, id2);
+        let geom2 = gizmo.ensure_geom(&u, 72.0).clone();
+        let marker2 = halo_marker_scr(&u, geom2.world_corners, &view2.view_xform);
+        let marker2_doc = view2.view_xform.to_doc(marker2);
+        let n2 = edge_outward_dir_doc(geom2.world_corners, 3, 2);
+        assert!(pointer(&mut gizmo, &view2, CanvasToolEvent::Down { x: marker2_doc[0], y: marker2_doc[1], pressure: 1.0 }, Modifiers::NONE).handled);
+        let t2 = [marker2_doc[0] + n2[0] * 20.0, marker2_doc[1] + n2[1] * 20.0];
+        assert!(pointer(&mut gizmo, &view2, CanvasToolEvent::Move { x: t2[0], y: t2[1], pressure: 1.0 }, Modifiers::NONE).handled);
+        let cancelled = cancel_drag(&mut gizmo, &view2);
+        let restored = cancelled.updated_sfx.expect("halo restore");
+        assert_eq!(restored.line_effect.halo_width_px, u.line_effect.halo_width_px, "cancel must restore the exact pre-drag halo");
+        assert!(restored.line_effect.halo_width_px.is_finite());
+    }
+
+    #[test]
+    fn style_expressive_handle_updates_all_four_v3_styles_and_cancel_restores() {
+        for style in [SfxLineStyle::ShibufudeV3, SfxLineStyle::SugomiV3, SfxLineStyle::HeavyStackV3, SfxLineStyle::KakeamiV4] {
+            let mut sfx = SfxData { origin: [120.0, 120.0], ..SfxData::default() };
+            sfx.line_effect.style = style;
+            sfx.line_effect.line_width_px = 40.0;
+            sfx.line_effect.sugomi_spike_amp_pct = 60.0;
+            sfx.line_effect.heavy_stack_intensity_pct = 50.0;
+            sfx.line_effect.kakeami_pitch_pct = 120.0;
+
+            let (doc, id) = sfx_doc(sfx.clone());
+            let mut gizmo = SfxGizmoState::default();
+            let geom = gizmo.ensure_geom(&sfx, 72.0).clone();
+            let view = view_for(&doc, id);
+            let scr = scr_quad(geom.world_corners, &view.view_xform);
+            let n = edge_outward_dir_scr(&scr, 1, 2);
+            let handle = style_handle_scr(geom.world_corners, &view.view_xform);
+            let handle_doc = view.view_xform.to_doc(handle);
+            assert!(pointer(&mut gizmo, &view, CanvasToolEvent::Down { x: handle_doc[0], y: handle_doc[1], pressure: 1.0 }, Modifiers::NONE).handled, "{style:?}: [▶] must be clickable");
+            assert!(
+                matches!(gizmo.drag.as_ref().map(|d| &d.mode), Some(DragMode::StyleExpressive { .. })),
+                "{style:?}: expressive handle must win over the frame body"
+            );
+
+            let target = handle + n * 40.0;
+            let target_doc = view.view_xform.to_doc(target);
+            let moved = pointer(&mut gizmo, &view, CanvasToolEvent::Move { x: target_doc[0], y: target_doc[1], pressure: 1.0 }, Modifiers::NONE);
+            let u = moved.updated_sfx.expect("style preview update");
+            let (before, after, lo, hi) = match style {
+                SfxLineStyle::ShibufudeV3 => (40.0, u.line_effect.line_width_px, 2.0, 140.0),
+                SfxLineStyle::SugomiV3 => (60.0, u.line_effect.sugomi_spike_amp_pct, 10.0, 160.0),
+                SfxLineStyle::HeavyStackV3 => (50.0, u.line_effect.heavy_stack_intensity_pct, 0.0, 100.0),
+                _ => (120.0, u.line_effect.kakeami_pitch_pct, 45.0, 250.0),
+            };
+            assert!(after > before, "{style:?}: outward drag must raise the target value ({before} -> {after})");
+            assert!((lo..=hi).contains(&after), "{style:?}: value must stay clamped ({after})");
+            assert!(after.is_finite());
+
+            let up = pointer(&mut gizmo, &view, CanvasToolEvent::Up { x: target_doc[0], y: target_doc[1] }, Modifiers::NONE);
+            assert_eq!(up.commands.len(), 1, "{style:?}: release must emit one commit command");
+
+            // Fresh drag from the committed value, then cancel → exact restore.
+            let (doc2, id2) = sfx_doc(u.clone());
+            let view2 = view_for(&doc2, id2);
+            let geom2 = gizmo.ensure_geom(&u, 72.0).clone();
+            let scr2 = scr_quad(geom2.world_corners, &view2.view_xform);
+            let n2 = edge_outward_dir_scr(&scr2, 1, 2);
+            let h2 = style_handle_scr(geom2.world_corners, &view2.view_xform);
+            let h2_doc = view2.view_xform.to_doc(h2);
+            assert!(pointer(&mut gizmo, &view2, CanvasToolEvent::Down { x: h2_doc[0], y: h2_doc[1], pressure: 1.0 }, Modifiers::NONE).handled);
+            let t2 = h2 + n2 * 24.0;
+            let t2_doc = view2.view_xform.to_doc(t2);
+            assert!(pointer(&mut gizmo, &view2, CanvasToolEvent::Move { x: t2_doc[0], y: t2_doc[1], pressure: 1.0 }, Modifiers::NONE).handled);
+            let cancelled = cancel_drag(&mut gizmo, &view2);
+            let restored = cancelled.updated_sfx.expect("style restore");
+            assert_eq!(expressive_value(&restored), expressive_value(&u), "{style:?}: cancel must restore the exact value");
+        }
+    }
+
+    #[test]
+    fn kake_edge_axis_rotates_angle_and_moves_balance_without_body_interception() {
+        let mut sfx = SfxData { origin: [120.0, 120.0], ..SfxData::default() };
+        sfx.line_effect.style = SfxLineStyle::KakeamiV4;
+        sfx.line_effect.kakeami_mode = SfxKakeamiV4Mode::KakeEdge;
+        sfx.line_effect.kakeami_gradient_angle_deg = 90.0;
+        sfx.line_effect.kakeami_edge_balance_pct = 50.0;
+
+        let (doc, id) = sfx_doc(sfx.clone());
+        let mut gizmo = SfxGizmoState::default();
+        let geom = gizmo.ensure_geom(&sfx, 72.0).clone();
+        let view = view_for(&doc, id);
+        let g = kake_axis_geom(&sfx, geom.world_corners);
+        let (_, _, arrow) = kake_axis_screen(&g, &view.view_xform);
+        let arrow_doc = view.view_xform.to_doc(arrow);
+        assert!(pointer(&mut gizmo, &view, CanvasToolEvent::Down { x: arrow_doc[0], y: arrow_doc[1], pressure: 1.0 }, Modifiers::NONE).handled);
+        assert!(
+            matches!(gizmo.drag.as_ref().map(|d| &d.mode), Some(DragMode::KakeEdgeAxis { endpoint: true, .. })),
+            "arrow must start an angle drag, not a body move"
+        );
+
+        let angle_target = [g.center_doc[0] + 100.0, g.center_doc[1]];
+        let moved = pointer(&mut gizmo, &view, CanvasToolEvent::Move { x: angle_target[0], y: angle_target[1], pressure: 1.0 }, Modifiers::SHIFT);
+        let rotated = moved.updated_sfx.expect("angle preview update");
+        assert!(rotated.line_effect.kakeami_gradient_angle_deg.abs() < 1e-3, "Shift must snap to 0°, got {}", rotated.line_effect.kakeami_gradient_angle_deg);
+        let up = pointer(&mut gizmo, &view, CanvasToolEvent::Up { x: angle_target[0], y: angle_target[1] }, Modifiers::SHIFT);
+        assert_eq!(up.commands.len(), 1, "angle release must emit one commit command");
+
+        // Cancel restores the exact angle.
+        let (doc2, id2) = sfx_doc(rotated.clone());
+        let view2 = view_for(&doc2, id2);
+        let geom2 = gizmo.ensure_geom(&rotated, 72.0).clone();
+        let g2 = kake_axis_geom(&rotated, geom2.world_corners);
+        let (_, _, arrow2) = kake_axis_screen(&g2, &view2.view_xform);
+        let arrow2_doc = view2.view_xform.to_doc(arrow2);
+        assert!(pointer(&mut gizmo, &view2, CanvasToolEvent::Down { x: arrow2_doc[0], y: arrow2_doc[1], pressure: 1.0 }, Modifiers::NONE).handled);
+        let angle_target2 = [g2.center_doc[0], g2.center_doc[1] + 100.0];
+        assert!(pointer(&mut gizmo, &view2, CanvasToolEvent::Move { x: angle_target2[0], y: angle_target2[1], pressure: 1.0 }, Modifiers::NONE).handled);
+        let cancelled_angle = cancel_drag(&mut gizmo, &view2);
+        let restored_angle = cancelled_angle.updated_sfx.expect("angle restore");
+        assert_eq!(restored_angle.line_effect.kakeami_gradient_angle_deg, rotated.line_effect.kakeami_gradient_angle_deg);
+
+        // Balance knob: at 50% it sits at the frame center, where `FreeHandle::Body` would otherwise win.
+        let (doc3, id3) = sfx_doc(rotated.clone());
+        let view3 = view_for(&doc3, id3);
+        let geom3 = gizmo.ensure_geom(&rotated, 72.0).clone();
+        let knob = kake_balance_knob_scr(&rotated, geom3.world_corners, &view3.view_xform);
+        let knob_doc = view3.view_xform.to_doc(knob);
+        assert!(pointer(&mut gizmo, &view3, CanvasToolEvent::Down { x: knob_doc[0], y: knob_doc[1], pressure: 1.0 }, Modifiers::NONE).handled);
+        assert!(
+            matches!(gizmo.drag.as_ref().map(|d| &d.mode), Some(DragMode::KakeEdgeAxis { endpoint: false, .. })),
+            "balance knob must not be intercepted by FreeHandle::Body"
+        );
+
+        let g3 = kake_axis_geom(&rotated, geom3.world_corners);
+        let balance_target = [
+            g3.center_doc[0] + g3.dir_doc[0] * g3.half * 0.5,
+            g3.center_doc[1] + g3.dir_doc[1] * g3.half * 0.5,
+        ];
+        let moved_balance = pointer(&mut gizmo, &view3, CanvasToolEvent::Move { x: balance_target[0], y: balance_target[1], pressure: 1.0 }, Modifiers::NONE);
+        let balanced = moved_balance.updated_sfx.expect("balance preview update");
+        let bal = balanced.line_effect.kakeami_edge_balance_pct;
+        assert!(bal.is_finite() && (0.0..=100.0).contains(&bal), "balance must stay in 0..=100, got {bal}");
+        assert!((bal - 75.0).abs() < 1.0, "half-axis projection must yield ~75%, got {bal}");
+        assert_eq!(balanced.origin, rotated.origin, "balance drag must not move the SFX body");
+
+        let cancelled_balance = cancel_drag(&mut gizmo, &view3);
+        let restored_balance = cancelled_balance.updated_sfx.expect("balance restore");
+        assert_eq!(restored_balance.line_effect.kakeami_edge_balance_pct, rotated.line_effect.kakeami_edge_balance_pct);
     }
 }

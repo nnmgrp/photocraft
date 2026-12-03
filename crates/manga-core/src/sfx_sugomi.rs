@@ -37,9 +37,10 @@ pub struct SugomiVectorGeometry {
 #[inline]
 pub fn compute_sugomi_band_w(stroke_w: f64, glyph_em_px: f64, band_scale_pct: f64) -> f64 {
     let band_cap = (glyph_em_px * 0.18).max(22.0);
+    let base = (stroke_w * 0.46).clamp(3.0, band_cap).min(stroke_w * 0.55);
     let scale = (band_scale_pct / 100.0).clamp(0.30, 2.50);
-    let raw = (stroke_w * 0.46 * scale).clamp(3.0, band_cap);
-    raw.min(stroke_w * 0.55).max(2.0)
+    let max_scaled = (band_cap * scale.max(1.0)).min(stroke_w * (0.55 * scale.clamp(1.0, 1.8)));
+    (base * scale).clamp(2.0, max_scaled.max(2.0))
 }
 
 /// 2D-SDF torn cutout field (`sugomi_v3.py:110-137`) in **document coordinates**
@@ -150,7 +151,7 @@ fn build_fude_ring(ctx: &RingContext<'_>, clear_d: &[f64], ink_d: &[f64]) -> Pol
         lean_ang_arr[i] = (lw * 2.8).tanh() * (34.0 * DEG) * ctx.lean_scale;
     }
 
-    let pitch0 = (ctx.a_c * 0.40 * ctx.pitch_scale).clamp(6.8, 11.6);
+    let pitch0 = ((ctx.a_c * 0.40).clamp(6.8, 11.6) * ctx.pitch_scale).clamp(2.8, 30.0);
     let torn_amp = (ctx.a_c * 0.11).clamp(1.4, 3.0);
     let mut verts = Vec::with_capacity(n * 2);
     let mut s_cur = 0.0_f64;
@@ -173,7 +174,8 @@ fn build_fude_ring(ctx: &RingContext<'_>, clear_d: &[f64], ink_d: &[f64]) -> Pol
             continue;
         }
 
-        let mut step = (pitch0 * (1.14 - 0.28 * e_loc.min(1.2)) * (0.80 + 0.42 * h1(ks.wrapping_add(1)))).max(4.4);
+        let mut step = (pitch0 * (1.14 - 0.28 * e_loc.min(1.2)) * (0.80 + 0.42 * h1(ks.wrapping_add(1))))
+            .max((4.4 * ctx.pitch_scale).clamp(2.0, 9.0));
         let rem = ctx.total - s_cur;
         if rem < 4.0 {
             let (p_q, _, _) = sample_base(ctx.base_pts, ctx.nrm_s, ctx.arc, ctx.total, s_cur);
@@ -254,7 +256,7 @@ fn build_comb_ring(mode: SfxSugomiDirection, ctx: &RingContext<'_>, vsdf: &Vecto
         ink_ax.push(raw_ink);
     }
 
-    let pitch0 = (ctx.a_c * 0.32 * ctx.pitch_scale).clamp(5.6, 9.2);
+    let pitch0 = ((ctx.a_c * 0.32).clamp(5.6, 9.2) * ctx.pitch_scale).clamp(2.4, 24.0);
     let torn_amp = (ctx.a_c * 0.10).clamp(1.4, 2.8);
     let mut verts = Vec::with_capacity(n * 2);
     let mut s_cur = 0.0_f64;
@@ -277,8 +279,8 @@ fn build_comb_ring(mode: SfxSugomiDirection, ctx: &RingContext<'_>, vsdf: &Vecto
             continue;
         }
 
-        let proj_p = (pitch0 * (0.76 + 0.52 * h1(ks.wrapping_add(1)))).max(4.4);
-        let mut step = (proj_p / ac.max(0.35)).min(pitch0 * 2.2).max(4.2);
+        let proj_p = (pitch0 * (0.76 + 0.52 * h1(ks.wrapping_add(1)))).max((4.2 * ctx.pitch_scale).clamp(1.9, 8.5));
+        let mut step = (proj_p / ac.max(0.35)).min(pitch0 * 2.2).max((4.2 * ctx.pitch_scale).clamp(1.9, 8.5));
         let rem = ctx.total - s_cur;
         if rem < 3.6 {
             let (p_q, _, _) = sample_base(ctx.base_pts, ctx.nrm_s, ctx.arc, ctx.total, s_cur);
@@ -862,5 +864,29 @@ mod tests {
         let vsdf = VectorGlyphSdf::from_contour_groups(&groups);
         let teeth = build_inner_hollow_teeth(&groups, &vsdf, 5.0, 0.0, 14.0, 7);
         assert!(teeth.is_empty(), "a_inner = 0.0 must disable inner teeth (no clamp to 3.2)");
+    }
+
+    #[test]
+    fn band_scale_and_spike_pitch_apply_after_base_clamps() {
+        let b200 = compute_sugomi_band_w(40.0, 160.0, 200.0);
+        let b125 = compute_sugomi_band_w(40.0, 160.0, 125.0);
+        assert!(b200 > b125 * 1.25, "band scale must grow after base clamps ({b200} vs {b125})");
+
+        let ring = vec![(0.0, 0.0), (160.0, 0.0), (160.0, 120.0), (0.0, 120.0)];
+        let groups = vec![vec![ring]];
+        let vsdf = VectorGlyphSdf::from_contour_groups(&groups);
+        let mut dense = SfxLineEffect::default();
+        dense.style = SfxLineStyle::SugomiV3;
+        dense.sugomi_spike_pitch_pct = 50.0;
+        let mut sparse = dense.clone();
+        sparse.sugomi_spike_pitch_pct = 200.0;
+        let dense_geom = build_sugomi_v3_from_groups(&groups, &vsdf, 160.0, &dense);
+        let sparse_geom = build_sugomi_v3_from_groups(&groups, &vsdf, 160.0, &sparse);
+        let dense_verts: usize = dense_geom.outer_spiky_polys.iter().map(|p| p.len()).sum();
+        let sparse_verts: usize = sparse_geom.outer_spiky_polys.iter().map(|p| p.len()).sum();
+        assert!(
+            dense_verts > sparse_verts,
+            "pitch 50% ({dense_verts}) must emit more spiky vertices than 200% ({sparse_verts})"
+        );
     }
 }

@@ -2731,9 +2731,25 @@ mod native {
         linked_text_layer: Option<LayerId>,
     }
 
-    fn live_balloon_safe_rect(b: &LiveBalloon) -> photocraft_geom::Rect {
-        let r = b.safe_text_rect();
+    /// The rectangle a chamber's lettering is fitted to, by the balloon's `text_fit_mode`.
+    /// `Contour` creates the text in the safe rectangle and immediately turns it into `Area` type.
+    fn balloon_fit_target(b: &LiveBalloon) -> [f64; 4] {
+        match b.text_fit_mode {
+            BalloonTextFitMode::Safe | BalloonTextFitMode::Contour => b.safe_text_rect(),
+            BalloonTextFitMode::Outer => b.outer_text_rect(),
+        }
+    }
+
+    fn rect_from_xywh_f64(r: [f64; 4]) -> photocraft_geom::Rect {
         photocraft_geom::Rect::from_xywh(r[0].round() as i32, r[1].round() as i32, r[2].max(1.0).round() as u32, r[3].max(1.0).round() as u32)
+    }
+
+    fn balloon_body_is_rect(b: &LiveBalloon) -> bool {
+        matches!(b.body, LiveBalloonBody::Rect { .. } | LiveBalloonBody::ChamferRect { .. })
+    }
+
+    fn live_balloon_target_rect(b: &LiveBalloon) -> photocraft_geom::Rect {
+        rect_from_xywh_f64(balloon_fit_target(b))
     }
 
     fn sort_rects_reading_order(rects: &[photocraft_geom::Rect], rtl: bool) -> Vec<usize> {
@@ -2742,7 +2758,7 @@ mod native {
     }
 
     fn balloon_group_ordered_chambers(layer_id: LayerId, group: &LiveBalloonGroup, rtl: bool) -> Vec<OrderedChamber> {
-        let raw_rects: Vec<photocraft_geom::Rect> = group.items.iter().map(live_balloon_safe_rect).collect();
+        let raw_rects: Vec<photocraft_geom::Rect> = group.items.iter().map(live_balloon_target_rect).collect();
         sort_rects_reading_order(&raw_rects, rtl)
             .into_iter()
             .filter_map(|idx| {
@@ -2787,6 +2803,145 @@ mod native {
             }
         }
         surface
+    }
+
+    /// A white mask standing in for the chamber's true body contour (`Contour` fit mode): the
+    /// closed `text_area_path` is flattened and scanline-filled, so the tail and spikes stay out
+    /// of the fit profile instead of being replaced by an oval over the safe rectangle.
+    fn synthetic_contour_selection(b: &LiveBalloon) -> Option<(Surface, photocraft_geom::Rect)> {
+        let polylines = photocraft_vector::flatten::flatten_path(&b.text_area_path(), 0.5);
+        let (mut x0, mut y0, mut x1, mut y1) = (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+        for polyline in &polylines {
+            for &(x, y) in &polyline.pts {
+                if !x.is_finite() || !y.is_finite() {
+                    continue;
+                }
+                x0 = x0.min(x);
+                y0 = y0.min(y);
+                x1 = x1.max(x);
+                y1 = y1.max(y);
+            }
+        }
+        if !x0.is_finite() || !y0.is_finite() || x1 <= x0 || y1 <= y0 {
+            return None;
+        }
+        let rect = photocraft_geom::Rect::new(x0.floor() as i32, y0.floor() as i32, x1.ceil() as i32, y1.ceil() as i32);
+        if rect.is_empty() {
+            return None;
+        }
+        let mut surface = Surface::new(PixelFormat::RGBA32F);
+        for y in rect.y0..rect.y1 {
+            let sample_y = f64::from(y) + 0.5;
+            let mut crossings: Vec<f64> = Vec::new();
+            for polyline in &polylines {
+                let n = polyline.pts.len();
+                if n < 2 {
+                    continue;
+                }
+                for i in 0..n {
+                    let (ax, ay) = polyline.pts[i];
+                    let (bx, by) = polyline.pts[(i + 1) % n];
+                    if (ay <= sample_y) != (by <= sample_y) {
+                        let t = (sample_y - ay) / (by - ay);
+                        crossings.push(ax + t * (bx - ax));
+                    }
+                }
+            }
+            if crossings.len() < 2 {
+                continue;
+            }
+            crossings.sort_by(f64::total_cmp);
+            for pair in crossings.chunks_exact(2) {
+                let row = photocraft_geom::Rect::new(pair[0].floor() as i32, y, pair[1].ceil() as i32, y + 1);
+                let row = row.intersect(&rect);
+                if !row.is_empty() {
+                    surface.fill_rect(row, &[1.0, 1.0, 1.0, 1.0]);
+                }
+            }
+        }
+        Some((surface, rect))
+    }
+
+    /// The mask the chamber's text wraps in: the true contour for `Contour`, an elliptical (or
+    /// rectangular) silhouette otherwise. The returned surface is in document coordinates.
+    fn fit_surface_for_chamber(st: &DocState, chamber: &OrderedChamber) -> Option<Surface> {
+        if let (Some(blid), Some(bid)) = (chamber.balloon_layer, chamber.balloon_id)
+            && let Some(b) = balloon_of(st, blid, bid)
+            && b.text_fit_mode == BalloonTextFitMode::Contour
+            && let Some((surface, _)) = synthetic_contour_selection(b)
+        {
+            return Some(surface);
+        }
+        Some(synthetic_bubble_selection(chamber.rect, chamber.is_rect))
+    }
+
+    fn balloon_of<'a>(st: &'a DocState, blid: LayerId, bid: u32) -> Option<&'a LiveBalloon> {
+        let layer = st.doc.layer(blid)?;
+        let LayerContent::Shape(sh) = &layer.content else { return None };
+        let Some(LiveShape::BalloonGroup { group }) = &sh.live else { return None };
+        group.items.iter().find(|b| b.id == bid)
+    }
+
+    /// The selected layer when it is a visible balloon group with at least one chamber.
+    fn active_visible_balloon_group(st: &DocState) -> Option<(LayerId, LiveBalloonGroup)> {
+        let id = st.active_layer?;
+        let layer = st.doc.layer(id)?;
+        if !layer.visible {
+            return None;
+        }
+        let LayerContent::Shape(sh) = &layer.content else { return None };
+        let Some(LiveShape::BalloonGroup { group }) = &sh.live else { return None };
+        (!group.items.is_empty()).then(|| (id, group.clone()))
+    }
+
+    /// The selected layer when it is a visible type layer.
+    fn active_text_layer_target(st: &DocState) -> Option<LayerId> {
+        let id = st.active_layer?;
+        let layer = st.doc.layer(id)?;
+        (layer.visible && matches!(layer.content, LayerContent::Text(_))).then_some(id)
+    }
+
+    /// The chamber linked to `text_id`, if any, with the mode its text is fitted in.
+    fn linked_chamber_for_text(app: &PhotocraftApp, text_id: LayerId) -> Option<(LayerId, u32, BalloonTextFitMode)> {
+        let st = app.session.active()?;
+        st.doc.layers.iter().rev().filter(|l| l.visible).find_map(|layer| {
+            let LayerContent::Shape(sh) = &layer.content else { return None };
+            let Some(LiveShape::BalloonGroup { group }) = &sh.live else { return None };
+            group.items.iter().find(|b| b.linked_text_layer == Some(text_id)).map(|b| (layer.id, b.id, b.text_fit_mode))
+        })
+    }
+
+    /// A single-chamber target for an active type layer: its linked balloon chamber, otherwise its
+    /// own box (or its glyph bounds for point text).
+    fn text_layer_chamber(st: &DocState, text_id: LayerId) -> Option<OrderedChamber> {
+        for layer in st.doc.layers.iter().rev().filter(|l| l.visible) {
+            let LayerContent::Shape(sh) = &layer.content else { continue };
+            let Some(LiveShape::BalloonGroup { group }) = &sh.live else { continue };
+            if let Some(b) = group.items.iter().find(|b| b.linked_text_layer == Some(text_id)) {
+                return Some(OrderedChamber {
+                    rect: live_balloon_target_rect(b),
+                    balloon_id: Some(b.id),
+                    balloon_layer: Some(layer.id),
+                    is_rect: balloon_body_is_rect(b),
+                    linked_text_layer: Some(text_id),
+                });
+            }
+        }
+        let layer = st.doc.layer(text_id)?;
+        let LayerContent::Text(t) = &layer.content else { return None };
+        let rect = match &t.shape {
+            photocraft_doc::text::TextShape::Box { x, y, width, height } => {
+                let x0 = f64::from(t.transform.m[4]) + f64::from(*x);
+                let y0 = f64::from(t.transform.m[5]) + f64::from(*y);
+                photocraft_geom::Rect::new(x0.round() as i32, y0.round() as i32, (x0 + f64::from(*width)).round() as i32, (y0 + f64::from(*height)).round() as i32)
+            }
+            _ => layer.surface().map(|s| s.content_bounds()).filter(|b| !b.is_empty()).unwrap_or_else(|| {
+                let x = t.transform.m[4].round() as i32;
+                let y = t.transform.m[5].round() as i32;
+                photocraft_geom::Rect::new(x - 4, y - 4, x + 4, y + 4)
+            }),
+        };
+        Some(OrderedChamber { rect, balloon_id: None, balloon_layer: None, is_rect: true, linked_text_layer: Some(text_id) })
     }
 
     /// A black vector balloon needs inverted (white) lettering. `Uniflash + Solid` keeps its black
@@ -3441,10 +3596,13 @@ mod native {
             final_text =
                 knuth_plass_bubble_wrap_ext(&final_text, bw, bh, font_size, input.doc_dpi, input.preset.horizontal_scale, input.preset.hanging_punctuation);
             let h_scale = if input.preset.horizontal_scale > 1.5 { input.preset.horizontal_scale / 100.0 } else { 1.0 };
+            // Points vs pixels: the box is measured in document px, so both the measured width and
+            // the line height must be converted with the document's dpi before comparing (#1B).
+            let dpi_scale = if input.doc_dpi.is_finite() && input.doc_dpi > 0.0 { input.doc_dpi / 72.0 } else { 1.0 };
             for _ in 0..6 {
                 let lines = final_text.split('\n').count().max(1) as f32;
-                let widest = final_text.split('\n').map(|l| measure_token_width(l, font_size, h_scale)).fold(0.0f32, f32::max);
-                let factor = ((bw * 0.72) / widest.max(1.0)).min((bh * 0.72) / (lines * leading).max(1.0)).min(1.0);
+                let widest = final_text.split('\n').map(|l| measure_token_width(l, font_size * dpi_scale, h_scale)).fold(0.0f32, f32::max);
+                let factor = ((bw * 0.72) / widest.max(1.0)).min((bh * 0.72) / (lines * leading * dpi_scale).max(1.0)).min(1.0);
                 if factor > 0.97 {
                     break;
                 }
@@ -3459,22 +3617,35 @@ mod native {
         (final_text, font_size, leading, err_msg)
     }
 
-    fn apply_chamber_runs_and_stroke(app: &mut PhotocraftApp, layer_id: u64, markup_runs: &[Value], preset: &TextStylePreset, invert_for_dark_bubble: bool) {
+    fn apply_chamber_runs_and_stroke(
+        app: &mut PhotocraftApp,
+        layer_id: u64,
+        markup_runs: &[Value],
+        preset: &TextStylePreset,
+        invert_for_dark_bubble: bool,
+        coalesce: Option<&str>,
+    ) {
         if !markup_runs.is_empty() {
-            let _ = app.run("type.edit", json!({ "layer": layer_id, "runs": markup_runs }));
+            let mut edit = json!({ "layer": layer_id, "runs": markup_runs });
+            if let Some(key) = coalesce {
+                edit["coalesce"] = json!(key);
+            }
+            let _ = app.run("type.edit", edit);
         }
         if preset.stroke_width > 0.0 && !invert_for_dark_bubble {
             let stroke_hex = format!("#{:02x}{:02x}{:02x}", preset.stroke_color[0], preset.stroke_color[1], preset.stroke_color[2]);
-            let _ = app.run(
-                "layer.layerStyle.stroke",
-                json!({
-                    "layer": layer_id,
-                    "size": preset.stroke_width,
-                    "position": "outside",
-                    "color": stroke_hex,
-                    "opacity": (f32::from(preset.stroke_color[3]) / 2.55).round() as u32
-                }),
-            );
+            let mut params = json!({
+                "layer": layer_id,
+                "size": preset.stroke_width,
+                "position": "outside",
+                "color": stroke_hex,
+                "opacity": (f32::from(preset.stroke_color[3]) / 2.55).round() as u32
+            });
+            // A Type-tool session keeps the stroke in its one undo step, like the text edit itself.
+            if let Some(key) = coalesce {
+                params["coalesce"] = json!(key);
+            }
+            let _ = app.run("layer.layerStyle.stroke", params);
         }
     }
 
@@ -3521,7 +3692,9 @@ mod native {
                 let LayerContent::Shape(sh) = &l.content else { return None };
                 let Some(LiveShape::BalloonGroup { group }) = &sh.live else { return None };
                 let mut b = group.items.iter().find(|it| it.id == bid)?.clone();
-                if b.linked_text_layer == Some(LayerId(tid)) {
+                // `Contour` is reasserted even for an unchanged link: a freshly refitted text must
+                // not lose the balloon's `Area` shape to an inline path edit.
+                if b.linked_text_layer == Some(LayerId(tid)) && b.text_fit_mode != BalloonTextFitMode::Contour {
                     return None;
                 }
                 b.linked_text_layer = Some(LayerId(tid));
@@ -3539,100 +3712,9 @@ mod native {
         }
     }
 
-    pub fn handle_typesetter_action(app: &mut PhotocraftApp, action: TypesetterAction) {
-        if app.manga.ui.typesetter.is_blocking_canvas_insertion() {
-            return;
-        }
-        let rtl = app.manga.ui.typesetter.state.options.manga_rtl_reading_order;
-        let (selection_box, auto_clean_params, doc_dpi, doc_size, doc_bounds, fit_surface, chambers, dark_bubble) = {
-            let Some(st) = app.session.active() else {
-                app.ui.status = "Open or create a document to insert text".into();
-                app.ui.status_error = true;
-                return;
-            };
-            let anchor = app.hover_doc.map_or((st.doc.size.width as f32 * 0.5, st.doc.size.height as f32 * 0.5), |[x, y]| (x as f32, y as f32));
-            let vector = balloon_group_at(st, anchor);
-            let detected_raster = if st.doc.selection.is_none() && vector.is_none() {
-                typesetter_adapter::detect_speech_bubble_bounds(&app.manga.ui.typesetter.state, &st.doc, anchor)
-            } else {
-                None
-            };
-            let ordered = match &st.doc.selection {
-                Some(sel) => {
-                    let raw = detect_bubble_chambers(sel, sel.content_bounds());
-                    sort_rects_reading_order(&raw, rtl)
-                        .into_iter()
-                        .map(|i| OrderedChamber { rect: raw[i], balloon_id: None, balloon_layer: None, is_rect: false, linked_text_layer: None })
-                        .collect()
-                }
-                None => match &vector {
-                    Some((blid, g)) => balloon_group_ordered_chambers(*blid, g, rtl),
-                    None => detected_raster
-                        .into_iter()
-                        .map(|r| OrderedChamber { rect: r, balloon_id: None, balloon_layer: None, is_rect: false, linked_text_layer: None })
-                        .collect(),
-                },
-            };
-            let rect_box = |r: photocraft_geom::Rect| [r.x0 as f32, r.y0 as f32, r.width() as f32, r.height() as f32];
-            let sel_box = st
-                .doc
-                .selection
-                .as_ref()
-                .and_then(|sel| {
-                    let b = sel.content_bounds();
-                    (!b.is_empty()).then(|| rect_box(b))
-                })
-                .or_else(|| ordered.first().map(|c| rect_box(c.rect)));
-            let fit_surface = st.doc.selection.clone().or_else(|| ordered.first().map(|c| synthetic_bubble_selection(c.rect, c.is_rect)));
-            let dark = match &st.doc.selection {
-                Some(sel) => {
-                    let art = st.active_layer.and_then(|id| st.doc.layer(id)).and_then(|l| l.surface());
-                    snow_clean::clean_fill_color(art, sel) == [0, 0, 0]
-                }
-                None => vector
-                    .as_ref()
-                    .and_then(|(id, _)| st.doc.layer(*id))
-                    .and_then(|l| match &l.content {
-                        LayerContent::Shape(sh) => Some(vector_balloon_is_dark(sh)),
-                        _ => None,
-                    })
-                    .unwrap_or(false),
-            };
-            let clean = if sel_box.is_some() && app.manga.ui.typesetter.state.options.auto_clean {
-                st.doc.selection.as_ref().map(|sel| {
-                    let art = st.active_layer.and_then(|id| st.doc.layer(id)).and_then(|l| l.surface());
-                    let rgb = snow_clean::clean_fill_color(art, sel);
-                    let hex = format!("#{:02x}{:02x}{:02x}", rgb[0], rgb[1], rgb[2]);
-                    let clean_id = st.doc.layers.iter().find(|l| l.name == snow_clean::CLEAN_LAYER).map(|l| l.id);
-                    (clean_id, hex)
-                })
-            } else {
-                None
-            };
-            (sel_box, clean, st.doc.resolution_dpi, st.doc.size, st.doc.bounds(), fit_surface, ordered, dark)
-        };
-
-        let source_text = if action.preset.all_caps { action.text.to_uppercase() } else { action.text };
-        // Inline `**bold**` / `*italic*` markers become editable character runs after fitting.
-        let (plain_text, markup_words) = parse_script_markup(&source_text);
-        let (line_spacing_sync, minimum_fit_scale_percent, optical_factor) = {
-            let opts = &app.manga.ui.typesetter.state.options;
-            (opts.line_spacing_sync, opts.minimum_fit_scale_percent, opts.optical_baseline_factor)
-        };
-
+    /// The `type.setStyle` payload shared by the normal insertion and the active Text tool session.
+    fn typesetter_style_template(action: &TypesetterAction, hex_color: &str) -> Value {
         let (resolved_family, style_name, faux_bold, faux_italic, weight) = resolve_preset_font(&action.preset);
-        // Lettering contrast is opt-out: an explicit dark fill only inverts TypeR's text when
-        // the Balloons panel's auto-contrast preference is on.
-        let invert_for_dark_bubble = app.manga.ui.balloon_ui.auto_contrast && dark_bubble && typesetter_text_is_dark(action.preset.text_color);
-        let hex_color = if invert_for_dark_bubble {
-            "#ffffffff".to_string()
-        } else {
-            format!(
-                "#{:02x}{:02x}{:02x}{:02x}",
-                action.preset.text_color[0], action.preset.text_color[1], action.preset.text_color[2], action.preset.text_color[3]
-            )
-        };
-        let is_optical = action.preset.measurement_system.is_optical();
         let caps_mode = if action.preset.all_caps {
             "all"
         } else if action.preset.small_caps {
@@ -3647,7 +3729,7 @@ mod native {
         } else {
             "normal"
         };
-        let style_template = json!({
+        json!({
             "font": resolved_family,
             "fontStyle": style_name,
             "weight": weight,
@@ -3662,7 +3744,7 @@ mod native {
             "tracking": action.preset.tracking,
             "horizontalScale": action.preset.horizontal_scale,
             "color": hex_color,
-            "kerning": if is_optical { "optical" } else { "metrics" },
+            "kerning": if action.preset.measurement_system.is_optical() { "optical" } else { "metrics" },
             "hangingRoman": action.preset.hanging_punctuation,
             "firstLineIndent": action.preset.first_line_indent,
             "startIndent": action.preset.start_indent,
@@ -3671,7 +3753,266 @@ mod native {
             "hyphenate": action.preset.hyphenate,
             "direction": action.preset.direction,
             "orientation": preset_orientation_str(&action.preset.orientation),
+        })
+    }
+
+    /// Priority 1 of TypeR insertion: replace the text of the layer the Type tool is editing, in
+    /// the same layer and the same undo session. Returns `false` when the action should fall
+    /// through to the normal selection/balloon insertion.
+    fn handle_typesetter_into_text_edit(app: &mut PhotocraftApp, action: &TypesetterAction, ed: &crate::state::TextEdit) -> bool {
+        let prepared = {
+            let Some(st) = app.session.active() else { return false };
+            if ed.document.is_some_and(|doc| doc != st.doc.id.0) {
+                return false;
+            }
+            let Some(layer) = st.doc.layer(LayerId(ed.layer)) else { return false };
+            let LayerContent::Text(t) = &layer.content else { return false };
+            let current_size = t.char_runs().first().map(|r| r.style.size_pt).filter(|s| s.is_finite() && *s > 0.0);
+            let current_leading = t
+                .char_runs()
+                .first()
+                .and_then(|r| r.style.leading_pt)
+                .filter(|s| s.is_finite() && *s > 0.0)
+                .or_else(|| current_size.map(|s| s * 1.2));
+            let char_count = t.text.chars().count();
+            // Keep the layer's own point size: a 150 pt layer on a 72 dpi scan must not be reset
+            // to the TypeR line's small preset just because TypeR owns the insertion.
+            let box_rect = match &t.shape {
+                photocraft_doc::text::TextShape::Box { x, y, width, height } => Some([
+                    (t.transform.m[4] + f64::from(*x)) as f32,
+                    (t.transform.m[5] + f64::from(*y)) as f32,
+                    *width,
+                    *height,
+                ]),
+                _ => None,
+            };
+            let center = text_layer_center(layer);
+            (current_size, current_leading, char_count, box_rect, center)
+        };
+        let (current_size, current_leading, char_count, box_rect, center) = prepared;
+        // An explicit link wins; otherwise the text centre decides whether it already sits in a
+        // balloon chamber (the Type tool can be editing text placed there by hand).
+        let linked = linked_chamber_for_text(app, LayerId(ed.layer)).or_else(|| {
+            let [cx, cy] = center?;
+            balloon_at_point(app, cx, cy).map(|hit| (hit.layer_id, hit.balloon_id, hit.text_fit_mode))
         });
+        let (selection_box, fit_surface) = match linked {
+            Some((blid, bid, mode)) => {
+                let target = app.session.active().and_then(|st| balloon_of(st, blid, bid)).cloned().map(|b| match mode {
+                    BalloonTextFitMode::Contour => match synthetic_contour_selection(&b) {
+                        Some((surface, r)) => (surface, [r.x0 as f64, r.y0 as f64, r.width() as f64, r.height() as f64]),
+                        None => (synthetic_bubble_selection(rect_from_xywh_f64(balloon_fit_target(&b)), balloon_body_is_rect(&b)), balloon_fit_target(&b)),
+                    },
+                    _ => (synthetic_bubble_selection(rect_from_xywh_f64(balloon_fit_target(&b)), balloon_body_is_rect(&b)), balloon_fit_target(&b)),
+                });
+                match target {
+                    Some((surface, rect)) => (Some([rect[0] as f32, rect[1] as f32, rect[2] as f32, rect[3] as f32]), Some(surface)),
+                    None => (None, None),
+                }
+            }
+            None => (box_rect, None),
+        };
+        let (doc_dpi, doc_bounds) = match app.session.active() {
+            Some(st) => (st.doc.resolution_dpi, st.doc.bounds()),
+            None => return false,
+        };
+        let (line_spacing_sync, minimum_fit_scale_percent) = {
+            let opts = &app.manga.ui.typesetter.state.options;
+            (opts.line_spacing_sync, opts.minimum_fit_scale_percent)
+        };
+        let mut preset = action.preset.clone();
+        if let Some(size) = current_size {
+            preset.font_size = size;
+        }
+        if let Some(leading) = current_leading {
+            preset.leading = leading;
+        }
+        let source_text = if action.preset.all_caps { action.text.to_uppercase() } else { action.text.clone() };
+        let (plain_text, markup_words) = parse_script_markup(&source_text);
+        let (final_text, font_size, leading, fit_err) = fit_text_for_chamber(&ChamberFitInput {
+            raw_text: &plain_text,
+            preset: &preset,
+            fit_surface: fit_surface.as_ref(),
+            selection_box,
+            doc_bounds,
+            doc_dpi,
+            line_spacing_sync,
+            minimum_fit_scale_percent,
+        });
+        if let Some(err) = fit_err {
+            app.ui.status = err;
+            app.ui.status_error = true;
+        }
+        let final_len = final_text.chars().count();
+        let markup_runs = script_markup_run_params(&final_text, &markup_words);
+        let invert = app.manga.ui.balloon_ui.auto_contrast
+            && linked_balloon_is_dark(app, LayerId(ed.layer))
+            && typesetter_text_is_dark(action.preset.text_color);
+        let hex_color = if invert {
+            "#ffffffff".to_string()
+        } else {
+            format!(
+                "#{:02x}{:02x}{:02x}{:02x}",
+                action.preset.text_color[0], action.preset.text_color[1], action.preset.text_color[2], action.preset.text_color[3]
+            )
+        };
+        let mut edit = json!({
+            "layer": ed.layer,
+            "replace": { "start": 0, "end": char_count, "text": final_text },
+            "coalesce": ed.session.clone(),
+        });
+        if let Some([bx, by, bw, bh]) = selection_box {
+            edit["box"] = json!([bx, by, bw, bh]);
+        }
+        if !markup_runs.is_empty() {
+            edit["runs"] = json!(markup_runs);
+        }
+        if app.run("type.edit", edit).is_err() {
+            return false;
+        }
+        let mut style = typesetter_style_template(action, &hex_color);
+        style["layer"] = json!(ed.layer);
+        style["size"] = json!(font_size);
+        style["leading"] = json!(leading);
+        style["coalesce"] = json!(ed.session.clone());
+        if selection_box.is_some() {
+            style["verticalAlign"] = json!("center");
+        }
+        let _ = app.run("type.setStyle", style);
+        apply_chamber_runs_and_stroke(app, ed.layer, &[], &action.preset, invert, Some(ed.session.as_str()));
+        if let Some((blid, bid, BalloonTextFitMode::Contour)) = linked
+            && let Some(path) = balloon_text_area_path(app, blid, bid)
+        {
+            let _ = app.run("type.fillPath", json!({ "layer": ed.layer, "path": path, "coalesce": ed.session.clone() }));
+            let _ = app.run("type.setStyle", json!({ "layer": ed.layer, "align": "center", "verticalAlign": "center", "coalesce": ed.session.clone() }));
+        }
+        if let Some(ed) = app.ui.text_edit.as_mut() {
+            ed.anchor = final_len;
+            ed.caret = final_len;
+            ed.preedit = None;
+        }
+        app.ui.type_insertion_style = None;
+        true
+    }
+
+    pub fn handle_typesetter_action(app: &mut PhotocraftApp, action: TypesetterAction) {
+        if app.manga.ui.typesetter.is_blocking_canvas_insertion() {
+            return;
+        }
+        // Priority 1: the active Text tool session keeps its layer and undo step.
+        if let Some(ed) = app.ui.text_edit.clone()
+            && handle_typesetter_into_text_edit(app, &action, &ed)
+        {
+            return;
+        }
+        let rtl = app.manga.ui.typesetter.state.options.manga_rtl_reading_order;
+        let (selection_box, auto_clean_params, doc_dpi, doc_size, doc_bounds, fit_surface, chambers, dark_bubble) = {
+            let Some(st) = app.session.active() else {
+                app.ui.status = "Open or create a document to insert text".into();
+                app.ui.status_error = true;
+                return;
+            };
+            let anchor = app.hover_doc.map_or((st.doc.size.width as f32 * 0.5, st.doc.size.height as f32 * 0.5), |[x, y]| (x as f32, y as f32));
+            // Priority 2: an active raster selection (a Magic Wand capture) outranks the layer list.
+            let selection = st.doc.selection.clone().filter(|sel| !sel.content_bounds().is_empty());
+            // Priority 3: the selected BalloonGroup, then the selected TextLayer.
+            let active_balloon = active_visible_balloon_group(st);
+            let active_text = if selection.is_none() { active_text_layer_target(st) } else { None };
+            // Priority 4: the balloon under the cursor, then a detected raster bubble.
+            let vector = if selection.is_none() && active_balloon.is_none() && active_text.is_none() {
+                balloon_group_at(st, anchor)
+            } else {
+                None
+            };
+            let detected_raster = if selection.is_none() && active_balloon.is_none() && active_text.is_none() && vector.is_none() {
+                typesetter_adapter::detect_speech_bubble_bounds(&app.manga.ui.typesetter.state, &st.doc, anchor)
+            } else {
+                None
+            };
+            let mut box_target = true;
+            let ordered = if let Some(sel) = &selection {
+                let raw = detect_bubble_chambers(sel, sel.content_bounds());
+                sort_rects_reading_order(&raw, rtl)
+                    .into_iter()
+                    .map(|i| OrderedChamber { rect: raw[i], balloon_id: None, balloon_layer: None, is_rect: false, linked_text_layer: None })
+                    .collect()
+            } else if let Some((blid, g)) = &active_balloon {
+                balloon_group_ordered_chambers(*blid, g, rtl)
+            } else if let Some(tid) = active_text {
+                let chamber = text_layer_chamber(st, tid);
+                box_target = chamber.as_ref().is_some_and(|c| {
+                    c.balloon_id.is_some()
+                        || matches!(st.doc.layer(tid).map(|l| &l.content), Some(LayerContent::Text(t)) if matches!(t.shape, photocraft_doc::text::TextShape::Box { .. }))
+                });
+                chamber.into_iter().collect()
+            } else if let Some((blid, g)) = &vector {
+                balloon_group_ordered_chambers(*blid, g, rtl)
+            } else {
+                detected_raster
+                    .into_iter()
+                    .map(|r| OrderedChamber { rect: r, balloon_id: None, balloon_layer: None, is_rect: false, linked_text_layer: None })
+                    .collect()
+            };
+            let rect_box = |r: photocraft_geom::Rect| [r.x0 as f32, r.y0 as f32, r.width() as f32, r.height() as f32];
+            let sel_box = selection
+                .as_ref()
+                .and_then(|sel| {
+                    let b = sel.content_bounds();
+                    (!b.is_empty()).then(|| rect_box(b))
+                })
+                .or_else(|| box_target.then(|| ordered.first().map(|c| rect_box(c.rect))).flatten());
+            let fit_surface = selection
+                .clone()
+                .or_else(|| box_target.then(|| ordered.first().and_then(|c| fit_surface_for_chamber(st, c))).flatten());
+            let source_balloon_layer = active_balloon.as_ref().map(|(id, _)| *id).or_else(|| vector.as_ref().map(|(id, _)| *id));
+            let dark = match &selection {
+                Some(sel) => {
+                    let art = st.active_layer.and_then(|id| st.doc.layer(id)).and_then(|l| l.surface());
+                    snow_clean::clean_fill_color(art, sel) == [0, 0, 0]
+                }
+                None => source_balloon_layer
+                    .and_then(|id| st.doc.layer(id))
+                    .and_then(|l| match &l.content {
+                        LayerContent::Shape(sh) => Some(vector_balloon_is_dark(sh)),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| active_text.is_some_and(|tid| linked_balloon_is_dark(app, tid))),
+            };
+            let clean = if sel_box.is_some() && app.manga.ui.typesetter.state.options.auto_clean {
+                selection.as_ref().map(|sel| {
+                    let art = st.active_layer.and_then(|id| st.doc.layer(id)).and_then(|l| l.surface());
+                    let rgb = snow_clean::clean_fill_color(art, sel);
+                    let hex = format!("#{:02x}{:02x}{:02x}", rgb[0], rgb[1], rgb[2]);
+                    let clean_id = st.doc.layers.iter().find(|l| l.name == snow_clean::CLEAN_LAYER).map(|l| l.id);
+                    (clean_id, hex)
+                })
+            } else {
+                None
+            };
+            (sel_box, clean, st.doc.resolution_dpi, st.doc.size, st.doc.bounds(), fit_surface, ordered, dark)
+        };
+
+        let source_text = if action.preset.all_caps { action.text.to_uppercase() } else { action.text.clone() };
+        // Inline `**bold**` / `*italic*` markers become editable character runs after fitting.
+        let (plain_text, markup_words) = parse_script_markup(&source_text);
+        let (line_spacing_sync, minimum_fit_scale_percent, optical_factor) = {
+            let opts = &app.manga.ui.typesetter.state.options;
+            (opts.line_spacing_sync, opts.minimum_fit_scale_percent, opts.optical_baseline_factor)
+        };
+
+        // Lettering contrast is opt-out: an explicit dark fill only inverts TypeR's text when
+        // the Balloons panel's auto-contrast preference is on.
+        let invert_for_dark_bubble = app.manga.ui.balloon_ui.auto_contrast && dark_bubble && typesetter_text_is_dark(action.preset.text_color);
+        let hex_color = if invert_for_dark_bubble {
+            "#ffffffff".to_string()
+        } else {
+            format!(
+                "#{:02x}{:02x}{:02x}{:02x}",
+                action.preset.text_color[0], action.preset.text_color[1], action.preset.text_color[2], action.preset.text_color[3]
+            )
+        };
+        let is_optical = action.preset.measurement_system.is_optical();
+        let style_template = typesetter_style_template(&action, &hex_color);
 
         if let Some((clean_layer_id, hex_fill)) = auto_clean_params {
             if let Some(clean_id) = clean_layer_id {
@@ -3718,7 +4059,11 @@ mod native {
             let mut pending_links: Vec<(LayerId, u32, u64)> = Vec::new();
             for (idx, chamber) in chambers.iter().enumerate() {
                 let raw_part = parts.get(idx).cloned().unwrap_or_default();
-                let part_surface = synthetic_bubble_selection(chamber.rect, chamber.is_rect);
+                let part_surface = app
+                    .session
+                    .active()
+                    .and_then(|st| fit_surface_for_chamber(st, chamber))
+                    .unwrap_or_else(|| synthetic_bubble_selection(chamber.rect, chamber.is_rect));
                 let part_box = [chamber.rect.x0 as f32, chamber.rect.y0 as f32, chamber.rect.width() as f32, chamber.rect.height() as f32];
                 let (part_text, part_size, part_leading, fit_err) = fit_text_for_chamber(&ChamberFitInput {
                     raw_text: &raw_part,
@@ -3741,7 +4086,7 @@ mod native {
                 let params = make_create_params(&part_text, part_size, part_leading, Some(part_box));
                 if let Some(tid) = upsert_chamber_text(app, chamber.linked_text_layer, &part_style, params, &part_text, true) {
                     let part_runs = script_markup_run_params(&part_text, &markup_words);
-                    apply_chamber_runs_and_stroke(app, tid, &part_runs, &action.preset, invert_for_dark_bubble);
+                    apply_chamber_runs_and_stroke(app, tid, &part_runs, &action.preset, invert_for_dark_bubble, None);
                     created.push(tid);
                     if let (Some(blid), Some(bid)) = (chamber.balloon_layer, chamber.balloon_id) {
                         pending_links.push((blid, bid, tid));
@@ -3782,7 +4127,7 @@ mod native {
         let params = make_create_params(&final_text, font_size, leading, selection_box);
         let existing_single = chambers.first().and_then(|c| c.linked_text_layer);
         if let Some(layer_id) = upsert_chamber_text(app, existing_single, &single_style, params, &final_text, false) {
-            apply_chamber_runs_and_stroke(app, layer_id, &markup_runs, &action.preset, invert_for_dark_bubble);
+            apply_chamber_runs_and_stroke(app, layer_id, &markup_runs, &action.preset, invert_for_dark_bubble, None);
             if let Some(ch) = chambers.first()
                 && let (Some(blid), Some(bid)) = (ch.balloon_layer, ch.balloon_id)
             {
@@ -4558,6 +4903,152 @@ mod native {
             flush_pending_sfx_bake(&mut app);
             assert!(app.manga.sfx_gpu_live_draft.is_none());
             assert!(app.manga.sfx_gpu_layer_cleared.is_none());
+        }
+
+        /// TypeR insertion into an active Type-tool session replaces the text in the same layer and
+        /// keeps the session's undo step; Cancel still undoes the whole coalesced edit.
+        #[test]
+        fn typesetter_insert_replaces_active_text_edit_in_place() {
+            let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), Services::default());
+            // Synchronous commands keep the coalescing key on the document, so Cancel's undo is
+            // observable here (background jobs hand the edit to a job session).
+            app.background_jobs = false;
+            app.run("file.new", json!({ "name": "Edit", "width": 800, "height": 600 })).unwrap();
+            let created = app.run("type.create", json!({ "text": "Lorem ipsum", "size": 24.0, "x": 120.0, "y": 160.0 })).unwrap();
+            let text_id = created["layer"].as_u64().unwrap();
+            let doc_id = app.session.active().unwrap().doc.id.0;
+            app.ui.text_edit = Some(crate::state::TextEdit {
+                layer: text_id,
+                document: Some(doc_id),
+                caret: 11,
+                anchor: 0,
+                session: "typesetter-edit".into(),
+                created: false,
+                mask: false,
+                dragging: false,
+                resize: None,
+                preedit: Some((0, 0)),
+            });
+            let layers_before = app.session.active().unwrap().doc.layers.len();
+
+            let preset = TextStylePreset { all_caps: false, font_size: 14.0, ..TextStylePreset::default() };
+            handle_typesetter_action(&mut app, TypesetterAction { text: "Replacement line".to_string(), preset });
+
+            let st = app.session.active().unwrap();
+            assert_eq!(st.doc.layers.len(), layers_before, "TypeR must not spawn a second type layer");
+            let LayerContent::Text(t) = &st.doc.layer(LayerId(text_id)).unwrap().content else { panic!("expected the edited text layer") };
+            assert_eq!(t.text, "Replacement line");
+            let ed = app.ui.text_edit.as_ref().expect("the Text tool session stays open on the same layer");
+            assert_eq!(ed.layer, text_id);
+            assert_eq!(ed.session, "typesetter-edit");
+            let len = "Replacement line".chars().count();
+            assert_eq!(ed.caret, len, "the caret moves to the end without a selection");
+            assert_eq!(ed.anchor, len, "no text stays selected");
+            assert!(ed.preedit.is_none());
+            assert!(app.ui.type_insertion_style.is_none());
+
+            crate::tools::type_tool::cancel(&mut app);
+            assert!(app.ui.text_edit.is_none(), "Cancel closes the session");
+            let st = app.session.active().unwrap();
+            assert_eq!(st.doc.layers.len(), layers_before, "Cancel keeps the pre-existing layer");
+            let LayerContent::Text(t) = &st.doc.layer(LayerId(text_id)).unwrap().content else { panic!("the layer survives Cancel") };
+            assert_eq!(t.text, "Lorem ipsum", "Cancel undoes the coalesced session step");
+        }
+
+        /// A selected balloon with a tail is a TypeR target even when the cursor is elsewhere:
+        /// `Contour` turns the text into `Area` type following the tail-free body, `Outer` refits
+        /// the same linked layer into the wider tail-free box.
+        #[test]
+        fn typesetter_insert_targets_selected_balloon_with_tail() {
+            use photocraft_doc::vector::{LiveBalloonTail, TailPreset};
+
+            let mut app = new_balloon_app();
+            let b = LiveBalloon {
+                id: 7,
+                body: LiveBalloonBody::Ellipse { rect: [120.0, 100.0, 240.0, 160.0], squircle: 0.2 },
+                tails: vec![LiveBalloonTail {
+                    id: 1,
+                    preset: TailPreset::Wedge,
+                    perimeter_t: 0.35,
+                    mouth_width: 26.0,
+                    tip: [420.0, 340.0],
+                    bend: 0.0,
+                    bubbles: 3,
+                    bubble_radius: 10.0,
+                }],
+                text_fit_mode: BalloonTextFitMode::Contour,
+                ..LiveBalloon::default()
+            };
+            let created = app.run("shape.balloon.create", json!({ "balloon": b })).unwrap();
+            let shape_id = created["layer"].as_u64().unwrap();
+            app.run("layer.select", json!({ "layer": shape_id })).unwrap();
+            app.hover_doc = None;
+
+            let preset = TextStylePreset { all_caps: false, font_size: 12.0, ..TextStylePreset::default() };
+            handle_typesetter_action(&mut app, TypesetterAction { text: "Tail-free lettering".to_string(), preset: preset.clone() });
+
+            let st = app.session.active().unwrap();
+            let LayerContent::Shape(sh) = &st.doc.layer(LayerId(shape_id)).unwrap().content else { panic!("expected shape") };
+            let Some(LiveShape::BalloonGroup { group }) = &sh.live else { panic!("expected balloon group") };
+            let tid = group.items[0].linked_text_layer.expect("TypeR links the new text at once");
+            let LayerContent::Text(t) = &st.doc.layer(tid).unwrap().content else { panic!("expected text") };
+            assert!(
+                matches!(t.shape, photocraft_doc::text::TextShape::Area { .. }),
+                "Contour makes area text, got {:?}",
+                t.shape
+            );
+            let body = group.items[0].text_area_path();
+            let (bx0, by0, bx1, by1) = body.control_bounds().expect("body contour bounds");
+            let photocraft_doc::text::TextShape::Area { path } = &t.shape else { unreachable!() };
+            let (px0, py0, px1, py1) = path.control_bounds().expect("area path bounds");
+            let (ox, oy) = (t.transform.m[4], t.transform.m[5]);
+            assert!((px0 + ox - bx0).abs() < 2.0 && (py0 + oy - by0).abs() < 2.0, "area follows the body contour");
+            assert!((px1 + ox - bx1).abs() < 2.0 && (py1 + oy - by1).abs() < 2.0, "area follows the body contour");
+            assert!(by1 < 330.0, "the tail tip lies outside the body contour: {by1}");
+
+            // Outer mode refits the same linked layer into the wider tail-free body box.
+            let safe_w = group.items[0].safe_text_rect()[2];
+            apply_balloon_fit_mode(&mut app, LayerId(shape_id), 7, BalloonTextFitMode::Outer);
+            app.run("layer.select", json!({ "layer": shape_id })).unwrap();
+            handle_typesetter_action(&mut app, TypesetterAction { text: "Outer lettering".to_string(), preset });
+
+            let st = app.session.active().unwrap();
+            let LayerContent::Shape(sh) = &st.doc.layer(LayerId(shape_id)).unwrap().content else { panic!("expected shape") };
+            let Some(LiveShape::BalloonGroup { group }) = &sh.live else { panic!("expected balloon group") };
+            assert_eq!(group.items[0].linked_text_layer, Some(tid), "Outer updates the same linked layer");
+            let LayerContent::Text(t) = &st.doc.layer(tid).unwrap().content else { panic!("expected text") };
+            let w = match &t.shape {
+                photocraft_doc::text::TextShape::Box { width, .. } => f64::from(*width),
+                other => panic!("Outer is box text, got {other:?}"),
+            };
+            assert!(w > safe_w + 5.0, "Outer box ({w}) is wider than the safe rect ({safe_w})");
+        }
+
+        /// The non-contour fallback converts points to pixels with the document's dpi: at 600 dpi
+        /// the same narrow box needs a much smaller pt size than at 72 dpi.
+        #[test]
+        fn fallback_fit_uses_dpi_scale_between_pt_and_px() {
+            let preset = TextStylePreset { all_caps: false, font_size: 300.0, leading: 360.0, ..TextStylePreset::default() };
+            let bounds = photocraft_geom::Rect::new(0, 0, 800, 600);
+            let fit = |dpi: f32| {
+                let input = ChamberFitInput {
+                    raw_text: "WIDE",
+                    preset: &preset,
+                    fit_surface: None,
+                    selection_box: Some([0.0, 0.0, 300.0, 200.0]),
+                    doc_bounds: bounds,
+                    doc_dpi: dpi,
+                    line_spacing_sync: true,
+                    minimum_fit_scale_percent: 100.0,
+                };
+                fit_text_for_chamber(&input)
+            };
+            let (_, size_72, _, err_72) = fit(72.0);
+            let (_, size_600, _, err_600) = fit(600.0);
+            assert!(err_72.is_none() && err_600.is_none());
+            assert!(size_72 < 300.0 && size_600 < 300.0, "both sizes shrink to the narrow box: {size_72} / {size_600}");
+            assert!(size_600 < size_72, "600 dpi fits a smaller pt size: {size_600} vs {size_72}");
+            assert!(size_72 / size_600 > 7.0, "the pt/px conversion is applied: {size_72} / {size_600}");
         }
     }
 }

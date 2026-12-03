@@ -1493,3 +1493,200 @@ fn gpu_kakeami_v4_all_modes_kake_edge_gradient_and_health() {
     assert_eq!(health.errors(), 0, "expected 0 uncaptured wgpu errors");
     assert!(health.fault().is_none(), "expected healthy device, got {:?}", health.fault());
 }
+
+fn heavy_scene<'a>(
+    data: &'a SfxData,
+    face: &'a [Vec<(f64, f64)>],
+    body: Vec<SfxGpuRibbonStrip<'a>>,
+    tails: Vec<SfxGpuRibbonStrip<'a>>,
+    slits: Vec<SfxGpuRibbonStrip<'a>>,
+    stroke_w: f32,
+) -> SfxGpuScene<'a> {
+    SfxGpuScene {
+        data,
+        full_bounds: Rect::from_xywh(16, 16, 224, 224),
+        glyph_em_px: 160.0,
+        face_contours: face,
+        line_polygons: &[],
+        primary_shtack_polygons: &[],
+        secondary_shtack_polygons: &[],
+        effect_shtack_polygons: &[],
+        seg_contours: Vec::new(),
+        primary_dry_vector_cuts: &[],
+        effect_dry_vector_cuts: &[],
+        shibufude_splatter_polygons: &[],
+        sugomi_hole_polygons: &[],
+        sugomi_inner_teeth_polygons: &[],
+        sugomi_band_w_px: 0.0,
+        sugomi_hw_in_px: 0.0,
+        v3_body_ribbons: body,
+        heavy_bite_polygons: &[],
+        heavy_tail_ribbons: tails,
+        heavy_slit_ribbons: slits,
+        v3_stroke_w_px: stroke_w,
+        kakeami_w_scale: 1.0,
+        kakeami_grad_axis: [0.0, 1.0],
+        kakeami_grad_range: [48.0, 160.0],
+        kakeami_perp_range: [-208.0, 160.0],
+    }
+}
+
+#[test]
+fn gpu_v3_33_fence_angle_kin_band_fude_tail_kakeedge_balance_and_health() {
+    let Some(mut g) = gpu() else { return };
+    let health = DeviceHealth::watch(&g.device);
+    g.renderer.set_health(health.clone());
+
+    let face = holed_square_contours(48.0, 48.0, 160.0);
+    let body_l = [[52.0_f32, 52.0], [204.0, 52.0], [204.0, 204.0]];
+    let body_r = [[52.0_f32, 82.0], [174.0, 82.0], [174.0, 204.0]];
+    let tail_l = [[110.0_f32, 60.0], [156.0, 60.0]];
+    let tail_r = [[110.0_f32, 70.0], [156.0, 70.0]];
+    let slit_l = [[187.0_f32, 120.0], [187.0, 170.0]];
+    let slit_r = [[192.0_f32, 120.0], [192.0, 170.0]];
+
+    let make_data = |mode: SfxHeavyStackMode| {
+        let mut data = SfxData { fill: SfxFillSource::None, ..SfxData::default() };
+        data.line_effect.style = SfxLineStyle::HeavyStackV3;
+        data.line_effect.heavy_stack_mode = mode;
+        data.line_effect.line_color = Color::BLACK;
+        data.line_effect.halo_width_px = 0.0;
+        data.validate();
+        data
+    };
+
+    // 1. FgsfdsFence at angle 25° / pitch 75%.
+    let mut fence = make_data(SfxHeavyStackMode::FgsfdsFence);
+    fence.line_effect.heavy_stack_fence_angle_deg = 25.0;
+    fence.line_effect.heavy_stack_fence_pitch_pct = 75.0;
+    let fence_scene = heavy_scene(
+        &fence,
+        &face,
+        vec![SfxGpuRibbonStrip { left: &body_l, right: &body_r }],
+        Vec::new(),
+        Vec::new(),
+        30.0,
+    );
+    let fence_surf = g
+        .renderer
+        .render_tiled_to_surface(&g.device, &g.queue, &fence_scene, PixelFormat::RGBA8)
+        .unwrap_or_else(|e| panic!("Fence angle=25/pitch=75 failed: {}", e.0));
+    assert!(!fence_surf.content_bounds().is_empty(), "Fence angle=25 rendered empty");
+
+    // 2. Kin at band 140% / slit 160%.
+    let mut kin = make_data(SfxHeavyStackMode::Kin);
+    kin.line_effect.heavy_stack_kin_band_pct = 140.0;
+    kin.line_effect.heavy_stack_slit_pct = 160.0;
+    let kin_scene = heavy_scene(
+        &kin,
+        &face,
+        vec![SfxGpuRibbonStrip { left: &body_l, right: &body_r }],
+        Vec::new(),
+        vec![SfxGpuRibbonStrip { left: &slit_l, right: &slit_r }],
+        30.0,
+    );
+    let kin_surf = g
+        .renderer
+        .render_tiled_to_surface(&g.device, &g.queue, &kin_scene, PixelFormat::RGBA8)
+        .unwrap_or_else(|e| panic!("Kin band=140/slit=160 failed: {}", e.0));
+    assert!(!kin_surf.content_bounds().is_empty(), "Kin band=140 rendered empty");
+
+    // 3. Fude with tails at 180%.
+    let mut fude = make_data(SfxHeavyStackMode::Fude);
+    fude.line_effect.heavy_stack_tail_pct = 180.0;
+    let fude_scene = heavy_scene(
+        &fude,
+        &face,
+        Vec::new(),
+        vec![SfxGpuRibbonStrip { left: &tail_l, right: &tail_r }],
+        Vec::new(),
+        30.0,
+    );
+    let fude_surf = g
+        .renderer
+        .render_tiled_to_surface(&g.device, &g.queue, &fude_scene, PixelFormat::RGBA8)
+        .unwrap_or_else(|e| panic!("Fude tail=180 failed: {}", e.0));
+    assert!(!fude_surf.content_bounds().is_empty(), "Fude tail=180 rendered empty");
+
+    // 4. KakeEdge: 85% ink balance must keep strictly more dense pixels than 15%.
+    let mut kake_edge_storage: Vec<(Vec<[f32; 2]>, Vec<[f32; 2]>)> = Vec::new();
+    for k in 0..7 {
+        let y = 60.0 + (k as f32) * 22.0;
+        kake_edge_storage.push((vec![[54.0, y - 1.2], [202.0, y - 1.2]], vec![[54.0, y + 1.2], [202.0, y + 1.2]]));
+    }
+    for k in 0..10 {
+        let x = 60.0 + (k as f32) * 15.0;
+        kake_edge_storage.push((vec![[x - 1.2, 108.0], [x - 1.2, 200.0]], vec![[x + 1.2, 108.0], [x + 1.2, 200.0]]));
+    }
+    let kake_edge_ribbons: Vec<SfxGpuRibbonStrip<'_>> = kake_edge_storage
+        .iter()
+        .map(|(l, r)| SfxGpuRibbonStrip { left: l, right: r })
+        .collect();
+
+    let mut ink_at_15 = 0usize;
+    let mut ink_at_85 = 0usize;
+    for balance in [15.0_f32, 85.0] {
+        let mut data = SfxData { fill: SfxFillSource::None, ..SfxData::default() };
+        data.line_effect.style = SfxLineStyle::KakeamiV4;
+        data.line_effect.kakeami_mode = SfxKakeamiV4Mode::KakeEdge;
+        data.line_effect.kakeami_edge_balance_pct = balance;
+        data.line_effect.kakeami_pitch_pct = 75.0;
+        data.line_effect.kakeami_stroke_width_pct = 140.0;
+        data.line_effect.kakeami_wobble_pct = 200.0;
+        data.line_effect.line_color = Color::BLACK;
+        data.line_effect.halo_width_px = 0.0;
+        data.validate();
+        let scene = SfxGpuScene {
+            data: &data,
+            full_bounds: Rect::from_xywh(16, 16, 224, 224),
+            glyph_em_px: 160.0,
+            face_contours: &face,
+            line_polygons: &[],
+            primary_shtack_polygons: &[],
+            secondary_shtack_polygons: &[],
+            effect_shtack_polygons: &[],
+            seg_contours: Vec::new(),
+            primary_dry_vector_cuts: &[],
+            effect_dry_vector_cuts: &[],
+            shibufude_splatter_polygons: &[],
+            sugomi_hole_polygons: &[],
+            sugomi_inner_teeth_polygons: &[],
+            sugomi_band_w_px: 0.0,
+            sugomi_hw_in_px: 0.0,
+            v3_body_ribbons: kake_edge_ribbons.clone(),
+            heavy_bite_polygons: &[],
+            heavy_tail_ribbons: Vec::new(),
+            heavy_slit_ribbons: Vec::new(),
+            v3_stroke_w_px: 40.0,
+            kakeami_w_scale: 1.4,
+            kakeami_grad_axis: [0.0, 1.0],
+            kakeami_grad_range: [48.0, 160.0],
+            kakeami_perp_range: [-208.0, 160.0],
+        };
+        let surf = g
+            .renderer
+            .render_tiled_to_surface(&g.device, &g.queue, &scene, PixelFormat::RGBA8)
+            .unwrap_or_else(|e| panic!("KakeEdge balance={balance} failed: {}", e.0));
+        assert!(!surf.content_bounds().is_empty(), "KakeEdge balance={balance} rendered empty");
+        let mut ink = 0usize;
+        for y in 54..202 {
+            for x in 56..200 {
+                if surf.pixel(x, y)[3] > 0.5 {
+                    ink += 1;
+                }
+            }
+        }
+        if balance == 85.0 {
+            ink_at_85 = ink;
+        } else {
+            ink_at_15 = ink;
+        }
+    }
+    assert!(
+        ink_at_85 > ink_at_15,
+        "edge_balance=85% must keep strictly more dense ink than 15% inside the glyph ({ink_at_85} vs {ink_at_15})"
+    );
+
+    assert_eq!(health.errors(), 0, "expected 0 uncaptured wgpu errors");
+    assert!(health.fault().is_none(), "expected healthy device, got {:?}", health.fault());
+}

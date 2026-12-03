@@ -2280,7 +2280,19 @@ fn max_tile_apron_px(data: &SfxData) -> u32 {
             pad = pad.max(48.0 * band_scale);
         }
         SfxLineStyle::HeavyStackV3 => {
-            pad = pad.max(36.0);
+            let le = &data.line_effect;
+            let tail_scale = (le.heavy_stack_tail_pct / 100.0).clamp(0.0, 2.2);
+            let angle_pad = if le.heavy_stack_mode == SfxHeavyStackMode::FgsfdsFence {
+                (le.heavy_stack_fence_angle_deg.clamp(-45.0, 45.0).abs() / 45.0) * 28.0
+            } else {
+                0.0
+            };
+            let kin_pad = if le.heavy_stack_mode == SfxHeavyStackMode::Kin {
+                24.0 * (le.heavy_stack_kin_band_pct / 100.0).clamp(0.4, 2.2)
+            } else {
+                0.0
+            };
+            pad = pad.max((36.0 * tail_scale.max(1.0) + angle_pad).max(kin_pad));
         }
         SfxLineStyle::KakeamiV4 => {
             pad = pad.max(40.0);
@@ -2796,6 +2808,7 @@ fn record_kakeami_v4_passes(rec: &mut CmdRecorder<'_>, scene: &SfxGpuScene<'_>) 
         ];
         bp.p3[0] = scene.kakeami_perp_range[0];
         bp.p3[1] = scene.kakeami_perp_range[1].max(32.0);
+        bp.p3[2] = (le.kakeami_edge_balance_pct.clamp(0.0, 100.0) - 50.0) / 50.0 * 0.35;
         bp.u0 = [0, le.kakeami_seed, 0, 0];
         rec.push_quad(QuadPipe::KakeamiBetaMask, TexSlot::Face, TexSlot::JfaExt, TexSlot::JfaInt, TexSlot::ScratchA, bp);
         rec.push_quad(QuadPipe::Union, TexSlot::Line, TexSlot::ScratchA, TexSlot::Dummy, TexSlot::ScratchB, rec.region.base_params());

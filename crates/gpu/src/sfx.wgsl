@@ -914,7 +914,8 @@ fn fs_kakeami_beta_mask(inp: QuadOut) -> @location(0) vec4<f32> {
     let f_b = 0.10 * inv_sc;
     let n_break = value_noise_2d(dp.x * f_b, dp.y * f_b, seed * 317u + 23u);
     let beta_field = d_val + (n_break - 0.5) * 0.15;
-    let beta_mask = clamp((beta_field - 0.82) * 7.0, 0.0, 1.0) * beta_edge;
+    let beta_thr = clamp(0.82 - fx.p3.z, 0.25, 0.98);
+    let beta_mask = clamp((beta_field - beta_thr) * 7.0, 0.0, 1.0) * beta_edge;
     return vec4<f32>(beta_mask, 0.0, 0.0, 1.0);
 }
 

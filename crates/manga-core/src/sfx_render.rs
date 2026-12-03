@@ -15,9 +15,9 @@ use std::f64::consts::PI;
 use photocraft_algo::comic_screentone::{ScreentoneMode, render_screentone_to_surface};
 use photocraft_color::PixelFormat;
 use photocraft_doc::sfx::{
-    SfxBlendEffect, SfxChannelBlend, SfxData, SfxDryBrushEngine, SfxDryBrushSpec, SfxFillSource, SfxLineEffect, SfxLineJoin, SfxLineStyle,
-    SfxShtackFillMode, SfxShtackFillSpec, SfxShtackFlowOvershoot, SfxShtackOvershootMode, SfxShtackVariant, SfxSpikeShape, SfxStrokePosition,
-    SfxStylePass,
+    SfxBlendEffect, SfxChannelBlend, SfxData, SfxDryBrushEngine, SfxDryBrushSpec, SfxFillSource, SfxHeavyStackMode, SfxLineEffect, SfxLineJoin,
+    SfxLineStyle, SfxShtackFillMode, SfxShtackFillSpec, SfxShtackFlowOvershoot, SfxShtackOvershootMode, SfxShtackVariant, SfxSpikeShape,
+    SfxStrokePosition, SfxStylePass,
 };
 use photocraft_doc::{FillRule, LineCap, LineJoin, PathOp};
 use photocraft_geom::Rect;
@@ -558,7 +558,16 @@ pub fn compute_render_bounds(data: &SfxData, geom: &PreparedSfx) -> Rect {
         }
         SfxLineStyle::HeavyStackV3 => {
             let gh = (geom.warped_box[3] - geom.warped_box[1]).abs().max(24.0);
-            gh * 0.24 + 36.0
+            let gw = (geom.warped_box[2] - geom.warped_box[0]).abs().max(24.0);
+            let tail_scale = f64::from((le.heavy_stack_tail_pct / 100.0).clamp(0.0, 2.2));
+            let mut pad = gh * 0.24 * tail_scale.max(1.0) + 36.0;
+            if le.heavy_stack_mode == SfxHeavyStackMode::FgsfdsFence {
+                let ang = f64::from(le.heavy_stack_fence_angle_deg).clamp(-45.0, 45.0).to_radians();
+                if ang.abs() > 0.05 {
+                    pad += 0.42 * gw.max(gh) * ang.sin().abs() + 12.0;
+                }
+            }
+            pad
         }
         SfxLineStyle::KakeamiV4 => {
             let gh = (geom.warped_box[3] - geom.warped_box[1]).abs().max(24.0);
@@ -4471,6 +4480,11 @@ fn sfx_stage_key(data: &SfxData, dpi: f32, preview: bool) -> Vec<u8> {
     k.push("heavy_stack_dryness_pct", &le.heavy_stack_dryness_pct.to_bits());
     k.push("heavy_stack_sharpness_pct", &le.heavy_stack_sharpness_pct.to_bits());
     k.push("heavy_stack_seed", &le.heavy_stack_seed);
+    k.push("heavy_stack_tail_pct", &le.heavy_stack_tail_pct.to_bits());
+    k.push("heavy_stack_slit_pct", &le.heavy_stack_slit_pct.to_bits());
+    k.push("heavy_stack_kin_band_pct", &le.heavy_stack_kin_band_pct.to_bits());
+    k.push("heavy_stack_fence_pitch_pct", &le.heavy_stack_fence_pitch_pct.to_bits());
+    k.push("heavy_stack_fence_angle_deg", &le.heavy_stack_fence_angle_deg.to_bits());
     k.push("kakeami_mode", &format!("{:?}", le.kakeami_mode));
     k.push("kakeami_edge_mode", &format!("{:?}", le.kakeami_edge_mode));
     k.push("kakeami_angle_offset_deg", &le.kakeami_angle_offset_deg.to_bits());
@@ -4479,6 +4493,10 @@ fn sfx_stage_key(data: &SfxData, dpi: f32, preview: bool) -> Vec<u8> {
     k.push("kakeami_dryness_pct", &le.kakeami_dryness_pct.to_bits());
     k.push("kakeami_sharpness_pct", &le.kakeami_sharpness_pct.to_bits());
     k.push("kakeami_seed", &le.kakeami_seed);
+    k.push("kakeami_pitch_pct", &le.kakeami_pitch_pct.to_bits());
+    k.push("kakeami_stroke_width_pct", &le.kakeami_stroke_width_pct.to_bits());
+    k.push("kakeami_wobble_pct", &le.kakeami_wobble_pct.to_bits());
+    k.push("kakeami_edge_balance_pct", &le.kakeami_edge_balance_pct.to_bits());
     k.finish()
 }
 
@@ -5406,6 +5424,17 @@ fn sfx_line_vec_sig(le: &SfxLineEffect) -> u64 {
         le.sugomi_spike_pitch_pct.to_bits(),
         le.sugomi_lean_pct.to_bits(),
     );
+    let v3d_part = (
+        le.heavy_stack_tail_pct.to_bits(),
+        le.heavy_stack_slit_pct.to_bits(),
+        le.heavy_stack_kin_band_pct.to_bits(),
+        le.heavy_stack_fence_pitch_pct.to_bits(),
+        le.heavy_stack_fence_angle_deg.to_bits(),
+        le.kakeami_pitch_pct.to_bits(),
+        le.kakeami_stroke_width_pct.to_bits(),
+        le.kakeami_wobble_pct.to_bits(),
+        le.kakeami_edge_balance_pct.to_bits(),
+    );
     let v3b_part = (
         le.heavy_stack_mode,
         le.heavy_stack_intensity_pct.to_bits(),
@@ -5417,7 +5446,7 @@ fn sfx_line_vec_sig(le: &SfxLineEffect) -> u64 {
         le.kakeami_feather_pct.to_bits(),
         le.kakeami_seed,
     );
-    hash_serialize(&(base_part, pen_part, brush_part, shtack_part, v3_part, v3b_part, v3c_part))
+    hash_serialize(&(base_part, pen_part, brush_part, shtack_part, v3_part, v3b_part, v3c_part, v3d_part))
 }
 
 fn fill_vector_only_sig(fill: &SfxFillSource) -> u64 {
@@ -7178,5 +7207,87 @@ mod tests {
         };
         let (dark_v, _, fin_v) = shtack_ink_stats(&s_v, b_v);
         assert!(fin_v && dark_v > 1200, "Vector dry brush at 85% dryness must remain readable ({dark_v})");
+    }
+
+    fn heavy_geometry(data: &SfxData) -> (PreparedSfx, Rect) {
+        let mut engine = TextEngine::new();
+        let geom = build_sfx_geometry(data, &mut engine, 72.0);
+        let bounds = compute_render_bounds(data, &geom);
+        (geom, bounds)
+    }
+
+    #[test]
+    fn compute_render_bounds_contains_fence_slats_at_45deg() {
+        use crate::sfx_heavy_stack::build_heavy_stack_v3_vector;
+        let mut data = SfxData {
+            text: "I".to_owned(),
+            size_pt: 200.0,
+            origin: [40.0, 40.0],
+            fill: SfxFillSource::None,
+            ..SfxData::default()
+        };
+        data.line_effect.style = SfxLineStyle::HeavyStackV3;
+        data.line_effect.heavy_stack_mode = SfxHeavyStackMode::FgsfdsFence;
+        data.line_effect.heavy_stack_fence_angle_deg = 45.0;
+        data.line_effect.heavy_stack_fence_pitch_pct = 75.0;
+        data.line_effect.heavy_stack_seed = 5;
+        data.line_effect.halo_width_px = 0.0;
+        let (geom, bounds) = heavy_geometry(&data);
+        assert!(!bounds.is_empty(), "fence bounds must not be empty");
+        let hg = build_heavy_stack_v3_vector(&geom, &data.line_effect);
+        assert!(!hg.body_ribbons.is_empty(), "expected 45° fence slats on `I`");
+        for strip in &hg.body_ribbons {
+            for side in [&strip.left, &strip.right] {
+                for p in side {
+                    assert!(
+                        p[0] >= bounds.x0 as f32 - 0.25
+                            && p[0] <= bounds.x1 as f32 + 0.25
+                            && p[1] >= bounds.y0 as f32 - 0.25
+                            && p[1] <= bounds.y1 as f32 + 0.25,
+                        "fence vertex ({:.1}, {:.1}) outside bounds {:?}",
+                        p[0],
+                        p[1],
+                        bounds
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn compute_render_bounds_contains_fude_tail_ribbons_at_200pct() {
+        use crate::sfx_heavy_stack::build_heavy_stack_v3_vector;
+        let mut data = SfxData {
+            text: "!".to_owned(),
+            size_pt: 220.0,
+            origin: [60.0, 60.0],
+            fill: SfxFillSource::None,
+            ..SfxData::default()
+        };
+        data.line_effect.style = SfxLineStyle::HeavyStackV3;
+        data.line_effect.heavy_stack_mode = SfxHeavyStackMode::Fude;
+        data.line_effect.heavy_stack_tail_pct = 200.0;
+        data.line_effect.heavy_stack_seed = 3;
+        data.line_effect.halo_width_px = 0.0;
+        let (geom, bounds) = heavy_geometry(&data);
+        assert!(!bounds.is_empty(), "Fude tail bounds must not be empty");
+        let hg = build_heavy_stack_v3_vector(&geom, &data.line_effect);
+        assert!(!hg.tail_ribbons.is_empty(), "expected Fude tail ribbons at 200%");
+        for strip in &hg.tail_ribbons {
+            for side in [&strip.left, &strip.right] {
+                for p in side {
+                    assert!(
+                        p[0] >= bounds.x0 as f32 - 0.25
+                            && p[0] <= bounds.x1 as f32 + 0.25
+                            && p[1] >= bounds.y0 as f32 - 0.25
+                            && p[1] <= bounds.y1 as f32 + 0.25,
+                        "tail vertex ({:.1}, {:.1}) outside bounds {:?}",
+                        p[0],
+                        p[1],
+                        bounds
+                    );
+                }
+            }
+        }
     }
 }

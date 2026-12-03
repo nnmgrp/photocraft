@@ -314,7 +314,10 @@ pub fn build_kakeami_v4_from_groups(groups: &[Vec<PolyRing>], le: &SfxLineEffect
         SfxKakeamiV4Mode::Kake4 => (&[(0, 0.0), (1, 0.0), (2, 0.36), (3, 0.58)], 6.5 * w_scale, 1.02 * w_scale),
         SfxKakeamiV4Mode::KakeEdge => (&[(0, 0.04), (1, 0.24), (2, 0.46), (3, 0.66)], 6.5 * w_scale, 1.02 * w_scale),
     };
-    let lane_pitch = base_pitch * if stroke_w < 23.0 { 0.88 } else { 1.0 };
+    let pitch_scale = f64::from((le.kakeami_pitch_pct / 100.0).clamp(0.45, 2.5));
+    let hw_scale = f64::from((le.kakeami_stroke_width_pct / 100.0).clamp(0.35, 2.2));
+    let wobble_scale = f64::from((le.kakeami_wobble_pct / 100.0).clamp(0.0, 3.0));
+    let lane_pitch = base_pitch * if stroke_w < 23.0 { 0.88 } else { 1.0 } * pitch_scale;
     let ext_scale = f64::from((le.kakeami_feather_pct / 100.0).clamp(0.0, 2.0));
     let inv_sc = 1.0 / w_scale.max(0.5);
     let step_s = (1.1 * w_scale.min(2.0)).max(1.0);
@@ -371,7 +374,7 @@ pub fn build_kakeami_v4_from_groups(groups: &[Vec<PolyRing>], le: &SfxLineEffect
                 let bx = ox + u_dir.0 * u;
                 let by = oy + u_dir.1 * u;
                 let vn = f64::from(value_noise_2d((bx as f32) * warp_freq, (by as f32) * warp_freq, seed_v));
-                let v_flow = (vn - 0.5) * 2.0 * (0.07 * lane_pitch);
+                let v_flow = (vn - 0.5) * 2.0 * (0.07 * lane_pitch * wobble_scale);
                 let px = bx + v_dir.0 * v_flow;
                 let py = by + v_dir.1 * v_flow;
                 let sd = vsdf.signed_distance((px, py));
@@ -426,7 +429,7 @@ pub fn build_kakeami_v4_from_groups(groups: &[Vec<PolyRing>], le: &SfxLineEffect
                     step_s,
                     decim_step,
                     w_scale,
-                    base_hw,
+                    base_hw * hw_scale,
                     lane_hw_mul,
                     li,
                 ) {
@@ -522,7 +525,8 @@ pub fn render_kakeami_v4_cpu(geom: &PreparedSfx, face_cov: &[f32], bounds: Rect,
                 let d_val = eval_density_doc(xs, ys, gs, dp);
                 let n_break = value_noise_2d(xs * f_b, ys * f_b, break_seed);
                 let beta_field = d_val + (n_break - 0.5) * 0.15;
-                let beta_mask = ((beta_field - 0.82) * 7.0).clamp(0.0, 1.0) * beta_edge;
+                let beta_thr = (0.82 - (le.kakeami_edge_balance_pct.clamp(0.0, 100.0) - 50.0) / 50.0 * 0.35).clamp(0.25, 0.98);
+                let beta_mask = ((beta_field - beta_thr) * 7.0).clamp(0.0, 1.0) * beta_edge;
                 if beta_mask > cov[i] {
                     cov[i] = beta_mask;
                 }
@@ -651,6 +655,70 @@ mod tests {
         };
         let left0 = eval_density_doc(10.0, 100.0, -10.0, dp0);
         let right0 = eval_density_doc(190.0, 100.0, -10.0, dp0);
-        assert!(right0 > left0 + 0.4, "0° cascade must increase left->right ({left0:.2} vs {right0:.2})");
+        assert!(right0 > left0 + 0.4, "0В° cascade must increase left->right ({left0:.2} vs {right0:.2})");
+    }
+
+    fn check_kakeami_finite(kg: &super::KakeamiV4VectorGeometry, label: &str) -> usize {
+        assert!(!kg.hatch_ribbons.is_empty(), "{label}: expected hatch ribbons");
+        for r in &kg.hatch_ribbons {
+            for side in [&r.left, &r.right] {
+                for p in side {
+                    assert!(p[0].is_finite() && p[1].is_finite(), "{label}: non-finite hatch vertex");
+                }
+            }
+        }
+        kg.hatch_ribbons.len()
+    }
+
+    #[test]
+    fn kakeami_v4_extreme_pitch_width_wobble_and_edge_balance_stay_finite() {
+        let box_g = vec![vec![vec![(0.0, 0.0), (200.0, 0.0), (200.0, 200.0), (0.0, 200.0)]]];
+        for pitch in [45.0_f32, 250.0] {
+            for width in [35.0_f32, 220.0] {
+                for wobble in [0.0_f32, 300.0] {
+                    let le = SfxLineEffect {
+                        style: SfxLineStyle::KakeamiV4,
+                        kakeami_mode: SfxKakeamiV4Mode::Kake2,
+                        kakeami_pitch_pct: pitch,
+                        kakeami_stroke_width_pct: width,
+                        kakeami_wobble_pct: wobble,
+                        kakeami_seed: 3,
+                        ..SfxLineEffect::default()
+                    };
+                    let kg = build_kakeami_v4_from_groups(&box_g, &le);
+                    check_kakeami_finite(&kg, &format!("pitch={pitch} width={width} wobble={wobble}"));
+                }
+            }
+        }
+
+        // Lower pitch percentage must produce strictly denser lanes.
+        let make = |pitch: f32| SfxLineEffect {
+            style: SfxLineStyle::KakeamiV4,
+            kakeami_mode: SfxKakeamiV4Mode::Kake2,
+            kakeami_pitch_pct: pitch,
+            kakeami_stroke_width_pct: 100.0,
+            kakeami_wobble_pct: 100.0,
+            kakeami_seed: 3,
+            ..SfxLineEffect::default()
+        };
+        let n45 = check_kakeami_finite(&build_kakeami_v4_from_groups(&box_g, &make(45.0)), "pitch=45%");
+        let n250 = check_kakeami_finite(&build_kakeami_v4_from_groups(&box_g, &make(250.0)), "pitch=250%");
+        assert!(n45 > n250, "45% pitch must produce more lanes than 250% ({n45} vs {n250})");
+
+        // KakeEdge ink balance extremes must stay finite (GPU direction test lives in gpu/tests/it/sfx.rs).
+        for balance in [15.0_f32, 85.0] {
+            let le = SfxLineEffect {
+                style: SfxLineStyle::KakeamiV4,
+                kakeami_mode: SfxKakeamiV4Mode::KakeEdge,
+                kakeami_edge_balance_pct: balance,
+                kakeami_pitch_pct: 75.0,
+                kakeami_stroke_width_pct: 140.0,
+                kakeami_wobble_pct: 200.0,
+                kakeami_seed: 7,
+                ..SfxLineEffect::default()
+            };
+            let kg = build_kakeami_v4_from_groups(&box_g, &le);
+            check_kakeami_finite(&kg, &format!("KakeEdge balance={balance}"));
+        }
     }
 }

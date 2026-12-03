@@ -219,6 +219,10 @@ fn default_50() -> f32 {
     50.0
 }
 
+fn default_0() -> f32 {
+    0.0
+}
+
 fn default_34() -> f32 {
     34.0
 }
@@ -613,6 +617,21 @@ pub struct SfxLineEffect {
     pub heavy_stack_sharpness_pct: f32,
     #[serde(default = "default_seed_one")]
     pub heavy_stack_seed: u32,
+    /// Tail / flick length (`0..=220%`, default `100%`): `0%` disables tails and positive overshoots.
+    #[serde(default = "default_100")]
+    pub heavy_stack_tail_pct: f32,
+    /// Dry interior slit width/density (`0..=200%`, default `100%`); `0%` disables slits.
+    #[serde(default = "default_100")]
+    pub heavy_stack_slit_pct: f32,
+    /// `Kin` hollow band width multiplier (`40..=220%`, default `100%`).
+    #[serde(default = "default_100")]
+    pub heavy_stack_kin_band_pct: f32,
+    /// `FgsfdsFence` bar pitch multiplier (`45..=220%`, default `100%`).
+    #[serde(default = "default_100")]
+    pub heavy_stack_fence_pitch_pct: f32,
+    /// `FgsfdsFence` bar angle in degrees (`-45..=45`, default `0`).
+    #[serde(default = "default_0")]
+    pub heavy_stack_fence_angle_deg: f32,
 
     // --- Style 4: Kakeami v4 (凄み黒カケペン, Continuous Unsegmented Lanes) ---
     #[serde(default)]
@@ -634,6 +653,18 @@ pub struct SfxLineEffect {
     pub kakeami_sharpness_pct: f32,
     #[serde(default = "default_seed_one")]
     pub kakeami_seed: u32,
+    /// `Kakeami` lane pitch multiplier (`45..=250%`, default `100%`).
+    #[serde(default = "default_100")]
+    pub kakeami_pitch_pct: f32,
+    /// `Kakeami` stroke width multiplier (`35..=220%`, default `100%`).
+    #[serde(default = "default_100")]
+    pub kakeami_stroke_width_pct: f32,
+    /// `Kakeami` flow/wobble amplitude multiplier (`0..=300%`, default `100%`).
+    #[serde(default = "default_100")]
+    pub kakeami_wobble_pct: f32,
+    /// `KakeEdge` beta-fill balance (`0..=100%`, default `50%`; `50%` = no shift).
+    #[serde(default = "default_50")]
+    pub kakeami_edge_balance_pct: f32,
 }
 
 impl Default for SfxLineEffect {
@@ -708,6 +739,11 @@ impl Default for SfxLineEffect {
             heavy_stack_dryness_pct: 42.0,
             heavy_stack_sharpness_pct: 60.0,
             heavy_stack_seed: 1,
+            heavy_stack_tail_pct: 100.0,
+            heavy_stack_slit_pct: 100.0,
+            heavy_stack_kin_band_pct: 100.0,
+            heavy_stack_fence_pitch_pct: 100.0,
+            heavy_stack_fence_angle_deg: 0.0,
             kakeami_mode: SfxKakeamiV4Mode::Kake4,
             kakeami_edge_mode: SfxV3EdgeMode::OneBit,
             kakeami_angle_offset_deg: 0.0,
@@ -716,6 +752,10 @@ impl Default for SfxLineEffect {
             kakeami_dryness_pct: 32.0,
             kakeami_sharpness_pct: 68.0,
             kakeami_seed: 1,
+            kakeami_pitch_pct: 100.0,
+            kakeami_stroke_width_pct: 100.0,
+            kakeami_wobble_pct: 100.0,
+            kakeami_edge_balance_pct: 50.0,
         }
     }
 }
@@ -781,6 +821,11 @@ impl SfxLineEffect {
         self.heavy_stack_edge_bite_pct = finite_f32(self.heavy_stack_edge_bite_pct, 0.0).clamp(0.0, 100.0);
         self.heavy_stack_dryness_pct = finite_f32(self.heavy_stack_dryness_pct, 42.0).clamp(0.0, 100.0);
         self.heavy_stack_sharpness_pct = finite_f32(self.heavy_stack_sharpness_pct, 60.0).clamp(0.0, 100.0);
+        self.heavy_stack_tail_pct = finite_f32(self.heavy_stack_tail_pct, 100.0).clamp(0.0, 220.0);
+        self.heavy_stack_slit_pct = finite_f32(self.heavy_stack_slit_pct, 100.0).clamp(0.0, 200.0);
+        self.heavy_stack_kin_band_pct = finite_f32(self.heavy_stack_kin_band_pct, 100.0).clamp(40.0, 220.0);
+        self.heavy_stack_fence_pitch_pct = finite_f32(self.heavy_stack_fence_pitch_pct, 100.0).clamp(45.0, 220.0);
+        self.heavy_stack_fence_angle_deg = finite_f32(self.heavy_stack_fence_angle_deg, 0.0).clamp(-45.0, 45.0);
 
         self.kakeami_angle_offset_deg = finite_f32(self.kakeami_angle_offset_deg, 0.0).clamp(-90.0, 90.0);
         self.kakeami_gradient_angle_deg = finite_f32(self.kakeami_gradient_angle_deg, 90.0).clamp(-180.0, 180.0);
@@ -2635,6 +2680,37 @@ mod tests {
         assert_eq!(custom.sugomi_inner_tooth_pct, 63.0);
         assert_eq!(custom.sugomi_spike_pitch_pct, 55.0);
         assert_eq!(custom.sugomi_lean_pct, 140.0);
+
+        let roundtrip: SfxLineEffect = serde_json::from_str(&serde_json::to_string(&custom).unwrap()).unwrap();
+        assert_eq!(roundtrip, custom);
+    }
+
+    #[test]
+    fn v3_33_controls_deserialize_with_defaults_and_roundtrip() {
+        let legacy: SfxLineEffect = serde_json::from_str("{}").unwrap();
+        assert_eq!(legacy.heavy_stack_tail_pct, 100.0);
+        assert_eq!(legacy.heavy_stack_slit_pct, 100.0);
+        assert_eq!(legacy.heavy_stack_kin_band_pct, 100.0);
+        assert_eq!(legacy.heavy_stack_fence_pitch_pct, 100.0);
+        assert_eq!(legacy.heavy_stack_fence_angle_deg, 0.0);
+        assert_eq!(legacy.kakeami_pitch_pct, 100.0);
+        assert_eq!(legacy.kakeami_stroke_width_pct, 100.0);
+        assert_eq!(legacy.kakeami_wobble_pct, 100.0);
+        assert_eq!(legacy.kakeami_edge_balance_pct, 50.0);
+
+        let custom: SfxLineEffect = serde_json::from_str(
+            r#"{"heavyStackTailPct":180.0,"heavyStackSlitPct":160.0,"heavyStackKinBandPct":140.0,"heavyStackFencePitchPct":75.0,"heavyStackFenceAngleDeg":25.0,"kakeamiPitchPct":75.0,"kakeamiStrokeWidthPct":140.0,"kakeamiWobblePct":200.0,"kakeamiEdgeBalancePct":85.0}"#,
+        )
+        .unwrap();
+        assert_eq!(custom.heavy_stack_tail_pct, 180.0);
+        assert_eq!(custom.heavy_stack_slit_pct, 160.0);
+        assert_eq!(custom.heavy_stack_kin_band_pct, 140.0);
+        assert_eq!(custom.heavy_stack_fence_pitch_pct, 75.0);
+        assert_eq!(custom.heavy_stack_fence_angle_deg, 25.0);
+        assert_eq!(custom.kakeami_pitch_pct, 75.0);
+        assert_eq!(custom.kakeami_stroke_width_pct, 140.0);
+        assert_eq!(custom.kakeami_wobble_pct, 200.0);
+        assert_eq!(custom.kakeami_edge_balance_pct, 85.0);
 
         let roundtrip: SfxLineEffect = serde_json::from_str(&serde_json::to_string(&custom).unwrap()).unwrap();
         assert_eq!(roundtrip, custom);

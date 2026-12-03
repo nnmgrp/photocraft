@@ -541,8 +541,12 @@ fn emit_fude_tails(
     intensity: f64,
     t_seed: u32,
     len_mul: f64,
+    tail_scale: f64,
     tails: &mut Vec<RibbonStrip>,
 ) {
+    if tail_scale <= 0.01 {
+        return;
+    }
     let cnt = 2 + (2.0 * intensity).round() as usize;
     for j in 0..cnt {
         let ts = t_seed.wrapping_add(25).wrapping_add((j as u32).wrapping_mul(19));
@@ -550,7 +554,9 @@ fn emit_fude_tails(
         let ang = (h1(ts.wrapping_add(2)) - 0.5) * (4.5 * DEG);
         let dv = rot2(dir_v, ang);
         let in_off = loc_w * (0.08 + 0.34 * h1(ts.wrapping_add(3)));
-        let t_len = (glyph_h * (0.04 + 0.11 * intensity) * rank * (0.72 + 0.45 * h1(ts.wrapping_add(4))) * len_mul).clamp(4.5, 34.0);
+        let t_len = (glyph_h * (0.04 + 0.11 * intensity) * rank * (0.72 + 0.45 * h1(ts.wrapping_add(4))) * len_mul
+            * tail_scale)
+            .clamp(4.5, (34.0 * tail_scale.max(1.0)).max(4.5));
         let p0 = (pt.0 - out_n.0 * in_off - dv.0 * 10.0, pt.1 - out_n.1 * in_off - dv.1 * 10.0);
         let p1 = (pt.0 - out_n.0 * in_off + dv.0 * (t_len * 0.45), pt.1 - out_n.1 * in_off + dv.1 * (t_len * 0.45));
         let p2 = (pt.0 - out_n.0 * (in_off * 0.85) + dv.0 * t_len, pt.1 - out_n.1 * (in_off * 0.85) + dv.1 * t_len);
@@ -570,7 +576,7 @@ fn emit_fude_tails(
     }
 }
 
-fn emit_fude_small_dot(cont: &[(f64, f64)], ds: u32, tails: &mut Vec<RibbonStrip>, slits: &mut Vec<RibbonStrip>) {
+fn emit_fude_small_dot(cont: &[(f64, f64)], ds: u32, tail_scale: f64, tails: &mut Vec<RibbonStrip>, slits: &mut Vec<RibbonStrip>) {
     let bb = contour_aabb(cont);
     let n = cont.len().max(1) as f64;
     let cx = cont.iter().map(|p| p.0).sum::<f64>() / n;
@@ -578,6 +584,9 @@ fn emit_fude_small_dot(cont: &[(f64, f64)], ds: u32, tails: &mut Vec<RibbonStrip
     let rx = (0.5 * (bb[2] - bb[0])).max(3.5);
     let ry = (0.5 * (bb[3] - bb[1])).max(3.5);
     for k in 0..2u32 {
+        if tail_scale <= 0.01 {
+            break;
+        }
         let ks = ds.wrapping_add(k.wrapping_mul(29));
         let ang = 0.35 + f64::from(k) * 2.9 + (h1(ks.wrapping_add(1)) - 0.5) * 0.8;
         let (sa, ca) = ang.sin_cos();
@@ -633,6 +642,8 @@ fn build_fude_details(
     y_top_glyph: f64,
     intensity: f64,
     seed: u32,
+    tail_scale: f64,
+    slit_scale: f64,
 ) -> (Vec<RibbonStrip>, Vec<RibbonStrip>) {
     let min_struct = 0.26 * glyph_h;
     let mut tails = Vec::new();
@@ -644,7 +655,7 @@ fn build_fude_details(
             ci = ci.wrapping_add(1);
             if is_outer && contour_diag(cont) < 0.38 * glyph_h {
                 let ds = seed.wrapping_mul(5119).wrapping_add(ci.wrapping_mul(137));
-                emit_fude_small_dot(cont, ds, &mut tails, &mut slits);
+                emit_fude_small_dot(cont, ds, tail_scale, &mut tails, &mut slits);
                 continue;
             }
             let chains = split_contour_chains(cont, vsdf);
@@ -671,7 +682,18 @@ fn build_fude_details(
                     let t0 = (t0x / l0, t0y / l0);
                     if ch.convex_start {
                         let is_apex = ch.pts[0].1 < y_top_glyph + 10.0 && t0.0.abs() > 0.18 && t0.1 < -0.65;
-                        emit_fude_tails(ch.pts[0], t0, ch.nrm[0], loc_w, glyph_h, intensity, cseed.wrapping_add(11), if is_apex { 0.30 } else { 1.0 }, &mut tails);
+                        emit_fude_tails(
+                            ch.pts[0],
+                            t0,
+                            ch.nrm[0],
+                            loc_w,
+                            glyph_h,
+                            intensity,
+                            cseed.wrapping_add(11),
+                            if is_apex { 0.30 } else { 1.0 },
+                            tail_scale,
+                            &mut tails,
+                        );
                     }
                     let p_e2 = ch.pts[m.saturating_sub(3)];
                     let t1x = ch.pts[m - 1].0 - p_e2.0;
@@ -680,12 +702,23 @@ fn build_fude_details(
                     let t1 = (t1x / l1, t1y / l1);
                     if ch.convex_end {
                         let is_apex = ch.pts[m - 1].1 < y_top_glyph + 10.0 && t1.0.abs() > 0.18 && t1.1 < -0.65;
-                        emit_fude_tails(ch.pts[m - 1], t1, ch.nrm[m - 1], loc_w, glyph_h, intensity, cseed.wrapping_add(77), if is_apex { 0.30 } else { 1.0 }, &mut tails);
+                        emit_fude_tails(
+                            ch.pts[m - 1],
+                            t1,
+                            ch.nrm[m - 1],
+                            loc_w,
+                            glyph_h,
+                            intensity,
+                            cseed.wrapping_add(77),
+                            if is_apex { 0.30 } else { 1.0 },
+                            tail_scale,
+                            &mut tails,
+                        );
                     }
                 }
 
                 if !is_flat_cap && (ch.alen >= min_struct || !ch.is_straight) && loc_w >= 13.0 {
-                    emit_fude_slits(ch, &ink_w, stroke_w, intensity, cseed, &mut slits);
+                    emit_fude_slits(ch, &ink_w, stroke_w, intensity, cseed, slit_scale, &mut slits);
                 }
             }
         }
@@ -693,9 +726,12 @@ fn build_fude_details(
     (tails, slits)
 }
 
-fn emit_fude_slits(ch: &Chain, ink_w: &[f64], stroke_w: f64, intensity: f64, cseed: u32, slits: &mut Vec<RibbonStrip>) {
+fn emit_fude_slits(ch: &Chain, ink_w: &[f64], stroke_w: f64, intensity: f64, cseed: u32, slit_scale: f64, slits: &mut Vec<RibbonStrip>) {
+    if slit_scale <= 0.01 {
+        return;
+    }
     let m = ch.pts.len();
-    let n_slits = ((ch.alen / 38.0) * (0.45 + 1.35 * intensity)).round().max(1.0) as usize;
+    let n_slits = ((ch.alen / 38.0) * (0.45 + 1.35 * intensity) * slit_scale).round().max(1.0) as usize;
     for si in 0..n_slits {
         let ss = cseed.wrapping_add(700).wrapping_add((si as u32).wrapping_mul(41));
         if h1(ss.wrapping_add(1)) < 0.42 - 0.30 * intensity {
@@ -716,7 +752,7 @@ fn emit_fude_slits(ch: &Chain, ink_w: &[f64], stroke_w: f64, intensity: f64, cse
         }
         let f0 = 0.08 + 0.38 * h1(ss.wrapping_add(4));
         let f1 = (f0 + (h1(ss.wrapping_add(5)) - 0.5) * 0.10).clamp(0.06, 0.46);
-        let base_hw = (0.55 + 0.80 * h1(ss.wrapping_add(6))) * (0.65 + 0.65 * intensity);
+        let base_hw = (0.55 + 0.80 * h1(ss.wrapping_add(6))) * (0.65 + 0.65 * intensity) * slit_scale;
         let mut s_pts = Vec::with_capacity(len_sub);
         let mut shw = Vec::with_capacity(len_sub);
         for k in 0..len_sub {
@@ -760,6 +796,8 @@ struct StackCtx<'a> {
     intensity: f64,
     min_struct: f64,
     min_bar: f64,
+    tail_scale: f64,
+    slit_scale: f64,
 }
 
 fn emit_straight_stem(
@@ -843,7 +881,7 @@ fn emit_straight_stem(
             continue;
         }
         let os_max = ctx.glyph_h * (0.055 + 0.105 * ctx.intensity);
-        let ext_a = if allow_os_a {
+        let mut ext_a = if allow_os_a {
             if h1(ss.wrapping_add(4)) > 0.64 - 0.22 * ctx.intensity {
                 os_max * (0.35 + 0.75 * h1(ss.wrapping_add(5)).powf(1.15))
             } else {
@@ -852,7 +890,12 @@ fn emit_straight_stem(
         } else {
             0.0
         };
-        let ext_b = if allow_os_b {
+        if ctx.tail_scale <= 0.01 {
+            ext_a = ext_a.min(0.0);
+        } else if ext_a > 0.0 {
+            ext_a *= ctx.tail_scale;
+        }
+        let mut ext_b = if allow_os_b {
             if h1(ss.wrapping_add(6)) > 0.64 - 0.22 * ctx.intensity {
                 os_max * (0.35 + 0.75 * h1(ss.wrapping_add(7)).powf(1.15))
             } else {
@@ -861,6 +904,11 @@ fn emit_straight_stem(
         } else {
             0.0
         };
+        if ctx.tail_scale <= 0.01 {
+            ext_b = ext_b.min(0.0);
+        } else if ext_b > 0.0 {
+            ext_b *= ctx.tail_scale;
+        }
 
         let mut pts_list = Vec::with_capacity(5);
         if ext_a >= 2.0 {
@@ -910,8 +958,8 @@ fn emit_straight_stem(
         }
     }
 
-    if is_full_stem && loc_w >= 12.0 {
-        let n_sl = 2 + (2.5 * ctx.intensity).round() as usize;
+    if is_full_stem && loc_w >= 12.0 && ctx.slit_scale > 0.01 {
+        let n_sl = ((2.0 + 2.5 * ctx.intensity) * ctx.slit_scale).round().max(1.0) as usize;
         for si in 0..n_sl {
             let ss = b_seed.wrapping_add(600).wrapping_add((si as u32).wrapping_mul(43));
             let in_d = loc_w * (0.14 + 0.72 * h1(ss.wrapping_add(1)));
@@ -931,7 +979,7 @@ fn emit_straight_stem(
             let p_b = (sa.0 * (1.0 - u1) + sb.0 * u1, sa.1 * (1.0 - u1) + sb.1 * u1);
             let sp = resample_open(&[p_a, p_b], 3.0);
             let ms = sp.len();
-            let base = (0.55 + 0.65 * h1(ss.wrapping_add(5))) * (0.7 + 0.5 * ctx.intensity);
+            let base = (0.55 + 0.65 * h1(ss.wrapping_add(5))) * (0.7 + 0.5 * ctx.intensity) * ctx.slit_scale;
             let shw: Vec<f64> = (0..ms)
                 .map(|k| {
                     let u = if ms > 1 { k as f64 / (ms - 1) as f64 } else { 0.5 };
@@ -1084,8 +1132,8 @@ fn emit_curved_arc(
         }
     }
 
-    if is_outer && total >= 34.0 {
-        let n_sl = ((total / 48.0) * (0.7 + 0.9 * ctx.intensity)).round().max(2.0) as usize;
+    if is_outer && total >= 34.0 && ctx.slit_scale > 0.01 {
+        let n_sl = ((total / 48.0) * (0.7 + 0.9 * ctx.intensity) * ctx.slit_scale).round().max(2.0) as usize;
         for si in 0..n_sl {
             let ss = b_seed.wrapping_add(740).wrapping_add((si as u32).wrapping_mul(37));
             let slen = (22.0 + 38.0 * h1(ss.wrapping_add(1))).min(total * 0.42);
@@ -1097,7 +1145,7 @@ fn emit_curved_arc(
             }
             let f0 = 0.14 + 0.62 * h1(ss.wrapping_add(3));
             let f1 = (f0 + (h1(ss.wrapping_add(4)) - 0.5) * 0.12).clamp(0.10, 0.80);
-            let bw = 0.55 + 0.65 * h1(ss.wrapping_add(5));
+            let bw = (0.55 + 0.65 * h1(ss.wrapping_add(5))) * ctx.slit_scale;
             let s_pts: Vec<(f64, f64)> = (0..nq)
                 .map(|k| {
                     let u = if nq > 1 { k as f64 / (nq - 1) as f64 } else { 0.5 };
@@ -1117,7 +1165,7 @@ fn emit_curved_arc(
         }
     }
 
-    if is_outer {
+    if is_outer && ctx.tail_scale > 0.01 {
         let flick_step = (ctx.stroke_w * 0.36 / (0.45 + 0.80 * ctx.intensity).max(0.55)).max(9.5);
         let n_fl = (total / flick_step).round().max(4.0) as usize;
         for fi in 0..n_fl {
@@ -1148,7 +1196,7 @@ fn emit_curved_arc(
             let sy = tv.1 + out_n.1 * lift;
             let sl = sx.hypot(sy).max(1e-9);
             let shoot = (sx / sl, sy / sl);
-            let peel = ctx.glyph_h * (0.075 + 0.085 * h1(fs.wrapping_add(6))) * (0.60 + 0.60 * ctx.intensity);
+            let peel = ctx.glyph_h * (0.075 + 0.085 * h1(fs.wrapping_add(6))) * (0.60 + 0.60 * ctx.intensity) * ctx.tail_scale;
             cpts.push((last.0 + shoot.0 * (peel * 0.52) + out_n.0 * (peel * 0.04), last.1 + shoot.1 * (peel * 0.52) + out_n.1 * (peel * 0.04)));
             cpts.push((last.0 + shoot.0 * peel + out_n.0 * (peel * 0.12), last.1 + shoot.1 * peel + out_n.1 * (peel * 0.12)));
             let nc = cpts.len();
@@ -1175,8 +1223,19 @@ fn build_fgsfds_stack(
     glyph_h: f64,
     intensity: f64,
     seed: u32,
+    tail_scale: f64,
+    slit_scale: f64,
 ) -> (Vec<RibbonStrip>, Vec<RibbonStrip>, Vec<RibbonStrip>) {
-    let ctx = StackCtx { vsdf, stroke_w, glyph_h, intensity, min_struct: 0.26 * glyph_h, min_bar: 0.19 * glyph_h };
+    let ctx = StackCtx {
+        vsdf,
+        stroke_w,
+        glyph_h,
+        intensity,
+        min_struct: 0.26 * glyph_h,
+        min_bar: 0.19 * glyph_h,
+        tail_scale,
+        slit_scale,
+    };
     let mut body = Vec::new();
     let mut flicks = Vec::new();
     let mut slits = Vec::new();
@@ -1253,8 +1312,11 @@ fn build_hollow_kin_heavy(
     stroke_w: f64,
     intensity: f64,
     seed: u32,
+    slit_scale: f64,
+    kin_band_scale: f64,
 ) -> (Vec<RibbonStrip>, Vec<RibbonStrip>, f64) {
-    let band_w = (stroke_w * 0.56).clamp(16.5, 21.0);
+    let base_band_w = (stroke_w * 0.56).clamp(16.5, 21.0);
+    let band_w = (base_band_w * kin_band_scale).clamp(6.0, 48.0);
     let mut body = Vec::new();
     let mut slits = Vec::new();
     let mut ci = 0u32;
@@ -1319,7 +1381,7 @@ fn build_hollow_kin_heavy(
                 }
             }
 
-            if !is_hole {
+            if !is_hole && slit_scale > 0.01 {
                 let chains = split_contour_chains(cont, vsdf);
                 for (chi, ch) in chains.iter().enumerate() {
                     if ch.alen < 22.0 || ch.pts.len() < 5 {
@@ -1333,7 +1395,7 @@ fn build_hollow_kin_heavy(
                     for track_i in 0..n_tracks {
                         let ts = cs.wrapping_add(200).wrapping_add((track_i as u32).wrapping_mul(53));
                         let off_s = band_w * (-0.22 + 0.28 * (track_i as f64) + (h1(ts.wrapping_add(1)) - 0.5) * 0.12);
-                        let n_seg = ((ch.alen / 44.0) as usize).max(1);
+                        let n_seg = (((ch.alen / 44.0) * slit_scale) as usize).max(1);
                         for si in 0..n_seg {
                             let ss = ts.wrapping_add(70).wrapping_add((si as u32).wrapping_mul(29));
                             if h1(ss.wrapping_add(1)) < 0.22 {
@@ -1348,7 +1410,7 @@ fn build_hollow_kin_heavy(
                             let sp: Vec<(f64, f64)> = (i0..=i1)
                                 .map(|k| (ch.pts[k].0 + ch.nrm[k].0 * off_s, ch.pts[k].1 + ch.nrm[k].1 * off_s))
                                 .collect();
-                            let bw = (0.55 + 0.55 * h1(ss.wrapping_add(4))) * (0.7 + 0.5 * intensity);
+                            let bw = (0.55 + 0.55 * h1(ss.wrapping_add(4))) * (0.7 + 0.5 * intensity) * slit_scale;
                             let shw: Vec<f64> = (0..nq)
                                 .map(|k| {
                                     let u = if nq > 1 { k as f64 / (nq - 1) as f64 } else { 0.5 };
@@ -1371,12 +1433,48 @@ fn build_hollow_kin_heavy(
 // 6. MODE 4: FGSFDS FENCE (`FgsfdsFence`, analytical scanlines, zero raster!)
 // =============================================================================
 
-fn build_fgsfds_fence(vsdf: &VectorGlyphSdf, holes: &[PolyRing], stroke_w: f64, seed: u32) -> Vec<RibbonStrip> {
+fn rotate_pts(pts: &[(f64, f64)], center: (f64, f64), ang: f64) -> Vec<(f64, f64)> {
+    let (s, c) = ang.sin_cos();
+    pts.iter()
+        .map(|p| {
+            let dx = p.0 - center.0;
+            let dy = p.1 - center.1;
+            (center.0 + dx * c - dy * s, center.1 + dx * s + dy * c)
+        })
+        .collect()
+}
+
+fn rotate_groups(groups: &[Vec<PolyRing>], center: (f64, f64), ang: f64) -> Vec<Vec<PolyRing>> {
+    groups.iter().map(|g| g.iter().map(|ring| rotate_pts(ring, center, ang)).collect()).collect()
+}
+
+fn rotate_ribbons(strips: &mut [RibbonStrip], center: (f64, f64), ang: f64) {
+    let (s, c) = ang.sin_cos();
+    for strip in strips {
+        for side in [&mut strip.left, &mut strip.right] {
+            for p in side {
+                let dx = f64::from(p[0]) - center.0;
+                let dy = f64::from(p[1]) - center.1;
+                p[0] = (center.0 + dx * c - dy * s) as f32;
+                p[1] = (center.1 + dx * s + dy * c) as f32;
+            }
+        }
+    }
+}
+
+fn build_fgsfds_fence(
+    vsdf: &VectorGlyphSdf,
+    holes: &[PolyRing],
+    stroke_w: f64,
+    seed: u32,
+    fence_pitch_scale: f64,
+) -> Vec<RibbonStrip> {
     let Some(gb) = vsdf.global_aabb() else {
         return Vec::new();
     };
     let hole_vsdf = VectorGlyphSdf::from_flat_contours(holes);
-    let pitch0 = (stroke_w * 0.23).clamp(5.0, 9.2);
+    let base_pitch = (stroke_w * 0.23).clamp(5.0, 9.2);
+    let pitch0 = (base_pitch * fence_pitch_scale).clamp(2.2, 22.0);
     let mut out = Vec::new();
     let mut x_cur = gb[0] + 1.5 * h1(seed.wrapping_mul(701).wrapping_add(3));
     let mut col_i = 0u32;
@@ -1460,17 +1558,45 @@ pub fn build_heavy_stack_v3_from_groups(groups: &[Vec<PolyRing>], le: &SfxLineEf
     let intensity = f64::from((le.heavy_stack_intensity_pct / 100.0).clamp(0.0, 1.0));
     let bite = f64::from((le.heavy_stack_edge_bite_pct / 100.0).clamp(0.0, 1.0));
     let seed = le.heavy_stack_seed;
+    let tail_scale = f64::from((le.heavy_stack_tail_pct / 100.0).clamp(0.0, 2.2));
+    let slit_scale = f64::from((le.heavy_stack_slit_pct / 100.0).clamp(0.0, 2.0));
+    let kin_band_scale = f64::from((le.heavy_stack_kin_band_pct / 100.0).clamp(0.4, 2.2));
+    let fence_pitch_scale = f64::from((le.heavy_stack_fence_pitch_pct / 100.0).clamp(0.45, 2.2));
+    let fence_angle = f64::from(le.heavy_stack_fence_angle_deg).clamp(-45.0, 45.0);
 
     match le.heavy_stack_mode {
-        SfxHeavyStackMode::FgsfdsFence => HeavyStackVectorGeometry {
-            body_ribbons: build_fgsfds_fence(&vsdf, &holes, stroke_w, seed),
-            bite_polys: Vec::new(),
-            tail_ribbons: Vec::new(),
-            slit_ribbons: Vec::new(),
-            stroke_w: stroke_w as f32,
-        },
+        SfxHeavyStackMode::FgsfdsFence => {
+            let body_ribbons = if fence_angle.abs() > 0.05 {
+                if let Some(gb) = vsdf.global_aabb() {
+                    let center = (0.5 * (gb[0] + gb[2]), 0.5 * (gb[1] + gb[3]));
+                    let ang = -fence_angle.to_radians();
+                    let rot_groups = rotate_groups(groups, center, ang);
+                    let rot_vsdf = VectorGlyphSdf::from_contour_groups(&rot_groups);
+                    let rot_holes: Vec<PolyRing> = holes.iter().map(|h| rotate_pts(h, center, ang)).collect();
+                    let mut strips = if rot_vsdf.is_empty() {
+                        Vec::new()
+                    } else {
+                        build_fgsfds_fence(&rot_vsdf, &rot_holes, stroke_w, seed, fence_pitch_scale)
+                    };
+                    rotate_ribbons(&mut strips, center, -ang);
+                    strips
+                } else {
+                    Vec::new()
+                }
+            } else {
+                build_fgsfds_fence(&vsdf, &holes, stroke_w, seed, fence_pitch_scale)
+            };
+            HeavyStackVectorGeometry {
+                body_ribbons,
+                bite_polys: Vec::new(),
+                tail_ribbons: Vec::new(),
+                slit_ribbons: Vec::new(),
+                stroke_w: stroke_w as f32,
+            }
+        }
         SfxHeavyStackMode::Kin => {
-            let (body_ribbons, slit_ribbons, band_w) = build_hollow_kin_heavy(&outers, &holes, &vsdf, stroke_w, intensity, seed);
+            let (body_ribbons, slit_ribbons, band_w) =
+                build_hollow_kin_heavy(&outers, &holes, &vsdf, stroke_w, intensity, seed, slit_scale, kin_band_scale);
             let bctx = BiteCtx { vsdf: &vsdf, stroke_w, glyph_h, bite, seed: seed.wrapping_add(29), is_kin: true, band_w };
             let bite_polys = build_edge_bite_polys(&outers, &holes, &bctx);
             HeavyStackVectorGeometry {
@@ -1483,7 +1609,7 @@ pub fn build_heavy_stack_v3_from_groups(groups: &[Vec<PolyRing>], le: &SfxLineEf
         }
         SfxHeavyStackMode::FgsfdsStack => {
             let (body_ribbons, tail_ribbons, slit_ribbons) =
-                build_fgsfds_stack(&outers, &holes, &vsdf, stroke_w, glyph_h, intensity, seed);
+                build_fgsfds_stack(&outers, &holes, &vsdf, stroke_w, glyph_h, intensity, seed, tail_scale, slit_scale);
             let bctx = BiteCtx { vsdf: &vsdf, stroke_w, glyph_h, bite, seed: seed.wrapping_add(29), is_kin: false, band_w: 18.0 };
             let bite_polys = build_edge_bite_polys(&outers, &holes, &bctx);
             HeavyStackVectorGeometry {
@@ -1498,7 +1624,7 @@ pub fn build_heavy_stack_v3_from_groups(groups: &[Vec<PolyRing>], le: &SfxLineEf
             let bctx = BiteCtx { vsdf: &vsdf, stroke_w, glyph_h, bite, seed: seed.wrapping_add(29), is_kin: false, band_w: 18.0 };
             let bite_polys = build_edge_bite_polys(&outers, &holes, &bctx);
             let (tail_ribbons, slit_ribbons) =
-                build_fude_details(&outers, &holes, &vsdf, stroke_w, glyph_h, y_top_glyph, intensity, seed);
+                build_fude_details(&outers, &holes, &vsdf, stroke_w, glyph_h, y_top_glyph, intensity, seed, tail_scale, slit_scale);
             HeavyStackVectorGeometry {
                 body_ribbons: Vec::new(),
                 bite_polys,
@@ -1606,7 +1732,7 @@ pub fn render_heavy_stack_v3_cpu(geom: &PreparedSfx, face_cov: &[f32], bounds: R
 mod tests {
     use photocraft_doc::sfx::{SfxHeavyStackMode, SfxLineEffect, SfxLineStyle};
 
-    use super::build_heavy_stack_v3_from_groups;
+    use super::{build_heavy_stack_v3_from_groups, HeavyStackVectorGeometry};
 
     fn sample_exclamation_groups() -> Vec<Vec<Vec<(f64, f64)>>> {
         // Tall vertical stem (x=20..56, y=10..150, h=140) + small '!' dot (x=24..52, y=166..190, diag=36.9 < 0.38*180=68.4).
@@ -1657,5 +1783,146 @@ mod tests {
                 assert!(y > 24.0 && y < 136.0, "corner window t outside [0.16, 0.84] must be immune (found bite at y={y:.1})");
             }
         }
+    }
+
+    #[test]
+    fn heavy_stack_fence_45deg_on_narrow_tall_glyph_covers_width_and_avoids_hole() {
+        // Narrow tall 100x300 letter with a 30x80 inner counter.
+        let groups: Vec<Vec<Vec<(f64, f64)>>> = vec![vec![
+            vec![(0.0, 0.0), (100.0, 0.0), (100.0, 300.0), (0.0, 300.0)],
+            vec![(35.0, 110.0), (65.0, 110.0), (65.0, 190.0), (35.0, 190.0)],
+        ]];
+        let mut le = SfxLineEffect {
+            style: SfxLineStyle::HeavyStackV3,
+            heavy_stack_mode: SfxHeavyStackMode::FgsfdsFence,
+            heavy_stack_fence_angle_deg: 45.0,
+            heavy_stack_fence_pitch_pct: 75.0,
+            heavy_stack_seed: 11,
+            ..SfxLineEffect::default()
+        };
+        let g45 = build_heavy_stack_v3_from_groups(&groups, &le);
+        assert!(!g45.body_ribbons.is_empty(), "45° fence must emit slats on a 100x300 glyph");
+        let (mut min_x, mut max_x) = (f64::INFINITY, f64::NEG_INFINITY);
+        let (mut min_y, mut max_y) = (f64::INFINITY, f64::NEG_INFINITY);
+        for strip in &g45.body_ribbons {
+            for side in [&strip.left, &strip.right] {
+                for p in side {
+                    let (x, y) = (f64::from(p[0]), f64::from(p[1]));
+                    assert!(x.is_finite() && y.is_finite(), "non-finite fence vertex");
+                    assert!(
+                        !(x > 45.0 && x < 55.0 && y > 120.0 && y < 180.0),
+                        "fence slat vertex ({x:.1}, {y:.1}) landed inside the glyph hole"
+                    );
+                    min_x = min_x.min(x);
+                    max_x = max_x.max(x);
+                    min_y = min_y.min(y);
+                    max_y = max_y.max(y);
+                }
+            }
+        }
+        assert!(max_x - min_x >= 100.0, "45° fence must cover the full glyph width, got {:.1}", max_x - min_x);
+        assert!(max_y - min_y >= 300.0, "45° fence must cover the full glyph height, got {:.1}", max_y - min_y);
+
+        le.heavy_stack_fence_angle_deg = 0.0;
+        let g0 = build_heavy_stack_v3_from_groups(&groups, &le);
+        assert!(!g0.body_ribbons.is_empty(), "0° fence must emit slats");
+        for strip in &g0.body_ribbons {
+            for side in [&strip.left, &strip.right] {
+                for p in side {
+                    assert!(p[0].is_finite() && p[1].is_finite(), "non-finite 0° fence vertex");
+                }
+            }
+        }
+    }
+
+    fn heavy_ribbon_points(g: &HeavyStackVectorGeometry, kind: u8) -> usize {
+        let ribbons = match kind {
+            0 => &g.tail_ribbons,
+            1 => &g.slit_ribbons,
+            _ => &g.body_ribbons,
+        };
+        ribbons.iter().map(|r| r.left.len() + r.right.len()).sum()
+    }
+
+    #[test]
+    fn heavy_stack_fude_tail_and_slit_scales_follow_sliders() {
+        let groups = sample_exclamation_groups();
+        let make = |tail: f32, slit: f32| SfxLineEffect {
+            style: SfxLineStyle::HeavyStackV3,
+            heavy_stack_mode: SfxHeavyStackMode::Fude,
+            heavy_stack_intensity_pct: 80.0,
+            heavy_stack_seed: 5,
+            heavy_stack_tail_pct: tail,
+            heavy_stack_slit_pct: slit,
+            ..SfxLineEffect::default()
+        };
+
+        let no_tail = build_heavy_stack_v3_from_groups(&groups, &make(0.0, 100.0));
+        assert!(no_tail.tail_ribbons.is_empty(), "0% tails must emit no tail ribbons");
+        let base_tail = build_heavy_stack_v3_from_groups(&groups, &make(100.0, 100.0));
+        let full_tail = build_heavy_stack_v3_from_groups(&groups, &make(180.0, 100.0));
+        assert!(!full_tail.tail_ribbons.is_empty(), "180% tails must emit ribbons");
+        assert!(
+            heavy_ribbon_points(&full_tail, 0) > heavy_ribbon_points(&base_tail, 0),
+            "180% tails must carry more vertices than 100% ({} vs {})",
+            heavy_ribbon_points(&full_tail, 0),
+            heavy_ribbon_points(&base_tail, 0)
+        );
+
+        let no_slit = build_heavy_stack_v3_from_groups(&groups, &make(100.0, 0.0));
+        let base_slit = build_heavy_stack_v3_from_groups(&groups, &make(100.0, 100.0));
+        assert!(
+            heavy_ribbon_points(&no_slit, 1) < heavy_ribbon_points(&base_slit, 1),
+            "0% slits must carry fewer slit vertices than 100% ({} vs {})",
+            heavy_ribbon_points(&no_slit, 1),
+            heavy_ribbon_points(&base_slit, 1)
+        );
+        let full_slit = build_heavy_stack_v3_from_groups(&groups, &make(100.0, 180.0));
+        assert!(!full_slit.slit_ribbons.is_empty(), "180% slits must emit ribbons");
+        assert!(
+            heavy_ribbon_points(&full_slit, 1) > heavy_ribbon_points(&base_slit, 1),
+            "180% slits must carry more vertices than 100% ({} vs {})",
+            heavy_ribbon_points(&full_slit, 1),
+            heavy_ribbon_points(&base_slit, 1)
+        );
+    }
+
+    #[test]
+    fn heavy_stack_kin_band_180_is_wider_than_100() {
+        let groups = sample_exclamation_groups();
+        let make = |band: f32| SfxLineEffect {
+            style: SfxLineStyle::HeavyStackV3,
+            heavy_stack_mode: SfxHeavyStackMode::Kin,
+            heavy_stack_intensity_pct: 80.0,
+            heavy_stack_seed: 9,
+            heavy_stack_kin_band_pct: band,
+            ..SfxLineEffect::default()
+        };
+        let g100 = build_heavy_stack_v3_from_groups(&groups, &make(100.0));
+        let g180 = build_heavy_stack_v3_from_groups(&groups, &make(180.0));
+        assert!(!g100.body_ribbons.is_empty() && !g180.body_ribbons.is_empty(), "Kin must emit band ribbons");
+        let aabb_area = |g: &HeavyStackVectorGeometry| -> f64 {
+            let (mut min_x, mut max_x) = (f64::INFINITY, f64::NEG_INFINITY);
+            let (mut min_y, mut max_y) = (f64::INFINITY, f64::NEG_INFINITY);
+            for strip in g.body_ribbons.iter().chain(g.slit_ribbons.iter()) {
+                for side in [&strip.left, &strip.right] {
+                    for p in side {
+                        let (x, y) = (f64::from(p[0]), f64::from(p[1]));
+                        assert!(x.is_finite() && y.is_finite(), "non-finite Kin vertex");
+                        min_x = min_x.min(x);
+                        max_x = max_x.max(x);
+                        min_y = min_y.min(y);
+                        max_y = max_y.max(y);
+                    }
+                }
+            }
+            (max_x - min_x) * (max_y - min_y)
+        };
+        let area_100 = aabb_area(&g100);
+        let area_180 = aabb_area(&g180);
+        assert!(
+            area_180 > area_100 * 1.1,
+            "180% Kin band must widen the ring (aabb area {area_100:.0} -> {area_180:.0})"
+        );
     }
 }

@@ -1071,9 +1071,15 @@ fn draw_line_effect_card(ui: &mut Ui, st: &mut SfxPanelState, t: Tokens) {
         ui.columns(2, |cols| {
             if seg_button(&mut cols[0], cur == SfxLineStyle::HeavyStackV3, ACCENT_AMBER, "🧱 Heavy Stack v3", t).clicked() {
                 st.draft.line_effect.style = SfxLineStyle::HeavyStackV3;
+                if st.draft.line_effect.line_grain_pct <= 0.5 {
+                    st.draft.line_effect.line_grain_pct = 14.0;
+                }
             }
             if seg_button(&mut cols[1], cur == SfxLineStyle::KakeamiV4, ACCENT_AMBER, "🕸 Kakeami v4", t).clicked() {
                 st.draft.line_effect.style = SfxLineStyle::KakeamiV4;
+                if st.draft.line_effect.line_grain_pct <= 0.5 {
+                    st.draft.line_effect.line_grain_pct = 10.0;
+                }
             }
         });
 
@@ -1348,6 +1354,24 @@ fn draw_heavy_stack_v3_controls(ui: &mut Ui, le: &mut SfxLineEffect, t: Tokens) 
     } else {
         slider_row_f32(ui, t, "Зерно 1-Bit:", &mut le.line_grain_pct, 0.0..=100.0, "%");
     }
+    egui::CollapsingHeader::new(RichText::new("Тонкие настройки").size(10.0).color(t.text_dim))
+        .id_salt("heavy_stack_v3_fine")
+        .default_open(false)
+        .show(ui, |ui| {
+            if le.heavy_stack_mode != SfxHeavyStackMode::FgsfdsFence && le.heavy_stack_mode != SfxHeavyStackMode::Kin {
+                slider_row_f32(ui, t, "Хвосты и вылеты:", &mut le.heavy_stack_tail_pct, 0.0..=220.0, "%");
+            }
+            if le.heavy_stack_mode != SfxHeavyStackMode::FgsfdsFence {
+                slider_row_f32(ui, t, "Сухие прорези:", &mut le.heavy_stack_slit_pct, 0.0..=200.0, "%");
+            }
+            if le.heavy_stack_mode == SfxHeavyStackMode::Kin {
+                slider_row_f32(ui, t, "Толщина обода:", &mut le.heavy_stack_kin_band_pct, 40.0..=220.0, "%");
+            }
+            if le.heavy_stack_mode == SfxHeavyStackMode::FgsfdsFence {
+                slider_row_f32(ui, t, "Шаг прутьев:", &mut le.heavy_stack_fence_pitch_pct, 45.0..=220.0, "%");
+                slider_row_f32(ui, t, "Угол прутьев:", &mut le.heavy_stack_fence_angle_deg, -45.0..=45.0, "°");
+            }
+        });
 }
 
 fn draw_kakeami_v4_controls(ui: &mut Ui, le: &mut SfxLineEffect, t: Tokens) {
@@ -1384,6 +1408,17 @@ fn draw_kakeami_v4_controls(ui: &mut Ui, le: &mut SfxLineEffect, t: Tokens) {
     } else {
         slider_row_f32(ui, t, "Зерно 1-Bit:", &mut le.line_grain_pct, 0.0..=100.0, "%");
     }
+    egui::CollapsingHeader::new(RichText::new("Тонкие настройки").size(10.0).color(t.text_dim))
+        .id_salt("kakeami_v4_fine")
+        .default_open(false)
+        .show(ui, |ui| {
+            slider_row_f32(ui, t, "Шаг штрихов:", &mut le.kakeami_pitch_pct, 45.0..=250.0, "%");
+            slider_row_f32(ui, t, "Толщина штриха:", &mut le.kakeami_stroke_width_pct, 35.0..=220.0, "%");
+            slider_row_f32(ui, t, "Живость (волны):", &mut le.kakeami_wobble_pct, 0.0..=300.0, "%");
+            if le.kakeami_mode == SfxKakeamiV4Mode::KakeEdge {
+                slider_row_f32(ui, t, "Баланс тушь / штрих:", &mut le.kakeami_edge_balance_pct, 0.0..=100.0, "%");
+            }
+        });
 }
 
 fn default_sfx_screentone() -> SfxFillSource {

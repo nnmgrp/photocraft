@@ -629,7 +629,7 @@ fn draw_sfx_tab(ui: &mut Ui, st: &mut SfxPanelState, gizmo: &mut SfxGizmoState, 
 const SELECTED_PRESET_ID: &str = "sfx_selected_preset";
 
 fn selected_preset_label(ctx: &egui::Context) -> String {
-    let id = egui::Id::new(SELECTED_PRESET_ID);
+    let id = egui::Id::unique(SELECTED_PRESET_ID);
     ctx.data_mut(|d| d.get_persisted::<String>(id)).filter(|s| !s.is_empty()).unwrap_or_else(|| "Выбрать пресет…".to_owned())
 }
 
@@ -678,7 +678,7 @@ fn draw_presets_card(ui: &mut Ui, st: &mut SfxPanelState, t: Tokens, target: &Sf
                 st.preset_name = preset.name.clone();
             }
             let chosen = name.clone();
-            ui.ctx().data_mut(|d| d.insert_persisted(egui::Id::new(SELECTED_PRESET_ID), chosen));
+            ui.ctx().data_mut(|d| d.insert_persisted(egui::Id::unique(SELECTED_PRESET_ID), chosen));
         }
 
         ui.add_space(3.0);
@@ -697,7 +697,7 @@ fn draw_presets_card(ui: &mut Ui, st: &mut SfxPanelState, t: Tokens, target: &Sf
                 .clicked()
             {
                 out.commands.push(OutCommand::new("sfx.presets.delete", json!({ "name": name })));
-                ui.ctx().data_mut(|d| d.remove::<String>(egui::Id::new(SELECTED_PRESET_ID)));
+                ui.ctx().data_mut(|d| d.remove::<String>(egui::Id::unique(SELECTED_PRESET_ID)));
                 st.preset_name.clear();
             }
         });

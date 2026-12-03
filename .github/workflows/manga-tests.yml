@@ -93,7 +93,7 @@ jobs:
         run: |
           cargo test --locked -p photocraft-engine --lib pixels::
           cargo test --locked -p photocraft-engine --lib clip_group::
-          cargo test --locked -p photocraft-engine --lib cmd::layer_multi_cmds::structure::
+          cargo test --locked -p photocraft-engine --lib cmd::layer_multi_cmds::tests::
           cargo test --locked -p photocraft-engine --lib cmd::manga_cmds::
           cargo test --locked -p photocraft-engine --test it clipping_semantics
           cargo test --locked -p photocraft-engine --test it merge_transparent_bounds

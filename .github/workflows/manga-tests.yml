@@ -1,0 +1,113 @@
+name: Manga Tests
+
+# Runs targeted architectural, unit, WASM check and Vulkan Lavapipe GPU shader tests
+# on `manga/**` branches without triggering heavy Windows/Web release packaging.
+on:
+  push:
+    branches:
+      - "manga/**"
+    paths:
+      - "crates/**"
+      - "xtask/**"
+      - "scripts/ci-gpu-lavapipe.py"
+      - ".github/workflows/manga-tests.yml"
+      - "Cargo.toml"
+      - "Cargo.lock"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: manga-tests-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  CARGO_NET_RETRY: 10
+  RUST_BACKTRACE: 1
+  RUST_MIN_STACK: "16777216"
+  CRAFT_FONTS_DIR: ${{ github.workspace }}/craft-fonts
+  CRAFT_FONTS_REQUIRED: "1"
+
+jobs:
+  manga-tests:
+    name: Manga Core, UI, Layers & Vulkan GPU Tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
+        with:
+          egress-policy: audit
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check out craft-fonts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: storytold/craft-fonts
+          ref: b076417b5880bd4154bd22f00695b1d28c6bea83
+          path: craft-fonts
+          persist-credentials: false
+
+      - name: Check out craft-i18n
+        uses: storytold/craft-common-actions/actions/checkout-craft-i18n@main
+
+      - name: Install Linux and Lavapipe Vulkan dependencies
+        uses: storytold/craft-common-actions/actions/install-apt-packages@main
+        with:
+          packages: >-
+            libxkbcommon-dev libwayland-dev libx11-dev libxrandr-dev libxi-dev
+            libgl1-mesa-dev libgtk-3-dev mesa-vulkan-drivers libvulkan1
+
+      - uses: step-security/dtolnay-rust-toolchain@8dd607977d06adf4ed49b190381e74c17a9dd25f # v1.0.0
+        with:
+          toolchain: stable
+
+      - uses: step-security/rust-cache@8871c8ba063416da7c32246932ea6ae08700453e # v2.9.2
+        with:
+          prefix-key: v1-rust
+          shared-key: manga-tests-${{ hashFiles('Cargo.lock') }}
+          cache-on-failure: true
+
+      - name: Layer dependency check
+        run: cargo run --locked -p xtask -- layers
+
+      - name: Test doc, format, algo, compose, manga-core & manga-ui
+        run: >-
+          cargo test --locked
+          -p photocraft-doc
+          -p photocraft-format
+          -p photocraft-algo
+          -p photocraft-compose
+          -p photocraft-manga-core
+          -p photocraft-manga-ui
+
+      - name: Test targeted engine manga & screentone merge modules
+        # Two pre-existing Phase-1B `too_large` tests are tracked separately in TODO/MANGA_BACKLOG.md.
+        run: |
+          cargo test --locked -p photocraft-engine --lib pixels::
+          cargo test --locked -p photocraft-engine --lib clip_group::
+          cargo test --locked -p photocraft-engine --lib cmd::layer_multi_cmds::structure::
+          cargo test --locked -p photocraft-engine --lib cmd::manga_cmds::
+          cargo test --locked -p photocraft-engine --test it clipping_semantics
+          cargo test --locked -p photocraft-engine --test it merge_transparent_bounds
+
+      - name: Test GPU shaders & SFX parity under Vulkan Lavapipe
+        run: |
+          set -euo pipefail
+          icds=$(ls /usr/share/vulkan/icd.d/lvp_icd*.json 2>/dev/null | paste -sd: -)
+          if [ -z "$icds" ]; then
+            echo "::error::Lavapipe ICD JSON not found under /usr/share/vulkan/icd.d/"
+            exit 1
+          fi
+          export WGPU_BACKEND=vulkan
+          export VK_ICD_FILENAMES="$icds"
+          cargo test --locked -p photocraft-gpu --test it parity:: -- --test-threads=2
+          cargo test --locked -p photocraft-gpu --test it sfx:: -- --test-threads=2
+          cargo test --locked -p photocraft-gpu --lib -- --test-threads=2

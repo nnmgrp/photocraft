@@ -5,22 +5,78 @@ use photocraft_doc::{Adjustment, Document, Layer, LayerContent};
 use photocraft_geom::{Rect, TILE_SIZE};
 use photocraft_raster::{Surface, to_rgba};
 
+/// The rect a `Screentone` layer's own dots can paint into: its sheet frame (a hide-all pixel
+/// mask's painted area or the vector mask's path, else the canvas), its baked surface and its
+/// masks. `fill_frame` already intersects a non-empty mask area, but a mask with nothing stored
+/// reveals nothing instead of falling back to the canvas.
+fn screentone_reach(layer: &Layer, canvas: Rect) -> Rect {
+    let LayerContent::Screentone(tone) = &layer.content else { return canvas };
+    let mut reach = photocraft_compose::fill_frame(layer, canvas);
+    let stored = tone.surface.content_bounds();
+    if !stored.is_empty() {
+        reach = reach.intersect(&stored);
+    }
+    if let Some(m) = &layer.mask
+        && m.enabled
+        && m.surface.default_pixel().first().is_some_and(|v| *v <= 0.0)
+    {
+        let revealed = m.surface.content_bounds();
+        reach = if revealed.is_empty() { Rect::EMPTY } else { reach.intersect(&revealed) };
+    }
+    if let Some(vm) = &layer.vector_mask
+        && vm.enabled
+        && !vm.path.inverted
+        && let Some((x0, y0, x1, y1)) = vm.path.control_bounds()
+    {
+        let b = Rect::new(x0.floor() as i32, y0.floor() as i32, x1.ceil() as i32, y1.ceil() as i32);
+        reach = if b.is_empty() { Rect::EMPTY } else { reach.intersect(&b) };
+    }
+    reach
+}
+
+/// The union of the rectangles the visible `layers` (bottom to top) can paint into. `space` is the
+/// coordinate space `composite_bounds` is measured in (the canvas, or the grown reach of
+/// [`composite_layers_uncropped`]).
+///
+/// A clipped layer is limited to the pixels of the nearest non-clipped layer below it in the same
+/// stack: a whole run of `clipped` layers refers to that one base and never replaces it. When the
+/// base is not part of the stack (a merge of clipped layers alone), the layer keeps its own bounds
+/// rather than collapsing to [`Rect::EMPTY`]; an empty base really does hide the clipped run.
+fn stack_area(layers: &[Layer], canvas: Rect, space: Rect) -> Rect {
+    let mut base: Option<Option<Rect>> = None;
+    let mut area = Rect::EMPTY;
+    for layer in layers.iter().filter(|layer| layer.visible) {
+        // `None` from `composite_bounds` means the layer may draw anywhere (an opaque default
+        // pixel); composite bounds include layer effects.
+        let own = if matches!(layer.content, LayerContent::Screentone(_)) {
+            Some(screentone_reach(layer, canvas))
+        } else {
+            photocraft_compose::composite_bounds(layer, space)
+        };
+        let bound = if layer.clipped {
+            match base {
+                None | Some(None) => own,
+                Some(Some(base)) if base.is_empty() => Some(Rect::EMPTY),
+                Some(Some(base)) => Some(own.map_or(base, |own| own.intersect(&base))),
+            }
+        } else {
+            base = Some(own);
+            own
+        };
+        let bound = bound.unwrap_or(space);
+        if !bound.is_empty() {
+            area = if area.is_empty() { bound } else { area.union(&bound) };
+        }
+    }
+    area
+}
+
 /// Composite `layers` inside their visible composite bounds (effects included) and write the result directly into a
 /// tiled surface. Large merges used to hold both a full-canvas RGBA buffer and a second converted
 /// float buffer at once; banded rendering keeps only one compositor band plus the destination.
 pub fn composite_layers(solo: &Document, format: photocraft_color::PixelFormat, background: Option<[f32; 3]>) -> Surface {
     let canvas = solo.bounds();
-    let area = solo
-        .layers
-        .iter()
-        .filter(|layer| layer.visible)
-        // Composite bounds include layer effects (a drop shadow reaches past the pixels); `None`
-        // means the layer may draw anywhere.
-        .map(|layer| photocraft_compose::composite_bounds(layer, canvas).unwrap_or(canvas))
-        .filter(|bounds| !bounds.is_empty())
-        .reduce(|a, b| a.union(&b))
-        .unwrap_or(Rect::EMPTY)
-        .intersect(&canvas);
+    let area = stack_area(&solo.layers, canvas, canvas).intersect(&canvas);
     if area.is_empty() {
         return Surface::new(format);
     }
@@ -44,14 +100,7 @@ pub fn composite_layers_uncropped(solo: &Document, format: photocraft_color::Pix
         })
         .filter(|bounds| !bounds.is_empty())
         .fold(canvas, |a, b| a.union(&b));
-    let area = solo
-        .layers
-        .iter()
-        .filter(|layer| layer.visible)
-        .map(|layer| photocraft_compose::composite_bounds(layer, reach).unwrap_or(canvas))
-        .filter(|bounds| !bounds.is_empty())
-        .reduce(|a, b| a.union(&b))
-        .unwrap_or(Rect::EMPTY);
+    let area = stack_area(&solo.layers, canvas, reach);
     if area.is_empty() {
         return Surface::new(format);
     }

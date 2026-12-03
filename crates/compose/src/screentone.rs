@@ -69,7 +69,30 @@ pub(crate) fn render_unmasked(
         None
     };
     let sampler: Option<&dyn CustomTextureSampler> = custom_tile.as_deref().map(|t| t as &dyn CustomTextureSampler);
-    eval_rgba(&st.spec, st.origin, rect, frame, backdrop, sampler, ink_opacity)
+    let mut spec = sheet_spec(&st.spec, frame, st.origin);
+    let src_img = source_image(&mut spec, backdrop);
+    // Rows of the sheet are independent unless a `Shading` screentone samples the source (its
+    // grids are built for the whole output rect): evaluate wide bands in parallel strips, as the
+    // rest of the compositor does, respecting `RAYON_NUM_THREADS`.
+    #[cfg(not(target_arch = "wasm32"))]
+    if sampler.is_none() && src_img.rect.is_empty() {
+        use rayon::prelude::*;
+        let threads = rayon::current_num_threads();
+        let rows = rect.height() as i32;
+        if threads > 1 && rows >= 2 * threads as i32 {
+            let strip = (rows + threads as i32 - 1) / threads as i32;
+            let w = rect.width() as usize;
+            let mut buf = Buffer::transparent(rect);
+            buf.px.par_chunks_mut(w * strip as usize).enumerate().for_each(|(i, out)| {
+                let y0 = rect.y0 + (i as i32) * strip;
+                let y1 = (y0 + strip).min(rect.y1);
+                let part = eval_with_source(&spec, frame, Rect::new(rect.x0, y0, rect.x1, y1), &src_img, None, ink_opacity);
+                out.copy_from_slice(&part.px);
+            });
+            return buf;
+        }
+    }
+    eval_with_source(&spec, frame, rect, &src_img, sampler, ink_opacity)
 }
 
 /// Same as [`render_unmasked`], plus multiplies the layer's pixel/vector masks into alpha.
@@ -104,6 +127,38 @@ pub(crate) fn render_masked(layer: &Layer, st: &ScreentoneLayer, rect: Rect, cx:
     buf
 }
 
+/// The source image a `Shading` screentone samples, over the backdrop's rect; `spec` loses
+/// source luminance when no backdrop is supplied.
+fn source_image(spec: &mut ScreentoneSpec, backdrop: Option<&Buffer>) -> Image {
+    let Some(bd) = backdrop.filter(|b| spec.mode == ScreentoneMode::Shading && spec.use_source_luminance && !b.rect.is_empty()) else {
+        spec.use_source_luminance = false;
+        return Image { rect: Rect::EMPTY, ch: 4, data: Vec::new() };
+    };
+    let mut data = Vec::with_capacity(bd.px.len() * 4);
+    for p in &bd.px {
+        data.extend_from_slice(p);
+    }
+    Image { rect: bd.rect, ch: 4, data }
+}
+
+/// Evaluates `spec` (already laid out by [`sheet_spec`]) over `rect` against `src_img`.
+fn eval_with_source(
+    spec: &ScreentoneSpec,
+    frame: Rect,
+    rect: Rect,
+    src_img: &Image,
+    custom_tex: Option<&dyn CustomTextureSampler>,
+    ink_opacity: f32,
+) -> Buffer {
+    let algo_ctx = AlgoCtx { bounds: frame, mode: ColorMode::Rgb, alpha: true };
+    let out = screentone_with_options(src_img, rect, &algo_ctx, spec, custom_tex, ink_opacity);
+    let mut buf = Buffer::transparent(rect);
+    for (dst, src) in buf.px.iter_mut().zip(out.chunks_exact(4)) {
+        *dst = [src[0], src[1], src[2], src[3]];
+    }
+    buf
+}
+
 fn eval_rgba(
     spec_in: &ScreentoneSpec,
     origin: (f32, f32),
@@ -114,26 +169,8 @@ fn eval_rgba(
     ink_opacity: f32,
 ) -> Buffer {
     let mut spec = sheet_spec(spec_in, frame, origin);
-    let src_img = match backdrop.filter(|b| spec.mode == ScreentoneMode::Shading && spec.use_source_luminance && !b.rect.is_empty()) {
-        Some(bd) => {
-            let mut data = Vec::with_capacity(bd.px.len() * 4);
-            for p in &bd.px {
-                data.extend_from_slice(p);
-            }
-            Image { rect: bd.rect, ch: 4, data }
-        }
-        None => {
-            spec.use_source_luminance = false;
-            Image { rect: Rect::EMPTY, ch: 4, data: Vec::new() }
-        }
-    };
-    let algo_ctx = AlgoCtx { bounds: frame, mode: ColorMode::Rgb, alpha: true };
-    let out = screentone_with_options(&src_img, rect, &algo_ctx, &spec, custom_tex, ink_opacity);
-    let mut buf = Buffer::transparent(rect);
-    for (dst, src) in buf.px.iter_mut().zip(out.chunks_exact(4)) {
-        *dst = [src[0], src[1], src[2], src[3]];
-    }
-    buf
+    let src_img = source_image(&mut spec, backdrop);
+    eval_with_source(&spec, frame, rect, &src_img, custom_tex, ink_opacity)
 }
 
 /// Scales spatial pattern dimensions in `spec` when downsampling a proxy/reduced document by `1/k`.
@@ -269,11 +306,36 @@ pub(crate) fn has_visible_backdrop_below(layers: &[Layer], target: LayerId) -> b
     found
 }
 
+/// The nearest non-clipped layer below `id` among its siblings (clipping is sibling-based),
+/// wherever `id` is nested in the document's groups.
+fn sibling_base_below(layers: &[Layer], id: LayerId) -> Option<&Layer> {
+    if let Some(idx) = layers.iter().position(|l| l.id == id) {
+        return layers[..idx].iter().rev().find(|l| !l.clipped);
+    }
+    layers.iter().find_map(|l| match &l.content {
+        LayerContent::Group(g) => sibling_base_below(&g.children, id),
+        _ => None,
+    })
+}
+
 /// Renders an unbaked `ScreentoneLayer` into an owned [`Surface`] in `fmt` for layered export (e.g.
 /// PSD), sampling the layers below `layer` when `mode == Shading && use_source_luminance`.
 pub fn render_unbaked_for_export(doc: &Document, layer: &Layer, st: &ScreentoneLayer, fmt: PixelFormat) -> Surface {
     let canvas = doc.bounds();
-    let frame = fill_frame(layer, canvas);
+    let mut frame = fill_frame(layer, canvas);
+    // A clipped screentone can only paint where its base has pixels: bake that rectangle instead
+    // of the whole (possibly gigapixel) canvas. A base that is hidden or fully transparent hides
+    // the clipped run; a layer left without a base keeps its own frame.
+    if layer.clipped
+        && let Some(base) = sibling_base_below(&doc.layers, layer.id)
+    {
+        if !base.visible || base.opacity <= 0.0 {
+            return Surface::new(fmt);
+        }
+        if let Some(base_rect) = crate::composite_bounds(base, canvas) {
+            frame = frame.intersect(&base_rect);
+        }
+    }
     let mut surf = Surface::new(fmt);
     if frame.is_empty() {
         return surf;

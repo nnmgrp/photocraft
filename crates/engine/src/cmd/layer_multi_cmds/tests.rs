@@ -1,4 +1,6 @@
 use photocraft_color::SampleType;
+use photocraft_doc::{LayerMask, ScreentoneBackend, ScreentoneLayer, ScreentoneMode, ScreentoneSpec};
+use photocraft_raster::Surface;
 
 use super::damage::{align_bounds, shape_pixel_bounds};
 use super::*;
@@ -64,8 +66,54 @@ fn rect_layer(s: &mut Session, r: Rect) -> LayerId {
     id
 }
 
+/// New raster layer above `above`, filled with an opaque colour and clipped to it.
+fn clipped_rect_layer(s: &mut Session, above: LayerId, r: Rect, rgba: [f32; 4]) -> LayerId {
+    s.edit("clip", |doc, _| {
+        let mut l = Layer::raster("clipped", PixelFormat::RGBA8);
+        l.surface_mut().unwrap().fill_rect(r, &rgba);
+        l.clipped = true;
+        Ok(doc.insert_above(Some(above), l))
+    })
+    .unwrap()
+}
+
+/// New procedural screentone layer above `above`.
+fn screentone_layer(s: &mut Session, above: LayerId, spec: ScreentoneSpec, clipped: bool, mask: Option<LayerMask>) -> LayerId {
+    s.edit("screentone", |doc, _| {
+        let tone = ScreentoneLayer::new(spec, (1100.0, 1100.0), Surface::new(PixelFormat::RGBA8));
+        let mut l = Layer::new("tone", LayerContent::Screentone(tone));
+        l.clipped = clipped;
+        l.mask = mask;
+        Ok(doc.insert_above(Some(above), l))
+    })
+    .unwrap()
+}
+
+/// A `Sheet` screentone spec, or the `Shading` one that samples the backdrop's luminance.
+fn tone_spec(shading: bool) -> ScreentoneSpec {
+    ScreentoneSpec {
+        mode: if shading { ScreentoneMode::Shading } else { ScreentoneMode::Sheet },
+        use_source_luminance: shading,
+        backend: ScreentoneBackend::Cpu,
+        ..Default::default()
+    }
+}
+
+/// A hide-all mask revealing `r`.
+fn mask_rect(r: Rect) -> LayerMask {
+    let mut m = LayerMask::hide_all();
+    m.surface.fill_rect(r, &[1.0]);
+    m
+}
+
 fn bounds(s: &Session, id: LayerId) -> Rect {
     layer_bounds(doc(s).layer(id).unwrap()).unwrap()
+}
+
+/// Largest straight-alpha channel difference between two renders: a merged 8-bit surface rounds
+/// the anti-aliased sheet edges, so exact equality would be off by one 8-bit step there.
+fn worst_diff(before: &photocraft_compose::Buffer, after: &photocraft_compose::Buffer) -> f32 {
+    before.px.iter().zip(&after.px).map(|(a, b)| a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max)).fold(0.0f32, f32::max)
 }
 
 fn sel(s: &Session) -> Vec<LayerId> {
@@ -986,6 +1034,74 @@ fn merging_a_group_down_preserves_the_composite() {
         assert!(doc_after.layer(lower).is_some());
         assert!(doc_after.layer(group).is_none());
     }
+}
+
+#[test]
+fn merge_bounds_clipped_screentone_by_its_base() {
+    // A clipped screentone (and a run of clipped layers above it) over a 200x200 island on an
+    // 8192x8192 page merges inside that island instead of rendering all 67 megapixels.
+    for shading in [false, true] {
+        let mut s = Session::new();
+        s.execute("file.new", json!({"width": 8192, "height": 8192})).unwrap();
+        let island = Rect::new(1000, 1000, 1200, 1200);
+        let base = rect_layer(&mut s, island);
+        let tone = screentone_layer(&mut s, base, tone_spec(shading), true, None);
+        let top = clipped_rect_layer(&mut s, tone, Rect::new(1000, 1000, 1100, 1100), [0.0, 0.0, 1.0, 1.0]);
+
+        select_all(&mut s, &[base, tone, top]);
+        let m = LayerId(s.execute("layer.mergeLayers", json!({})).unwrap()["layer"].as_u64().unwrap());
+        let ml = doc(&s).layer(m).unwrap();
+        assert_eq!(layer_bounds(ml).unwrap(), island, "shading={shading}");
+        let tiles = ml.surface().unwrap().tile_count();
+        assert!(tiles <= 4, "shading={shading}: {tiles} tiles for a 200x200 island");
+        assert_eq!(ml.surface().unwrap().pixel(1100, 1100)[3], 1.0, "shading={shading}");
+        assert_eq!(ml.surface().unwrap().pixel(100, 100)[3], 0.0, "shading={shading}: pixels outside the island");
+    }
+}
+
+#[test]
+fn merge_bounds_masked_screentone_by_its_mask() {
+    // A non-clipped screentone whose mask reveals a 200x200 island must not merge (or bake) over
+    // the whole 8192x8192 page.
+    let mut s = Session::new();
+    s.execute("file.new", json!({"width": 8192, "height": 8192})).unwrap();
+    let island = Rect::new(1000, 1000, 1200, 1200);
+    let raster = rect_layer(&mut s, island);
+    let tone = screentone_layer(&mut s, raster, tone_spec(false), false, Some(mask_rect(island)));
+    let before = photocraft_compose::render(doc(&s), island);
+
+    select_all(&mut s, &[raster, tone]);
+    let m = LayerId(s.execute("layer.mergeLayers", json!({})).unwrap()["layer"].as_u64().unwrap());
+    let ml = doc(&s).layer(m).unwrap();
+    assert_eq!(layer_bounds(ml).unwrap(), island);
+    assert!(ml.surface().unwrap().tile_count() <= 4);
+    let after = photocraft_compose::render(doc(&s), island);
+    let worst = worst_diff(&before, &after);
+    assert!(worst <= 1.5 / 255.0, "masked screentone merge changed rendered pixels by {worst}");
+}
+
+#[test]
+fn merging_orphaned_clipped_layers_keeps_their_pixels() {
+    // Clipped layers merged without their base must not collapse to an empty rectangle: their own
+    // bounds keep the merge exact.
+    let mut s = Session::new();
+    s.execute("file.new", json!({"width": 8192, "height": 8192})).unwrap();
+    let base = rect_layer(&mut s, Rect::new(1000, 1000, 1200, 1200));
+    let clipped = clipped_rect_layer(&mut s, base, Rect::new(1010, 1010, 1190, 1190), [0.0, 0.0, 1.0, 1.0]);
+    let tone = screentone_layer(&mut s, clipped, tone_spec(false), true, Some(mask_rect(Rect::new(1050, 1050, 1150, 1150))));
+    let island = Rect::new(1010, 1010, 1190, 1190);
+    let before = photocraft_compose::render(doc(&s), island);
+
+    select_all(&mut s, &[clipped, tone]);
+    let m = LayerId(s.execute("layer.mergeLayers", json!({})).unwrap()["layer"].as_u64().unwrap());
+    let ml = doc(&s).layer(m).unwrap();
+    let bounds = layer_bounds(ml).unwrap();
+    assert!(!bounds.is_empty(), "orphaned clipped layers collapsed to an empty merge");
+    assert_eq!(bounds, island);
+    assert_eq!(ml.surface().unwrap().pixel(1100, 1100)[3], 1.0);
+    let after = photocraft_compose::render(doc(&s), island);
+    let worst = worst_diff(&before, &after);
+    assert!(worst <= 1.5 / 255.0, "orphaned clipped merge changed rendered pixels by {worst}");
 }
 
 #[test]

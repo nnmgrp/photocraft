@@ -357,6 +357,54 @@ fn ensure_visible_line_width(le: &mut photocraft_doc::sfx::SfxLineEffect, scale:
     }
 }
 
+/// Switches `draft.line_effect.style` with the 1:1 default initialisation of the old segmented
+/// buttons. Returns `false` (and touches nothing) when the style is already active, so repeated
+/// clicks never spam undo/`sfx.update`. `draft.fill` is never reset here.
+fn apply_line_style(draft: &mut SfxData, next: SfxLineStyle, scale: f32) -> bool {
+    if draft.line_effect.style == next {
+        return false;
+    }
+    let le = &mut draft.line_effect;
+    le.style = next;
+    match next {
+        SfxLineStyle::Clean => {}
+        SfxLineStyle::OneBit | SfxLineStyle::GPenNib | SfxLineStyle::BrushStroke | SfxLineStyle::Shtack => {
+            ensure_visible_line_width(le, scale);
+        }
+        SfxLineStyle::Spikes => {
+            ensure_visible_line_width(le, scale);
+            if le.spike_length_px < 6.0 {
+                le.spike_length_px = (12.0 * scale.sqrt()).round().clamp(10.0, 96.0);
+                le.spike_size_px = (7.0 * scale.sqrt()).round().clamp(6.0, 64.0);
+            }
+        }
+        SfxLineStyle::ShibufudeV3 => {
+            if le.line_grain_pct <= 0.5 {
+                le.line_grain_pct = 28.0;
+            }
+            if le.line_width_px < 4.0 {
+                le.line_width_px = (13.5 * scale.sqrt()).round().clamp(8.0, 96.0);
+            }
+        }
+        SfxLineStyle::SugomiV3 => {
+            if le.line_grain_pct <= 0.5 {
+                le.line_grain_pct = 18.0;
+            }
+        }
+        SfxLineStyle::HeavyStackV3 => {
+            if le.line_grain_pct <= 0.5 {
+                le.line_grain_pct = 14.0;
+            }
+        }
+        SfxLineStyle::KakeamiV4 => {
+            if le.line_grain_pct <= 0.5 {
+                le.line_grain_pct = 10.0;
+            }
+        }
+    }
+    true
+}
+
 fn line_style_badge(draft: &SfxData) -> &'static str {
     match draft.line_effect.style {
         SfxLineStyle::Clean => "Clean",
@@ -578,93 +626,79 @@ fn draw_sfx_tab(ui: &mut Ui, st: &mut SfxPanelState, gizmo: &mut SfxGizmoState, 
     draw_vector_shadow_card(ui, st, t);
 }
 
+const SELECTED_PRESET_ID: &str = "sfx_selected_preset";
+
+fn selected_preset_label(ctx: &egui::Context) -> String {
+    let id = egui::Id::new(SELECTED_PRESET_ID);
+    ctx.data_mut(|d| d.get_persisted::<String>(id)).filter(|s| !s.is_empty()).unwrap_or_else(|| "Выбрать пресет…".to_owned())
+}
+
 fn draw_presets_card(ui: &mut Ui, st: &mut SfxPanelState, t: Tokens, target: &SfxTargetInfo<'_>, out: &mut SfxPanelOutput) {
     section_card(ui, t, |ui| {
-        section_header(ui, t, "БЫСТРЫЕ СТИЛИ (1-КЛИК)", "Manga B/W", t.text_faint);
-        ui.add_space(3.0);
+        let label = selected_preset_label(ui.ctx());
+        let mut picked: Option<(String, bool)> = None;
 
-        for pair in target.presets.chunks(2) {
-            ui.columns(2, |cols| {
-                for (i, preset) in pair.iter().enumerate() {
-                    let title_col = preset_title_color(preset, t);
-                    let sub = if preset.description.is_empty() { "JSON Preset" } else { preset.description.as_str() };
-                    let card_resp = egui::Frame::group(cols[i].style())
-                        .fill(t.field)
-                        .stroke(Stroke::new(1.0, t.card_border))
-                        .corner_radius(t.radius_sm)
-                        .inner_margin(egui::Margin::symmetric(6, 4))
-                        .show(&mut cols[i], |ui| {
-                            ui.set_width(ui.available_width().max(1.0));
-                            ui.label(RichText::new(&preset.name).strong().size(10.5).color(title_col));
-                            ui.label(RichText::new(sub).size(9.5).color(t.text_dim));
-                        })
-                        .response
-                        .interact(egui::Sense::click());
-                    if card_resp.hovered() {
-                        cols[i].ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        egui::ComboBox::from_id_salt("sfx_presets_combo")
+            .width(ui.available_width())
+            .selected_text(RichText::new(label).size(10.5))
+            .show_ui(ui, |ui| {
+                ui.set_min_width(240.0);
+                ui.label(RichText::new("SFX v3 (Python 1:1)").strong().size(10.0).color(TEXT_EMERALD));
+                for preset in sfx_v3_starter_presets() {
+                    let resp = ui.selectable_label(false, RichText::new(&preset.name).size(10.5).color(preset_title_color(&preset, t)));
+                    if resp.on_hover_text(&preset.description).clicked() {
+                        picked = Some((preset.name.clone(), true));
                     }
-                    if card_resp.clicked() {
-                        if let Some(id) = target.layer_id.filter(|_| target.data.is_some()) {
-                            out.commands.push(OutCommand::new("sfx.presets.apply", json!({ "layer": id.0, "name": preset.name })));
-                        } else {
-                            st.draft.apply_preset(preset);
+                }
+                if !target.presets.is_empty() {
+                    crate::widgets::hairline(ui);
+                    ui.label(RichText::new("Пользовательские пресеты").strong().size(10.0).color(TEXT_SKY));
+                    for preset in target.presets {
+                        let sub = if preset.description.is_empty() { "JSON Preset" } else { preset.description.as_str() };
+                        let resp = ui.selectable_label(false, RichText::new(&preset.name).size(10.5).color(preset_title_color(preset, t)));
+                        if resp.on_hover_text(sub).clicked() {
+                            picked = Some((preset.name.clone(), false));
                         }
                     }
                 }
             });
-            ui.add_space(2.0);
+
+        if let Some((name, is_starter)) = picked {
+            if is_starter {
+                let starters = sfx_v3_starter_presets();
+                if let Some(preset) = starters.iter().find(|p| p.name == name) {
+                    st.draft.apply_preset(preset);
+                }
+            } else if let Some(preset) = target.presets.iter().find(|p| p.name == name) {
+                if let Some(id) = target.layer_id.filter(|_| target.data.is_some()) {
+                    out.commands.push(OutCommand::new("sfx.presets.apply", json!({ "layer": id.0, "name": preset.name })));
+                } else {
+                    st.draft.apply_preset(preset);
+                }
+                st.preset_name = preset.name.clone();
+            }
+            let chosen = name.clone();
+            ui.ctx().data_mut(|d| d.insert_persisted(egui::Id::new(SELECTED_PRESET_ID), chosen));
         }
 
-        egui::CollapsingHeader::new(RichText::new("SFX v3 (Shibufude / Sugomi / Heavy / Kakeami)").size(10.0).strong().color(TEXT_EMERALD))
-            .id_salt("sfx-v3-starter-presets")
-            .default_open(true)
-            .show(ui, |ui| {
-                let starters = sfx_v3_starter_presets();
-                for pair in starters.chunks(2) {
-                    ui.columns(2, |cols| {
-                        for (i, preset) in pair.iter().enumerate() {
-                            let title_col = preset_title_color(preset, t);
-                            let card_resp = egui::Frame::group(cols[i].style())
-                                .fill(t.field)
-                                .stroke(Stroke::new(1.0, t.card_border))
-                                .corner_radius(t.radius_sm)
-                                .inner_margin(egui::Margin::symmetric(6, 4))
-                                .show(&mut cols[i], |ui| {
-                                    ui.set_width(ui.available_width().max(1.0));
-                                    ui.label(RichText::new(&preset.name).strong().size(10.0).color(title_col));
-                                    ui.label(RichText::new(&preset.description).size(9.0).color(t.text_dim));
-                                })
-                                .response
-                                .interact(egui::Sense::click());
-                            if card_resp.hovered() {
-                                cols[i].ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                            }
-                            if card_resp.clicked() {
-                                st.draft.apply_preset(preset);
-                            }
-                        }
-                    });
-                    ui.add_space(2.0);
-                }
-            });
-
-        egui::CollapsingHeader::new(RichText::new("Сохранить / удалить пресет").size(10.0).color(t.text_dim))
-            .id_salt("sfx-preset-manage")
-            .default_open(false)
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.add(egui::TextEdit::singleline(&mut st.preset_name).hint_text("Имя пресета...").desired_width(116.0));
-                    let name = st.preset_name.trim().to_owned();
-                    if ui.add_enabled(!name.is_empty(), egui::Button::new("Save")).clicked() {
-                        let mut preset = st.draft.to_preset(&name);
-                        preset.validate();
-                        out.commands.push(OutCommand::new("sfx.presets.save", json!({ "preset": preset })));
-                    }
-                    if ui.add_enabled(!name.is_empty() && target.presets.iter().any(|p| p.name == name), egui::Button::new("Del")).clicked() {
-                        out.commands.push(OutCommand::new("sfx.presets.delete", json!({ "name": name })));
-                    }
-                });
-            });
+        ui.add_space(3.0);
+        ui.horizontal(|ui| {
+            let field_w = (ui.available_width() - 92.0).max(90.0);
+            ui.add(egui::TextEdit::singleline(&mut st.preset_name).hint_text("Имя пресета...").desired_width(field_w));
+            let name = st.preset_name.trim().to_owned();
+            if ui.add_enabled(!name.is_empty(), egui::Button::new("Save")).on_hover_text("Сохранить текущий SFX как пресет").clicked() {
+                let mut preset = st.draft.to_preset(&name);
+                preset.validate();
+                out.commands.push(OutCommand::new("sfx.presets.save", json!({ "preset": preset })));
+            }
+            if ui
+                .add_enabled(!name.is_empty() && target.presets.iter().any(|p| p.name == name), egui::Button::new("Del"))
+                .on_hover_text("Удалить пользовательский пресет (стартовые v3 не удаляются)")
+                .clicked()
+            {
+                out.commands.push(OutCommand::new("sfx.presets.delete", json!({ "name": name })));
+            }
+        });
     });
 }
 
@@ -812,200 +846,182 @@ fn draw_gizmo_card(ui: &mut Ui, st: &mut SfxPanelState, gizmo: &mut SfxGizmoStat
         section_header(ui, t, "GIZMO НА ХОЛСТЕ", mode_badge, TEXT_SKY);
         ui.add_space(3.0);
 
-        // Resize is the default & first selectable mode (FT / per-glyph / mesh / liquify follow).
-        ui.columns(2, |cols| {
-            if seg_button(&mut cols[0], st.draft.warp_mode == SfxWarpMode::Resize, ACCENT_SKY, "Resize", t).clicked() {
-                st.draft.warp_mode = SfxWarpMode::Resize;
-            }
-            if seg_button(&mut cols[1], st.draft.warp_mode == SfxWarpMode::FreeTransform, ACCENT_SKY, "FT 4-Corner + Дуга", t).clicked() {
-                st.draft.warp_mode = SfxWarpMode::FreeTransform;
-            }
-        });
-        ui.add_space(2.0);
-        ui.columns(2, |cols| {
-            if seg_button(&mut cols[0], st.draft.warp_mode == SfxWarpMode::PerGlyph, ACCENT_SKY, "По точкам (Alt)", t).clicked() {
-                st.draft.warp_mode = SfxWarpMode::PerGlyph;
-            }
-            if seg_button(&mut cols[1], st.draft.warp_mode == SfxWarpMode::MeshLattice, ACCENT_SKY, "Mesh Grid", t).clicked() {
-                st.draft.warp_mode = SfxWarpMode::MeshLattice;
-            }
-        });
-        ui.add_space(2.0);
-        if seg_button(ui, st.draft.warp_mode == SfxWarpMode::LiquifyField, ACCENT_SKY, "Liquify", t).clicked() {
-            st.draft.warp_mode = SfxWarpMode::LiquifyField;
-        }
-
-        ui.add_space(4.0);
-        match st.draft.warp_mode {
-            SfxWarpMode::Resize => {
-                ui.horizontal(|ui| {
-                    dim_label(ui, t, "Масштаб рамки:");
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.small_button("Сбросить масштаб").clicked() {
-                            st.draft.free_transform.scale_x = 1.0;
-                            st.draft.free_transform.scale_y = 1.0;
-                        }
-                    });
-                });
-                ui.label(RichText::new("Угол: размер; Alt — от центра; Shift — растяжение; Ctrl — 4 угла.").color(t.text_dim).size(10.0));
-            }
-            SfxWarpMode::FreeTransform => {
-                ui.horizontal(|ui| {
-                    dim_label(ui, t, "Перспектива рамки:");
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.small_button("Сбросить FT").clicked() {
-                            st.draft.free_transform = SfxFreeTransform::default();
-                        }
-                        if ui.small_button("Сбросить 4 угла").clicked() {
-                            st.draft.free_transform.reset_corners();
-                        }
-                    });
-                });
-                crate::widgets::hairline(ui);
-                ui.horizontal(|ui| {
-                    ui.checkbox(&mut st.draft.spline.show_arc, "Видимая дуга");
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(RichText::new(format!("{} тчк", st.draft.spline.points.len())).monospace().size(10.0).color(TEXT_CYAN));
-                    });
-                });
-                ui.columns(2, |cols| {
-                    if cols[0]
-                        .add(
-                            egui::Button::new(RichText::new("+ Точка на дуге").size(10.5).color(TEXT_CYAN))
-                                .min_size(vec2(cols[0].available_width(), 22.0)),
-                        )
-                        .clicked()
-                    {
-                        let geom = gizmo.ensure_geom(&st.draft, gizmo.last_dpi());
-                        add_spline_point(&mut st.draft, &geom);
+        egui::CollapsingHeader::new(RichText::new("Режим и настройки деформации").size(10.0).color(t.text_dim))
+            .id_salt("sfx-gizmo-collapse")
+            .default_open(false)
+            .show(ui, |ui| {
+                ui.add_space(4.0);
+                match st.draft.warp_mode {
+                    SfxWarpMode::Resize => {
+                        ui.horizontal(|ui| {
+                            dim_label(ui, t, "Масштаб рамки:");
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.small_button("Сбросить масштаб").clicked() {
+                                    st.draft.free_transform.scale_x = 1.0;
+                                    st.draft.free_transform.scale_y = 1.0;
+                                }
+                            });
+                        });
+                        ui.label(RichText::new("Угол: размер; Alt — от центра; Shift — растяжение; Ctrl — 4 угла.").color(t.text_dim).size(10.0));
                     }
-                    if cols[1]
-                        .add(egui::Button::new(RichText::new("Выпрямить дугу").size(10.5)).min_size(vec2(cols[1].available_width(), 22.0)))
-                        .clicked()
-                    {
-                        st.draft.spline.straighten();
-                    }
-                });
-            }
-            SfxWarpMode::PerGlyph => {
-                let mut gtool = SfxGlyphTool::get(ui.ctx());
-                ui.columns(3, |cols| {
-                    if seg_button(&mut cols[0], gtool == SfxGlyphTool::Move, ACCENT_AMBER, "Move", t).clicked() {
-                        gtool = SfxGlyphTool::Move;
-                    }
-                    if seg_button(&mut cols[1], gtool == SfxGlyphTool::Skew, ACCENT_AMBER, "Skew", t).clicked() {
-                        gtool = SfxGlyphTool::Skew;
-                    }
-                    if seg_button(&mut cols[2], gtool == SfxGlyphTool::FreeTransform, ACCENT_AMBER, "FT (4-Crn)", t).clicked() {
-                        gtool = SfxGlyphTool::FreeTransform;
-                    }
-                });
-                SfxGlyphTool::set(ui.ctx(), gtool);
-
-                if let Some(g_idx) = gizmo.selected_glyph {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(format!("Буква #{}", g_idx + 1)).strong().size(10.5).color(TEXT_AMBER));
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.small_button("Сбросить").clicked() {
-                                st.draft.per_glyph.retain(|g| g.glyph_index != g_idx);
+                    SfxWarpMode::FreeTransform => {
+                        ui.horizontal(|ui| {
+                            dim_label(ui, t, "Перспектива рамки:");
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.small_button("Сбросить FT").clicked() {
+                                    st.draft.free_transform = SfxFreeTransform::default();
+                                }
+                                if ui.small_button("Сбросить 4 угла").clicked() {
+                                    st.draft.free_transform.reset_corners();
+                                }
+                            });
+                        });
+                        crate::widgets::hairline(ui);
+                        ui.horizontal(|ui| {
+                            ui.checkbox(&mut st.draft.spline.show_arc, "Видимая дуга");
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.label(RichText::new(format!("{} тчк", st.draft.spline.points.len())).monospace().size(10.0).color(TEXT_CYAN));
+                            });
+                        });
+                        ui.columns(2, |cols| {
+                            if cols[0]
+                                .add(
+                                    egui::Button::new(RichText::new("+ Точка на дуге").size(10.5).color(TEXT_CYAN))
+                                        .min_size(vec2(cols[0].available_width(), 22.0)),
+                                )
+                                .clicked()
+                            {
+                                let geom = gizmo.ensure_geom(&st.draft, gizmo.last_dpi());
+                                add_spline_point(&mut st.draft, &geom);
+                            }
+                            if cols[1]
+                                .add(egui::Button::new(RichText::new("Выпрямить дугу").size(10.5)).min_size(vec2(cols[1].available_width(), 22.0)))
+                                .clicked()
+                            {
+                                st.draft.spline.straighten();
                             }
                         });
-                    });
-                    let entry_idx = st.draft.per_glyph.iter().position(|g| g.glyph_index == g_idx);
-                    let mut cur = entry_idx.map_or(SfxGlyphTransform { glyph_index: g_idx, ..SfxGlyphTransform::default() }, |i| st.draft.per_glyph[i]);
-                    let mut edited = false;
-                    ui.horizontal(|ui| {
-                        let (mut dx, mut dy, mut rot) = (cur.dx as f32, cur.dy as f32, cur.rotation_deg as f32);
-                        if crate::widgets::value_field(ui, &mut dx, -2000.0..=2000.0, "x", 56.0).changed() {
-                            cur.dx = f64::from(dx);
-                            edited = true;
-                        }
-                        if crate::widgets::value_field(ui, &mut dy, -2000.0..=2000.0, "y", 56.0).changed() {
-                            cur.dy = f64::from(dy);
-                            edited = true;
-                        }
-                        if crate::widgets::value_field(ui, &mut rot, -360.0..=360.0, "°", 56.0).changed() {
-                            cur.rotation_deg = f64::from(rot);
-                            edited = true;
-                        }
-                    });
-                    ui.horizontal(|ui| {
-                        let (mut skx, mut sky) = (cur.skew_x_deg as f32, cur.skew_y_deg as f32);
-                        dim_label(ui, t, "Skew:");
-                        if crate::widgets::value_field(ui, &mut skx, -60.0..=60.0, "°", 56.0).changed() {
-                            cur.skew_x_deg = f64::from(skx);
-                            edited = true;
-                        }
-                        if crate::widgets::value_field(ui, &mut sky, -60.0..=60.0, "°", 56.0).changed() {
-                            cur.skew_y_deg = f64::from(sky);
-                            edited = true;
-                        }
-                    });
-                    if edited {
-                        if let Some(i) = entry_idx {
-                            st.draft.per_glyph[i] = cur;
+                    }
+                    SfxWarpMode::PerGlyph => {
+                        let mut gtool = SfxGlyphTool::get(ui.ctx());
+                        ui.columns(3, |cols| {
+                            if seg_button(&mut cols[0], gtool == SfxGlyphTool::Move, ACCENT_AMBER, "Move", t).clicked() {
+                                gtool = SfxGlyphTool::Move;
+                            }
+                            if seg_button(&mut cols[1], gtool == SfxGlyphTool::Skew, ACCENT_AMBER, "Skew", t).clicked() {
+                                gtool = SfxGlyphTool::Skew;
+                            }
+                            if seg_button(&mut cols[2], gtool == SfxGlyphTool::FreeTransform, ACCENT_AMBER, "FT (4-Crn)", t).clicked() {
+                                gtool = SfxGlyphTool::FreeTransform;
+                            }
+                        });
+                        SfxGlyphTool::set(ui.ctx(), gtool);
+
+                        if let Some(g_idx) = gizmo.selected_glyph {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(format!("Буква #{}", g_idx + 1)).strong().size(10.5).color(TEXT_AMBER));
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if ui.small_button("Сбросить").clicked() {
+                                        st.draft.per_glyph.retain(|g| g.glyph_index != g_idx);
+                                    }
+                                });
+                            });
+                            let entry_idx = st.draft.per_glyph.iter().position(|g| g.glyph_index == g_idx);
+                            let mut cur = entry_idx.map_or(SfxGlyphTransform { glyph_index: g_idx, ..SfxGlyphTransform::default() }, |i| st.draft.per_glyph[i]);
+                            let mut edited = false;
+                            ui.horizontal(|ui| {
+                                let (mut dx, mut dy, mut rot) = (cur.dx as f32, cur.dy as f32, cur.rotation_deg as f32);
+                                if crate::widgets::value_field(ui, &mut dx, -2000.0..=2000.0, "x", 56.0).changed() {
+                                    cur.dx = f64::from(dx);
+                                    edited = true;
+                                }
+                                if crate::widgets::value_field(ui, &mut dy, -2000.0..=2000.0, "y", 56.0).changed() {
+                                    cur.dy = f64::from(dy);
+                                    edited = true;
+                                }
+                                if crate::widgets::value_field(ui, &mut rot, -360.0..=360.0, "°", 56.0).changed() {
+                                    cur.rotation_deg = f64::from(rot);
+                                    edited = true;
+                                }
+                            });
+                            ui.horizontal(|ui| {
+                                let (mut skx, mut sky) = (cur.skew_x_deg as f32, cur.skew_y_deg as f32);
+                                dim_label(ui, t, "Skew:");
+                                if crate::widgets::value_field(ui, &mut skx, -60.0..=60.0, "°", 56.0).changed() {
+                                    cur.skew_x_deg = f64::from(skx);
+                                    edited = true;
+                                }
+                                if crate::widgets::value_field(ui, &mut sky, -60.0..=60.0, "°", 56.0).changed() {
+                                    cur.skew_y_deg = f64::from(sky);
+                                    edited = true;
+                                }
+                            });
+                            if edited {
+                                if let Some(i) = entry_idx {
+                                    st.draft.per_glyph[i] = cur;
+                                } else {
+                                    st.draft.per_glyph.push(cur);
+                                }
+                            }
                         } else {
-                            st.draft.per_glyph.push(cur);
+                            ui.label(RichText::new("Кликните по букве на холсте (Move / Skew / FT + вращение).").color(t.text_dim).size(10.5));
+                        }
+                        if !st.draft.per_glyph.is_empty() && ui.button("Сбросить все буквы").clicked() {
+                            st.draft.per_glyph.clear();
                         }
                     }
-                } else {
-                    ui.label(RichText::new("Кликните по букве на холсте (Move / Skew / FT + вращение).").color(t.text_dim).size(10.5));
+                    SfxWarpMode::MeshLattice => {
+                        ui.horizontal(|ui| {
+                            let mut cols = f32::from(st.draft.mesh.cols);
+                            let mut rows = f32::from(st.draft.mesh.rows);
+                            dim_label(ui, t, "Grid:");
+                            if crate::widgets::value_field(ui, &mut cols, 2.0..=8.0, "c", 48.0).changed() {
+                                st.draft.mesh.cols = cols.round().clamp(2.0, 8.0) as u8;
+                                reset_mesh(&mut st.draft);
+                                gizmo.selected_nodes.clear();
+                            }
+                            if crate::widgets::value_field(ui, &mut rows, 2.0..=8.0, "r", 48.0).changed() {
+                                st.draft.mesh.rows = rows.round().clamp(2.0, 8.0) as u8;
+                                reset_mesh(&mut st.draft);
+                                gizmo.selected_nodes.clear();
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.selectable_value(&mut st.draft.mesh.interpolation, SfxMeshInterpolation::Bilinear, "Bilinear");
+                            ui.selectable_value(&mut st.draft.mesh.interpolation, SfxMeshInterpolation::Bicubic, "Bicubic");
+                            ui.checkbox(&mut st.draft.mesh.link_h, "Link H");
+                            ui.checkbox(&mut st.draft.mesh.link_v, "Link V");
+                        });
+                        if ui.button("Reset Mesh").clicked() {
+                            reset_mesh(&mut st.draft);
+                            gizmo.selected_nodes.clear();
+                        }
+                    }
+                    SfxWarpMode::LiquifyField => {
+                        ui.horizontal(|ui| {
+                            let mut r = gizmo.liquify_radius_px as f32;
+                            let mut strg = gizmo.liquify_strength as f32;
+                            dim_label(ui, t, "Radius:");
+                            if crate::widgets::value_field(ui, &mut r, 4.0..=500.0, "px", 58.0).changed() {
+                                gizmo.liquify_radius_px = f64::from(r);
+                            }
+                            dim_label(ui, t, "Power:");
+                            if crate::widgets::value_field(ui, &mut strg, 0.05..=2.0, "", 52.0).changed() {
+                                gizmo.liquify_strength = f64::from(strg);
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label(format!("Strokes: {}", st.draft.liquify_strokes.len()));
+                            if !st.draft.liquify_strokes.is_empty() && ui.small_button("Undo").clicked() {
+                                st.draft.liquify_strokes.pop();
+                            }
+                            if !st.draft.liquify_strokes.is_empty() && ui.small_button("Clear").clicked() {
+                                st.draft.liquify_strokes.clear();
+                            }
+                        });
+                    }
                 }
-                if !st.draft.per_glyph.is_empty() && ui.button("Сбросить все буквы").clicked() {
-                    st.draft.per_glyph.clear();
-                }
-            }
-            SfxWarpMode::MeshLattice => {
-                ui.horizontal(|ui| {
-                    let mut cols = f32::from(st.draft.mesh.cols);
-                    let mut rows = f32::from(st.draft.mesh.rows);
-                    dim_label(ui, t, "Grid:");
-                    if crate::widgets::value_field(ui, &mut cols, 2.0..=8.0, "c", 48.0).changed() {
-                        st.draft.mesh.cols = cols.round().clamp(2.0, 8.0) as u8;
-                        reset_mesh(&mut st.draft);
-                        gizmo.selected_nodes.clear();
-                    }
-                    if crate::widgets::value_field(ui, &mut rows, 2.0..=8.0, "r", 48.0).changed() {
-                        st.draft.mesh.rows = rows.round().clamp(2.0, 8.0) as u8;
-                        reset_mesh(&mut st.draft);
-                        gizmo.selected_nodes.clear();
-                    }
-                });
-                ui.horizontal(|ui| {
-                    ui.selectable_value(&mut st.draft.mesh.interpolation, SfxMeshInterpolation::Bilinear, "Bilinear");
-                    ui.selectable_value(&mut st.draft.mesh.interpolation, SfxMeshInterpolation::Bicubic, "Bicubic");
-                    ui.checkbox(&mut st.draft.mesh.link_h, "Link H");
-                    ui.checkbox(&mut st.draft.mesh.link_v, "Link V");
-                });
-                if ui.button("Reset Mesh").clicked() {
-                    reset_mesh(&mut st.draft);
-                    gizmo.selected_nodes.clear();
-                }
-            }
-            SfxWarpMode::LiquifyField => {
-                ui.horizontal(|ui| {
-                    let mut r = gizmo.liquify_radius_px as f32;
-                    let mut strg = gizmo.liquify_strength as f32;
-                    dim_label(ui, t, "Radius:");
-                    if crate::widgets::value_field(ui, &mut r, 4.0..=500.0, "px", 58.0).changed() {
-                        gizmo.liquify_radius_px = f64::from(r);
-                    }
-                    dim_label(ui, t, "Power:");
-                    if crate::widgets::value_field(ui, &mut strg, 0.05..=2.0, "", 52.0).changed() {
-                        gizmo.liquify_strength = f64::from(strg);
-                    }
-                });
-                ui.horizontal(|ui| {
-                    ui.label(format!("Strokes: {}", st.draft.liquify_strokes.len()));
-                    if !st.draft.liquify_strokes.is_empty() && ui.small_button("Undo").clicked() {
-                        st.draft.liquify_strokes.pop();
-                    }
-                    if !st.draft.liquify_strokes.is_empty() && ui.small_button("Clear").clicked() {
-                        st.draft.liquify_strokes.clear();
-                    }
-                });
-            }
-        }
+            });
     });
 }
 
@@ -1017,71 +1033,47 @@ fn draw_line_effect_card(ui: &mut Ui, st: &mut SfxPanelState, t: Tokens) {
         ui.add_space(3.0);
 
         let cur = st.draft.line_effect.style;
-        ui.columns(3, |cols| {
-            if seg_button(&mut cols[0], cur == SfxLineStyle::Clean, ACCENT_SKY, "Clean", t).clicked() {
-                st.draft.line_effect.style = SfxLineStyle::Clean;
-            }
-            if seg_button(&mut cols[1], cur == SfxLineStyle::OneBit, ACCENT_SKY, "1-Bit", t).clicked() {
-                st.draft.line_effect.style = SfxLineStyle::OneBit;
-                ensure_visible_line_width(&mut st.draft.line_effect, scale);
-            }
-            if seg_button(&mut cols[2], cur == SfxLineStyle::Spikes, ACCENT_SKY, "Шипы", t).clicked() {
-                st.draft.line_effect.style = SfxLineStyle::Spikes;
-                ensure_visible_line_width(&mut st.draft.line_effect, scale);
-                if st.draft.line_effect.spike_length_px < 6.0 {
-                    st.draft.line_effect.spike_length_px = (12.0 * scale.sqrt()).round().clamp(10.0, 96.0);
-                    st.draft.line_effect.spike_size_px = (7.0 * scale.sqrt()).round().clamp(6.0, 64.0);
+        let mut picked = None;
+        egui::ComboBox::from_id_salt("sfx_line_style_combo")
+            .width(ui.available_width())
+            .selected_text(RichText::new(line_style_badge(&st.draft)).size(10.5))
+            .show_ui(ui, |ui| {
+                ui.set_min_width(240.0);
+                ui.label(RichText::new("Базовые").strong().size(10.0).color(t.text_dim));
+                for (style, label) in [
+                    (SfxLineStyle::Clean, "Clean"),
+                    (SfxLineStyle::OneBit, "1-Bit"),
+                    (SfxLineStyle::Spikes, "Шипы"),
+                ] {
+                    if ui.selectable_label(cur == style, RichText::new(label).size(10.5).color(t.text)).clicked() {
+                        picked = Some(style);
+                    }
                 }
-            }
-        });
-        ui.add_space(2.0);
-        ui.columns(3, |cols| {
-            if seg_button(&mut cols[0], cur == SfxLineStyle::GPenNib, ACCENT_SKY, "✒ G-Pen", t).clicked() {
-                st.draft.line_effect.style = SfxLineStyle::GPenNib;
-                ensure_visible_line_width(&mut st.draft.line_effect, scale);
-            }
-            if seg_button(&mut cols[1], cur == SfxLineStyle::BrushStroke, ACCENT_SKY, "🖌 Кисть", t).clicked() {
-                st.draft.line_effect.style = SfxLineStyle::BrushStroke;
-                ensure_visible_line_width(&mut st.draft.line_effect, scale);
-            }
-            if seg_button(&mut cols[2], cur == SfxLineStyle::Shtack, ACCENT_SKY, "⚡ Shtack", t).clicked() {
-                st.draft.line_effect.style = SfxLineStyle::Shtack;
-                ensure_visible_line_width(&mut st.draft.line_effect, scale);
-            }
-        });
-        ui.add_space(2.0);
-        ui.columns(2, |cols| {
-            if seg_button(&mut cols[0], cur == SfxLineStyle::ShibufudeV3, ACCENT_AMBER, "🖌 Shibufude v3", t).clicked() {
-                st.draft.line_effect.style = SfxLineStyle::ShibufudeV3;
-                if st.draft.line_effect.line_grain_pct <= 0.5 {
-                    st.draft.line_effect.line_grain_pct = 28.0;
+                ui.label(RichText::new("Манга-перо").strong().size(10.0).color(t.text_dim));
+                for (style, label) in [
+                    (SfxLineStyle::GPenNib, "✒ G-Pen"),
+                    (SfxLineStyle::BrushStroke, "🖌 Кисть"),
+                    (SfxLineStyle::Shtack, "⚡ Shtack"),
+                ] {
+                    if ui.selectable_label(cur == style, RichText::new(label).size(10.5).color(t.text)).clicked() {
+                        picked = Some(style);
+                    }
                 }
-                if st.draft.line_effect.line_width_px < 4.0 {
-                    st.draft.line_effect.line_width_px = (13.5 * scale.sqrt()).round().clamp(8.0, 96.0);
+                ui.label(RichText::new("SFX v3 (Python 1:1)").strong().size(10.0).color(TEXT_EMERALD));
+                for (style, label) in [
+                    (SfxLineStyle::ShibufudeV3, "🖌 Shibufude v3"),
+                    (SfxLineStyle::SugomiV3, "⚡ Sugomi v3"),
+                    (SfxLineStyle::HeavyStackV3, "🧱 Heavy Stack v3"),
+                    (SfxLineStyle::KakeamiV4, "🕸 Kakeami v4"),
+                ] {
+                    if ui.selectable_label(cur == style, RichText::new(label).size(10.5).color(t.text)).clicked() {
+                        picked = Some(style);
+                    }
                 }
-            }
-            if seg_button(&mut cols[1], cur == SfxLineStyle::SugomiV3, ACCENT_AMBER, "⚡ Sugomi v3", t).clicked() {
-                st.draft.line_effect.style = SfxLineStyle::SugomiV3;
-                if st.draft.line_effect.line_grain_pct <= 0.5 {
-                    st.draft.line_effect.line_grain_pct = 18.0;
-                }
-            }
-        });
-        ui.add_space(2.0);
-        ui.columns(2, |cols| {
-            if seg_button(&mut cols[0], cur == SfxLineStyle::HeavyStackV3, ACCENT_AMBER, "🧱 Heavy Stack v3", t).clicked() {
-                st.draft.line_effect.style = SfxLineStyle::HeavyStackV3;
-                if st.draft.line_effect.line_grain_pct <= 0.5 {
-                    st.draft.line_effect.line_grain_pct = 14.0;
-                }
-            }
-            if seg_button(&mut cols[1], cur == SfxLineStyle::KakeamiV4, ACCENT_AMBER, "🕸 Kakeami v4", t).clicked() {
-                st.draft.line_effect.style = SfxLineStyle::KakeamiV4;
-                if st.draft.line_effect.line_grain_pct <= 0.5 {
-                    st.draft.line_effect.line_grain_pct = 10.0;
-                }
-            }
-        });
+            });
+        if let Some(next) = picked {
+            apply_line_style(&mut st.draft, next, scale);
+        }
 
         ui.add_space(4.0);
         let le = &mut st.draft.line_effect;
@@ -1676,9 +1668,19 @@ fn draw_fill_card(ui: &mut Ui, st: &mut SfxPanelState, t: Tokens, out: &mut SfxP
             draw_shtack_fill_editor(ui, spec, t);
         } else if let SfxFillSource::DryBrush { color, spec } = &mut st.draft.fill {
             color_swatch(ui, "Цвет заливки:", color);
-            draw_dry_brush_editor(ui, spec, scale, t);
+            egui::CollapsingHeader::new(RichText::new("Параметры сухой кисти").size(10.0).color(t.text_dim))
+                .id_salt("sfx-dry-brush-details")
+                .default_open(false)
+                .show(ui, |ui| {
+                    draw_dry_brush_editor(ui, spec, scale, t);
+                });
         } else if st.draft.dry_brush.enabled {
-            draw_dry_brush_editor(ui, &mut st.draft.dry_brush, scale, t);
+            egui::CollapsingHeader::new(RichText::new("Параметры сухой кисти").size(10.0).color(t.text_dim))
+                .id_salt("sfx-dry-brush-details")
+                .default_open(false)
+                .show(ui, |ui| {
+                    draw_dry_brush_editor(ui, &mut st.draft.dry_brush, scale, t);
+                });
         } else if let SfxFillSource::Screentone { spec, opacity } = &mut st.draft.fill {
             let mut spacing = spec.spacing_x;
             if slider_row_f32(ui, t, "Шаг точек:", &mut spacing, 3.0..=24.0, "px") {
@@ -1710,12 +1712,17 @@ fn draw_vector_shadow_card(ui: &mut Ui, st: &mut SfxPanelState, t: Tokens) {
                 ui.label(RichText::new(readout).monospace().size(10.0).color(t.text_dim));
             });
         });
-        slider_row_f32(ui, t, "3D Extrude:", &mut sh.extrude_depth_px, 0.0..=32.0 * scale, "px");
-        if sh.enabled {
-            slider_row_f32(ui, t, "Угол тени:", &mut sh.angle_deg, -180.0..=180.0, "°");
-            slider_row_f32(ui, t, "Дистанция тени:", &mut sh.distance_px, 0.0..=96.0 * scale, "px");
-            color_swatch(ui, "Цвет тени:", &mut sh.color);
-        }
+        egui::CollapsingHeader::new(RichText::new("Параметры тени / 3D").size(10.0).color(t.text_dim))
+            .id_salt("sfx-vector-shadow-collapse")
+            .default_open(false)
+            .show(ui, |ui| {
+                slider_row_f32(ui, t, "3D Extrude:", &mut sh.extrude_depth_px, 0.0..=32.0 * scale, "px");
+                if sh.enabled {
+                    slider_row_f32(ui, t, "Угол тени:", &mut sh.angle_deg, -180.0..=180.0, "°");
+                    slider_row_f32(ui, t, "Дистанция тени:", &mut sh.distance_px, 0.0..=96.0 * scale, "px");
+                    color_swatch(ui, "Цвет тени:", &mut sh.color);
+                }
+            });
     });
 }
 
@@ -2628,6 +2635,41 @@ mod tests {
                 });
                 out.textures_delta.clear();
             }
+        }
+    }
+
+    #[test]
+    fn apply_line_style_is_idempotent_autoseeds_v3_and_keeps_fill() {
+        let make = |style: SfxLineStyle| SfxData {
+            fill: SfxFillSource::Solid { color: photocraft_doc::Color::BLACK },
+            line_effect: SfxLineEffect { style, ..SfxLineEffect::default() },
+            ..SfxData::default()
+        };
+
+        let mut draft = make(SfxLineStyle::Clean);
+        assert!(!apply_line_style(&mut draft, SfxLineStyle::Clean, 1.0), "re-clicking the active style must report no change");
+
+        for (style, grain) in [
+            (SfxLineStyle::ShibufudeV3, 28.0),
+            (SfxLineStyle::SugomiV3, 18.0),
+            (SfxLineStyle::HeavyStackV3, 14.0),
+            (SfxLineStyle::KakeamiV4, 10.0),
+        ] {
+            let mut d = make(SfxLineStyle::Clean);
+            assert!(apply_line_style(&mut d, style, 1.0), "{style:?} must report a change");
+            assert_eq!(d.line_effect.line_grain_pct, grain, "{style:?} must autoseed grain");
+            assert!(matches!(d.fill, SfxFillSource::Solid { .. }), "{style:?} must not reset the fill");
+        }
+
+        for pen in [SfxLineStyle::GPenNib, SfxLineStyle::Spikes] {
+            let mut hollow = make(SfxLineStyle::Clean);
+            hollow.line_effect.line_width_px = 0.0;
+            assert!(apply_line_style(&mut hollow, pen, 2.0), "{pen:?} must report a change");
+            assert!(hollow.line_effect.line_width_px >= 5.0, "{pen:?} must raise the visible line width, got {}", hollow.line_effect.line_width_px);
+            assert!(
+                matches!(hollow.fill, SfxFillSource::Solid { .. }),
+                "{pen:?} must not reset SfxFillSource::Solid -> None"
+            );
         }
     }
 

@@ -7,9 +7,9 @@
 
 | Параметр | Значение |
 |---|---|
-| Ветка / HEAD | `manga/0.23-sfx` (`2abae8b1d`) |
+| Ветка / HEAD | `manga/0.23-sfx` (`e36b03f55`) |
 | База апстрима (merge-base) | `5bdbcc118` — Merge pull request #14595 from davidmann4/fix/14592-main-green |
-| Изменено файлов апстрима (`M`) | **205** (`+10052 / -1131` строк, **902** швов/hunk-ов) |
+| Изменено файлов апстрима (`M`) | **206** (`+10356 / -1158` строк, **911** швов/hunk-ов) |
 | Добавлено новых файлов вне чемодана (`A`) | **74** |
 | Как обновить отчёт | `powershell -ExecutionPolicy Bypass -File scripts/seam_inspector.ps1` |
 
@@ -17,14 +17,14 @@
 
 | Крейт / папка | Файлов `M` | Швов (hunks) | Строк `+ / -` |
 |---|---:|---:|---:|
-| `(root)` | 5 | 27 | `+180 / -455` |
+| `(root)` | 5 | 24 | `+183 / -458` |
 | `apps/photocraft-web` | 3 | 12 | `+85 / -3` |
 | `crates/algo` | 3 | 17 | `+46 / -5` |
 | `crates/compose` | 17 | 87 | `+567 / -86` |
 | `crates/doc` | 5 | 44 | `+1395 / -4` |
-| `crates/engine` | 43 | 156 | `+929 / -132` |
+| `crates/engine` | 44 | 163 | `+1113 / -151` |
 | `crates/format` | 6 | 25 | `+192 / -27` |
-| `crates/gpu` | 16 | 56 | `+2660 / -32` |
+| `crates/gpu` | 16 | 61 | `+2777 / -37` |
 | `crates/io` | 12 | 34 | `+339 / -16` |
 | `crates/raster` | 1 | 1 | `+1 / -1` |
 | `crates/text` | 6 | 15 | `+418 / -6` |
@@ -46,21 +46,18 @@
 - **`L217`** (`+1/-1`) · `Corpus floors ('crates/io/tests/it/corpus.rs'): the enforced minimums; the corpu` — `- **Settings that do nothing: 8 of 203** (target 0, #204). Counted by the prefs audit ('xtas...`
 - **`L283`** (`+1/-1`) · `Menu wiring ('docs/parity-checklist.md'): 664 of 664 menu items live (100.0%). T` — `- Never-crash attribute on 25 of 25 crate roots.`
 
-#### `README.md` (`+81 / -450`, 17 швов)
+#### `README.md` (`+84 / -453`, 14 швов)
 - **`L1`** (`+1/-8`) — `- <p align="center">`
 - **`L3`** (`+1/-3`) — `- <p align="center">`
 - **`L5`** (`+1/-1`) — `- <h1 align="center">PhotoCraft</h1>`
 - **`L7`** (`+1/-5`) — `- <p align="center">`
-- **`L9`** (`+1/-399`) — `- <p align="center">`
-- **`L11-L57`** (`+47/-3`) · `The Crafting Apps share the same conventions: clean-room and pure Rust, native o` — `- <p align="center">`
-- **`L59`** (`+1/-1`) · `The Crafting Apps share the same conventions: clean-room and pure Rust, native o` — `- <h3 align="center">Come make things with us</h3>`
-- **`L61`** (`+1/-6`) · `The Crafting Apps share the same conventions: clean-room and pure Rust, native o` — `- <p align="center">`
-- **`L63-L66`** (`+4/-6`) · `The Crafting Apps share the same conventions: clean-room and pure Rust, native o` — `- <p align="center">`
-- **`L70`** (`+1/-4`) · `The Crafting Apps share the same conventions: clean-room and pure Rust, native o` — `- ## License and credits`
-- **`L72-L76`** (`+5/-2`) · `Copyright (c) 2026 ArtCraft Team and the PhotoCraft contributors. Required notic` — `- Bundled fonts, icons, images and other assets keep their own open licenses; each one is li...`
-- **`L78`** (`+1/-1`) · `with its author, source and license in [ATTRIBUTION.md](ATTRIBUTION.md).` — `- Every artwork shown is in the public domain (Wikimedia Commons, NASA, U.S. National Archiv...`
-- **`L80`** (`+1/-4`) · `Every artwork shown is in the public domain (Wikimedia Commons, NASA, U.S. Natio` — `- The ArtCraft name, wordmark and logos in ['docs/brand/'](docs/brand/) are trademarks of the`
-- **`L82-L86`** (`+5/-1`) · `Forks and modified versions must remove them.` — `- <sub>Adobe, Photoshop, Illustrator, Premiere Pro, Lightroom, Acrobat, After Effects and In...`
+- **`L9`** (`+1/-412`) — `- <p align="center">`
+- **`L11-L71`** (`+61/-6`) · `The Crafting Apps share the same conventions: clean-room and pure Rust, native o` — `- <p align="center">`
+- **`L75`** (`+1/-4`) · `The Crafting Apps share the same conventions: clean-room and pure Rust, native o` — `- ## License and credits`
+- **`L77-L80`** (`+4/-2`) · `Copyright (c) 2026 ArtCraft Team and the PhotoCraft contributors. Required notic` — `- Bundled fonts, icons, images and other assets keep their own open licenses; each one is li...`
+- **`L82`** (`+1/-1`) · `with its author, source and license in [ATTRIBUTION.md](ATTRIBUTION.md).` — `- Every artwork shown is in the public domain (Wikimedia Commons, NASA, U.S. National Archiv...`
+- **`L84`** (`+1/-4`) · `Every artwork shown is in the public domain (Wikimedia Commons, NASA, U.S. Natio` — `- The ArtCraft name, wordmark and logos in ['docs/brand/'](docs/brand/) are trademarks of the`
+- **`L86`** (`+1/-1`) · `Forks and modified versions must remove them.` — `- <sub>Adobe, Photoshop, Illustrator, Premiere Pro, Lightroom, Acrobat, After Effects and In...`
 - **`L88`** (`+1/-4`) · `Forks and modified versions must remove them.` — `- <p align="center">`
 - **`L90`** (`+1/-1`) · `Forks and modified versions must remove them.` — `- ## Star history`
 - **`L92-L99`** (`+8/-1`) · `Forks and modified versions must remove them.` — `- [![Star History Chart](https://api.star-history.com/svg?repos=storytold/photocraft&type=Da...`
@@ -420,6 +417,12 @@
 #### `crates/engine/src/cmd/layer_multi_cmds/structure.rs` (`+3 / -0`, 1 швов)
 - **`L176-L178`** (`+3/-0`) · `pub(super) fn merge_layers(s: &mut Session) -> Result<Value> {` — `+ for l in &mut solo.layers {`
 
+#### `crates/engine/src/cmd/layer_multi_cmds/tests.rs` (`+116 / -0`, 4 швов)
+- **`L2-L3`** (`+2/-0`) · `use photocraft_color::SampleType;` — `+ use photocraft_doc::{LayerMask, ScreentoneBackend, ScreentoneLayer, ScreentoneMode, Screen...`
+- **`L69-L108`** (`+40/-0`) · `fn rect_layer(s: &mut Session, r: Rect) -> LayerId {` — `+ /// New raster layer above 'above', filled with an opaque colour and clipped to it.`
+- **`L113-L118`** (`+6/-0`) · `fn bounds(s: &Session, id: LayerId) -> Rect {` — `+ /// Largest straight-alpha channel difference between two renders: a merged 8-bit surface ...`
+- **`L1039-L1106`** (`+68/-0`) · `fn merging_a_group_down_preserves_the_composite() {` — `+ #[test]`
+
 #### `crates/engine/src/cmd/mode_cmds.rs` (`+2 / -4`, 2 швов)
 - **`L129`** (`+1/-1`) · `pub(crate) fn rotate_arbitrary_with(s: &mut Session, p: &Value, keep_counts: boo` — `- if let Some(m) = l.mask.as_mut() {`
 - **`L166`** (`+1/-3`) · `fn warp_unlinked_masks(l: &mut Layer, h: &Homography, interp: Interp) -> Result<` — `- if let Some(m) = l.mask.as_mut()`
@@ -505,8 +508,11 @@
 - **`L123`** (`+1/-0`) · `pub use cmd::magnetic_cmds;` — `+ pub use cmd::manga_cmds;`
 - **`L351-L352`** (`+2/-0`) · `pub struct Session {` — `+ /// Manga-specific session state (typesetter, screentone/fill/timelapse helpers).`
 
-#### `crates/engine/src/pixels.rs` (`+6 / -0`, 1 швов)
-- **`L556-L561`** (`+6/-0`) · `pub fn merge_down(doc: &Document, lower: &Layer, upper: &Layer) -> Layer {` — `+ let mut lower = lower.clone();`
+#### `crates/engine/src/pixels.rs` (`+74 / -19`, 4 швов)
+- **`L8-L73`** (`+66/-0`) · `use photocraft_raster::{Surface, to_rgba};` — `+ /// The rect a 'Screentone' layer's own dots can paint into: its sheet frame (a hide-all p...`
+- **`L79`** (`+1/-11`) · `pub fn composite_layers(solo: &Document, format: photocraft_color::PixelFormat,` — `- let area = solo`
+- **`L103`** (`+1/-8`) · `pub fn composite_layers_uncropped(solo: &Document, format: photocraft_color::Pix` — `- let area = solo`
+- **`L605-L610`** (`+6/-0`) · `pub fn merge_down(doc: &Document, lower: &Layer, upper: &Layer) -> Layer {` — `+ let mut lower = lower.clone();`
 
 #### `crates/engine/src/prefs.rs` (`+13 / -1`, 4 швов)
 - **`L28`** (`+1/-0`) · `use crate::{EngineError, Result, Session};` — `+ pub use photocraft_manga_bridge::SeamFlags;`
@@ -619,18 +625,21 @@
 - **`L412-L565`** (`+154/-0`) · `pub fn mode_index(m: BlendMode) -> i32 {` — `+ /// Index of ['PatternType'] (0..=14) for 'Kernel::Screentone'.`
 - **`L569-L573`** (`+5/-0`) · `pub(super) fn single_content_pass(layer: &Layer) -> bool {` — `+ LayerContent::Screentone(tone) => {`
 
-#### `crates/gpu/src/plan/planner.rs` (`+77 / -6`, 11 швов)
+#### `crates/gpu/src/plan/planner.rs` (`+88 / -9`, 14 швов)
 - **`L2-L3`** (`+2/-1`) · `use super::lower::{` — `- Paint, adjustment_on_gpu, adjustment_program, check_gradient_stops, gradient_rows, placeme...`
 - **`L7`** (`+1/-0`) · `use super::{Adjustment, BlendMode, Effect, Fill, FxPaint, Glow, Layer, LayerCont` — `+ use photocraft_doc::{ScreentoneLayer, ScreentoneMode};`
 - **`L127-L129`** (`+3/-0`) · `pub const F_LAYER_SHAPE: u32 = 1_048_576;` — `+ /// 'layer_texel': 'layer_tex' holds single-channel 'R8Unorm' alpha tinted by straight-alp...`
 - **`L447`** (`+1/-1`) · `impl<'a> Planner<'a> {` — `- if opacity < 1.0 || layer.mask.is_some() || layer.vector_mask.is_some() {`
-- **`L566-L578`** (`+13/-0`) · `impl<'a> Planner<'a> {` — `+ if let LayerContent::Screentone(tone) = &layer.content`
-- **`L596-L597`** (`+2/-1`) · `impl<'a> Planner<'a> {` — `- p.opacity = layer.opacity;`
-- **`L659`** (`+1/-1`) · `impl<'a> Planner<'a> {` — `- if layer.mask.is_some() || layer.vector_mask.is_some() {`
-- **`L687`** (`+1/-1`) · `impl<'a> Planner<'a> {` — `- if layer.mask.is_some() || layer.vector_mask.is_some() {`
-- **`L711-L747`** (`+37/-0`) · `impl<'a> Planner<'a> {` — `+ // Screentone GPU shader lands in S5; fall back to CPU compositing in S2.`
-- **`L765-L778`** (`+14/-0`) · `impl<'a> Planner<'a> {` — `+ /// Whether 'tone' should be evaluated procedurally via 'Kernel::Screentone' on the GPU.`
-- **`L852-L853`** (`+2/-1`) · `impl<'a> Planner<'a> {` — `- p.opacity = opacity;`
+- **`L565`** (`+1/-1`) · `impl<'a> Planner<'a> {` — `- let mut content = self.content(layer)?;`
+- **`L583-L584`** (`+2/-1`) · `impl<'a> Planner<'a> {` — `- p.opacity = layer.opacity;`
+- **`L646`** (`+1/-1`) · `impl<'a> Planner<'a> {` — `- if layer.mask.is_some() || layer.vector_mask.is_some() {`
+- **`L674`** (`+1/-1`) · `impl<'a> Planner<'a> {` — `- if layer.mask.is_some() || layer.vector_mask.is_some() {`
+- **`L689-L709`** (`+21/-0`) · `impl<'a> Planner<'a> {` — `+ /// 'content', hooking the layer's source backdrop up as 'pass.a' when a Shading screentone`
+- **`L719-L755`** (`+37/-0`) · `impl<'a> Planner<'a> {` — `+ // Screentone GPU shader lands in S5; fall back to CPU compositing in S2.`
+- **`L773-L786`** (`+14/-0`) · `impl<'a> Planner<'a> {` — `+ /// Whether 'tone' should be evaluated procedurally via 'Kernel::Screentone' on the GPU.`
+- **`L855`** (`+1/-1`) · `impl<'a> Planner<'a> {` — `- let content = self.content(layer)?;`
+- **`L860-L861`** (`+2/-1`) · `impl<'a> Planner<'a> {` — `- p.opacity = opacity;`
+- **`L905`** (`+1/-1`) · `impl<'a> Planner<'a> {` — `- None => (self.content(layer)?, None),`
 
 #### `crates/gpu/src/plan/tests.rs` (`+75 / -0`, 1 швов)
 - **`L550-L624`** (`+75/-0`) · `fn planning_reads_cached_rows_instead_of_rebuilding_them() {` — `+ #[test]`
@@ -660,10 +669,12 @@
 #### `crates/gpu/tests/it/main.rs` (`+1 / -0`, 1 швов)
 - **`L40`** (`+1/-0`) · `mod pipelines;` — `+ mod sfx;`
 
-#### `crates/gpu/tests/it/parity.rs` (`+673 / -0`, 3 швов)
-- **`L753-L755`** (`+3/-0`) · `fn adjustments() -> Vec<Adjustment> {` — `+ Adjustment::Grain { amount: 60.0, size: 34.0, roughness: 50.0 },`
-- **`L833-L835`** (`+3/-0`) · `fn adjustment_layers() {` — `+ // Grain: the same position hash as the CPU's, float values over white kept in 32-bit.`
-- **`L3477-L4143`** (`+667/-0`) · `fn sibling_compositors_have_independent_residency_and_configuration() {` — `+ #[test]`
+#### `crates/gpu/tests/it/parity.rs` (`+779 / -2`, 5 швов)
+- **`L148-L164`** (`+17/-2`) · `fn any_device() -> Option<(wgpu::Adapter, wgpu::Device, wgpu::Queue, std::sync::` — `- let adapter = pollster::block_on(crate::instance().request_adapter(&wgpu::RequestAdapterOp...`
+- **`L168-L181`** (`+14/-0`) · `fn any_device() -> Option<(wgpu::Adapter, wgpu::Device, wgpu::Queue, std::sync::` — `+ /// The compositor's WGSL modules must build on the device: a rejected module (a reserved ...`
+- **`L782-L784`** (`+3/-0`) · `fn adjustments() -> Vec<Adjustment> {` — `+ Adjustment::Grain { amount: 60.0, size: 34.0, roughness: 50.0 },`
+- **`L862-L864`** (`+3/-0`) · `fn adjustment_layers() {` — `+ // Grain: the same position hash as the CPU's, float values over white kept in 32-bit.`
+- **`L3506-L4247`** (`+742/-0`) · `fn sibling_compositors_have_independent_residency_and_configuration() {` — `+ #[test]`
 
 #### `crates/gpu/tests/it/pipelines.rs` (`+1 / -1`, 1 швов)
 - **`L49`** (`+1/-1`) · `fn every_compositor_pipeline_builds() {` — `- if let Err(e) = photocraft_gpu::Compositor::try_new_with_format(&device, format) {`
@@ -1384,8 +1395,8 @@
 | `crates/algo/src/fill.rs` | `+859` |
 | `crates/algo/src/fill/tests.rs` | `+533` |
 | `crates/compose/src/kakeami.rs` | `+483` |
-| `crates/compose/src/screentone.rs` | `+637` |
-| `crates/doc/src/sfx.rs` | `+2634` |
+| `crates/compose/src/screentone.rs` | `+699` |
+| `crates/doc/src/sfx.rs` | `+2840` |
 | `crates/doc/src/vector_brush.rs` | `+305` |
 | `crates/engine/src/cmd/manga_cmds.rs` | `+53` |
 | `crates/engine/src/cmd/manga_cmds/actions_set.rs` | `+475` |
@@ -1417,9 +1428,9 @@
 | `crates/format/tests/screentone_block_b_roundtrip.rs` | `+60` |
 | `crates/format/tests/screentone_block_c_roundtrip.rs` | `+94` |
 | `crates/format/tests/sfx_v3_kakeami_roundtrip.rs` | `+123` |
-| `crates/gpu/src/sfx.rs` | `+3433` |
-| `crates/gpu/src/sfx.wgsl` | `+1050` |
-| `crates/gpu/tests/it/sfx.rs` | `+1293` |
+| `crates/gpu/src/sfx.rs` | `+3453` |
+| `crates/gpu/src/sfx.wgsl` | `+1051` |
+| `crates/gpu/tests/it/sfx.rs` | `+1692` |
 | `crates/io/src/tpl.rs` | `+262` |
 | `crates/kakeami-core/Cargo.toml` | `+13` |
 | `crates/kakeami-core/src/config.rs` | `+423` |

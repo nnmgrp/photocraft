@@ -211,7 +211,7 @@ impl Default for TextStylePreset {
             horizontal_scale: 100.0,
             bold: false,
             italic: false,
-            all_caps: true,
+            all_caps: false,
             small_caps: false,
             superscript: false,
             subscript: false,
@@ -1443,6 +1443,37 @@ fn surface_luma(surface: &Surface, x: i32, y: i32) -> f32 {
     }
 }
 
+/// Exact full-resolution bright bbox inside `area` (used to undo the <=256-cell downsampling).
+fn refine_bright_bbox(surface: &Surface, area: Rect) -> Option<Rect> {
+    if area.is_empty() {
+        return None;
+    }
+    let channels = surface.channels();
+    let mut sample = vec![0.0f32; channels.max(1)];
+    let (mut x0, mut y0, mut x1, mut y1) = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
+    for y in area.y0..area.y1 {
+        for x in area.x0..area.x1 {
+            surface.read_pixel(x, y, &mut sample);
+            let luma = match sample.as_slice() {
+                [r, g, b, ..] => 0.299 * r + 0.587 * g + 0.114 * b,
+                [value, ..] => *value,
+                [] => 0.0,
+            };
+            if luma >= BUBBLE_FILL_LUMA {
+                x0 = x0.min(x);
+                y0 = y0.min(y);
+                x1 = x1.max(x + 1);
+                y1 = y1.max(y + 1);
+            }
+        }
+    }
+    if x1 <= x0 || y1 <= y0 {
+        None
+    } else {
+        Some(Rect::new(x0, y0, x1, y1))
+    }
+}
+
 /// Traces the outline of a balloon on a finished surface.
 ///
 /// `anchor_*` is the point inside the bubble (usually the centre of the line), `max_radius`
@@ -1470,39 +1501,104 @@ pub fn detect_speech_bubble_bounds_in_surface(surface: &Surface, anchor_x: i32, 
     let (seed_x, seed_y) = seed?;
 
     let max_radius = max_radius.clamp(20, 1200);
-    let step_toward = |dx: i32, dy: i32| -> Option<i32> {
-        let mut step = 1;
-        while step <= max_radius {
-            let x = seed_x.saturating_add(dx.saturating_mul(step));
-            let y = seed_y.saturating_add(dy.saturating_mul(step));
-            if !bounds.contains(x, y) {
-                return None;
-            }
-            if surface_luma(surface, x, y) < BUBBLE_OUTLINE_LUMA {
-                return Some(step - 1);
-            }
-            step += 1;
-        }
-        None
-    };
-
-    let left = step_toward(-1, 0);
-    let right = step_toward(1, 0);
-    let top = step_toward(0, -1);
-    let bottom = step_toward(0, 1);
-    // The bubble must be closed on at least one axis, or the ray ran into the open page.
-    if (left.is_none() && right.is_none()) || (top.is_none() && bottom.is_none()) {
+    // Keep the full search window: clipping it to the bright content bbox would make the flood
+    // touch its own border and falsely report a leak. Reaching this window edge = open page.
+    let window = Rect::new(
+        anchor_x.saturating_sub(max_radius),
+        anchor_y.saturating_sub(max_radius),
+        anchor_x.saturating_add(max_radius).saturating_add(1),
+        anchor_y.saturating_add(max_radius).saturating_add(1),
+    );
+    if window.is_empty() {
         return None;
     }
+    let w = window.width() as usize;
+    let h = window.height() as usize;
+    let scale = (w.max(h) as f64 / 256.0).max(1.0);
+    let gw = ((w as f64 / scale).ceil() as usize).clamp(2, 256);
+    let gh = ((h as f64 / scale).ceil() as usize).clamp(2, 256);
 
-    let min_x = seed_x.saturating_sub(left.unwrap_or(0));
-    let max_x = seed_x.saturating_add(right.unwrap_or(0));
-    let min_y = seed_y.saturating_sub(top.unwrap_or(0));
-    let max_y = seed_y.saturating_add(bottom.unwrap_or(0));
-    let width = max_x.saturating_sub(min_x).saturating_add(1);
-    let height = max_y.saturating_sub(min_y).saturating_add(1);
+    // Dark-wins (min-pooling): a cell is a wall if ANY source pixel is darker than the fill
+    // threshold. This keeps 2-3 px 2400-DPI outlines closed and prevents page-wide leakage.
+    let mut bright = vec![1u8; gw * gh];
+    let channels = surface.channels();
+    let mut sample = vec![0.0f32; channels.max(1)];
+    for y in 0..h {
+        let gy = (y * gh / h).min(gh - 1);
+        for x in 0..w {
+            let gx = (x * gw / w).min(gw - 1);
+            surface.read_pixel(window.x0.saturating_add(x as i32), window.y0.saturating_add(y as i32), &mut sample);
+            let luma = match sample.as_slice() {
+                [r, g, b, ..] => 0.299 * r + 0.587 * g + 0.114 * b,
+                [value, ..] => *value,
+                [] => 0.0,
+            };
+            if luma < BUBBLE_FILL_LUMA {
+                bright[gy * gw + gx] = 0;
+            }
+        }
+    }
+
+    let seed_gx = ((seed_x - window.x0).max(0) as usize * gw / w.max(1)).min(gw - 1);
+    let seed_gy = ((seed_y - window.y0).max(0) as usize * gh / h.max(1)).min(gh - 1);
+    let mut start = None;
+    'probe: for radius in 0..=2usize {
+        for dy in 0..=(2 * radius) {
+            for dx in 0..=(2 * radius) {
+                let x = seed_gx + dx;
+                let y = seed_gy + dy;
+                let x = x.saturating_sub(radius);
+                let y = y.saturating_sub(radius);
+                if x < gw && y < gh && bright[y * gw + x] != 0 {
+                    start = Some((x, y));
+                    break 'probe;
+                }
+            }
+        }
+    }
+    let (sgx, sgy) = start?;
+
+    let mut visited = vec![false; gw * gh];
+    let mut stack = vec![(sgx, sgy)];
+    visited[sgy * gw + sgx] = true;
+    let mut leaked = false;
+    while let Some((x, y)) = stack.pop() {
+        if x == 0 || y == 0 || x + 1 == gw || y + 1 == gh {
+            leaked = true;
+            break;
+        }
+        for (nx, ny) in [(x - 1, y), (x + 1, y), (x, y - 1), (x, y + 1)] {
+            let idx = ny * gw + nx;
+            if !visited[idx] && bright[idx] != 0 {
+                visited[idx] = true;
+                stack.push((nx, ny));
+            }
+        }
+    }
+    if leaked {
+        // The light area reaches the search limit / open page: not a closed balloon.
+        return None;
+    }
+    let mut mask = vec![0u8; gw * gh];
+    for (i, hit) in visited.iter().enumerate() {
+        if *hit {
+            mask[i] = 1;
+        }
+    }
+    let (_, bbox) = open_bubble_body_mask(&mask, gw, gh)?;
+    let cell = ((w as f32 / gw as f32).ceil() as i32).max(1);
+    let coarse = Rect::new(
+        window.x0 + (bbox[0] as i64 * w as i64 / gw as i64) as i32,
+        window.y0 + (bbox[1] as i64 * h as i64 / gh as i64) as i32,
+        window.x0 + ((bbox[2] as i64 * w as i64 + gw as i64 - 1) / gw as i64) as i32,
+        window.y0 + ((bbox[3] as i64 * h as i64 + gh as i64 - 1) / gh as i64) as i32,
+    );
+    let area = Rect::new(coarse.x0 - cell, coarse.y0 - cell, coarse.x1 + cell, coarse.y1 + cell).intersect(&window);
+    let refined = refine_bright_bbox(surface, area)?;
+    let width = refined.width();
+    let height = refined.height();
     if width >= 20 && height >= 20 && width <= 2400 && height <= 2400 {
-        Some(Rect::new(min_x, min_y, max_x.saturating_add(1), max_y.saturating_add(1)))
+        Some(refined)
     } else {
         None
     }
@@ -1555,7 +1651,269 @@ fn push_contour_variant(variants: &mut Vec<ContourVariant>, kind: ContourWrapKin
     variants.push(ContourVariant { kind, text: text.to_string(), lines });
 }
 
-fn contour_profile(selection: &Surface, bounds: Rect) -> Result<Vec<(i32, i32, i32)>, String> {
+const EDT_INF: f64 = 1e20;
+/// Downscaled bubble body: an opened binary mask plus its dense bbox in surface coordinates.
+struct BubbleBodyScan {
+    rect: Rect,
+    gw: usize,
+    gh: usize,
+    body: Vec<u8>,
+    bbox_surface: Rect,
+}
+
+impl BubbleBodyScan {
+    fn cell_at(&self, x: i32, y: i32) -> Option<(usize, usize)> {
+        if !self.rect.contains(x, y) {
+            return None;
+        }
+        let w = self.rect.width() as usize;
+        let h = self.rect.height() as usize;
+        let gx = ((x - self.rect.x0) as usize * self.gw / w.max(1)).min(self.gw.saturating_sub(1));
+        let gy = ((y - self.rect.y0) as usize * self.gh / h.max(1)).min(self.gh.saturating_sub(1));
+        Some((gx, gy))
+    }
+
+    fn contains(&self, x: i32, y: i32) -> bool {
+        self.cell_at(x, y)
+            .is_some_and(|(gx, gy)| self.body.get(gy * self.gw + gx).is_some_and(|v| *v != 0))
+    }
+}
+
+fn edt_intersection(q: usize, vk: usize, f: &[f64]) -> f64 {
+    ((f[q] + (q * q) as f64) - (f[vk] + (vk * vk) as f64)) / (2.0 * q as f64 - 2.0 * vk as f64)
+}
+
+/// Exact 1D squared Euclidean distance transform (Felzenszwalb & Huttenlocher, two-pass).
+fn edt_1d(f: &[f64], d: &mut [f64]) {
+    let n = f.len();
+    if n == 0 || d.len() < n {
+        return;
+    }
+    let mut v = vec![0usize; n];
+    let mut z = vec![0.0f64; n + 1];
+    let mut k = 0usize;
+    v[0] = 0;
+    z[0] = f64::NEG_INFINITY;
+    z[1] = f64::INFINITY;
+    for q in 1..n {
+        let mut s = edt_intersection(q, v[k], f);
+        while s <= z[k] {
+            k -= 1;
+            s = edt_intersection(q, v[k], f);
+        }
+        k += 1;
+        v[k] = q;
+        z[k] = s;
+        z[k + 1] = f64::INFINITY;
+    }
+    let mut k = 0usize;
+    for q in 0..n {
+        while z[k + 1] < q as f64 {
+            k += 1;
+        }
+        let dq = q as f64 - v[k] as f64;
+        d[q] = dq * dq + f[v[k]];
+    }
+}
+
+/// 2D squared distance to the nearest `true` source cell.
+fn edt_sq(sources: &[bool], w: usize, h: usize) -> Vec<f64> {
+    if w == 0 || h == 0 {
+        return Vec::new();
+    }
+    let mut grid = vec![0.0f64; w * h];
+    let mut line = vec![0.0f64; w.max(h)];
+    let mut out = vec![0.0f64; w.max(h)];
+    for y in 0..h {
+        for x in 0..w {
+            line[x] = if sources[y * w + x] { 0.0 } else { EDT_INF };
+        }
+        edt_1d(&line[..w], &mut out[..w]);
+        grid[y * w..(y + 1) * w].copy_from_slice(&out[..w]);
+    }
+    for x in 0..w {
+        for y in 0..h {
+            line[y] = grid[y * w + x];
+        }
+        edt_1d(&line[..h], &mut out[..h]);
+        for y in 0..h {
+            grid[y * w + x] = out[y];
+        }
+    }
+    grid
+}
+
+/// Morphological opening by a disk of radius `r` implemented with exact squared EDT:
+/// strips narrow tails/spikes while keeping the round bubble body. `mask` is `0/1`, row-major.
+fn open_bubble_body_mask(mask: &[u8], w: usize, h: usize) -> Option<(Vec<u8>, [usize; 4])> {
+    if w < 2 || h < 2 || mask.len() < w * h {
+        return None;
+    }
+    let pw = w + 2;
+    let ph = h + 2;
+    let mut filled = vec![false; pw * ph];
+    for y in 0..h {
+        for x in 0..w {
+            filled[(y + 1) * pw + x + 1] = mask[y * w + x] != 0;
+        }
+    }
+    // Flood the outside through the +1 px padding ring; enclosed holes (old letters) become `filled`.
+    let mut outside = vec![false; pw * ph];
+    let mut stack = Vec::new();
+    for x in 0..pw {
+        for y in [0usize, ph - 1] {
+            let i = y * pw + x;
+            if !filled[i] && !outside[i] {
+                outside[i] = true;
+                stack.push(i);
+            }
+        }
+    }
+    for y in 0..ph {
+        for x in [0usize, pw - 1] {
+            let i = y * pw + x;
+            if !filled[i] && !outside[i] {
+                outside[i] = true;
+                stack.push(i);
+            }
+        }
+    }
+    while let Some(i) = stack.pop() {
+        let x = i % pw;
+        let y = i / pw;
+        if x > 0 && !filled[i - 1] && !outside[i - 1] {
+            outside[i - 1] = true;
+            stack.push(i - 1);
+        }
+        if x + 1 < pw && !filled[i + 1] && !outside[i + 1] {
+            outside[i + 1] = true;
+            stack.push(i + 1);
+        }
+        if y > 0 && !filled[i - pw] && !outside[i - pw] {
+            outside[i - pw] = true;
+            stack.push(i - pw);
+        }
+        if y + 1 < ph && !filled[i + pw] && !outside[i + pw] {
+            outside[i + pw] = true;
+            stack.push(i + pw);
+        }
+    }
+    for i in 0..pw * ph {
+        filled[i] = !outside[i];
+    }
+    let filled_area = filled.iter().filter(|v| **v).count();
+    if filled_area == 0 {
+        return None;
+    }
+
+    // `dist` = squared distance to the nearest outside cell (the padding ring guarantees one).
+    let dist = edt_sq(&outside, pw, ph);
+    let min_dim = w.min(h);
+    let max_r = ((min_dim / 2).saturating_sub(1)).max(2) as f32;
+    let mut r = ((min_dim as f32) * 0.10).round().clamp(2.0, max_r) as usize;
+    let mut chosen: Option<Vec<bool>> = None;
+    loop {
+        let r2 = (r * r) as f64;
+        let core: Vec<bool> = filled.iter().zip(dist.iter()).map(|(f, d)| *f && *d > r2).collect();
+        let core_area = core.iter().filter(|v| **v).count();
+        if core_area > 0 {
+            let reach = edt_sq(&core, pw, ph);
+            let body: Vec<bool> = filled.iter().zip(reach.iter()).map(|(f, d)| *f && *d <= r2).collect();
+            let surviving = body.iter().filter(|v| **v).count();
+            if surviving * 100 >= filled_area * 15 && surviving >= 16 {
+                chosen = Some(body);
+                break;
+            }
+        }
+        if r < 2 {
+            break;
+        }
+        r /= 2;
+    }
+    let body = chosen.unwrap_or_else(|| filled.clone());
+    let mut bx0 = w;
+    let mut by0 = h;
+    let mut bx1 = 0usize;
+    let mut by1 = 0usize;
+    let mut out = vec![0u8; w * h];
+    for y in 0..h {
+        for x in 0..w {
+            if body[(y + 1) * pw + x + 1] {
+                out[y * w + x] = 1;
+                bx0 = bx0.min(x);
+                by0 = by0.min(y);
+                bx1 = bx1.max(x + 1);
+                by1 = by1.max(y + 1);
+            }
+        }
+    }
+    if bx1 <= bx0 || by1 <= by0 {
+        return None;
+    }
+    Some((out, [bx0, by0, bx1, by1]))
+}
+
+/// Surface wrapper: scans `bounds`, downsamples to `<= 256 px` (OR-pooling keeps thin walls),
+/// opens the body mask and maps its bbox back to surface pixels.
+fn bubble_body_scan_surface(selection: &Surface, bounds: Rect) -> Option<BubbleBodyScan> {
+    let rect = bounds.intersect(&selection.content_bounds());
+    if rect.is_empty() || rect.width() < 8 || rect.height() < 8 {
+        return None;
+    }
+    let w = rect.width() as usize;
+    let h = rect.height() as usize;
+    let channels = selection.channels();
+    if channels == 0 {
+        return None;
+    }
+    let scale = (w.max(h) as f64 / 256.0).max(1.0);
+    let gw = ((w as f64 / scale).ceil() as usize).clamp(2, 256);
+    let gh = ((h as f64 / scale).ceil() as usize).clamp(2, 256);
+    let samples = selection.try_read_region(rect).ok()?;
+    let mut mask = vec![0u8; gw * gh];
+    for y in 0..h {
+        let gy = (y * gh / h).min(gh - 1);
+        for x in 0..w {
+            let gx = (x * gw / w).min(gw - 1);
+            let value = samples.get((y * w + x).saturating_mul(channels)).copied().unwrap_or(0.0);
+            if value >= 0.5 {
+                mask[gy * gw + gx] = 1;
+            }
+        }
+    }
+    let (body, _bbox) = open_bubble_body_mask(&mask, gw, gh)?;
+    // Refine the bbox on the full-resolution mask through the opened grid: the coarse 256-cell
+    // mapping alone would grow the box by up to one cell at every edge.
+    let (mut ex0, mut ey0, mut ex1, mut ey1) = (usize::MAX, usize::MAX, 0usize, 0usize);
+    for y in 0..h {
+        let gy = (y * gh / h).min(gh - 1);
+        for x in 0..w {
+            let gx = (x * gw / w).min(gw - 1);
+            if body[gy * gw + gx] == 0 {
+                continue;
+            }
+            let value = samples.get((y * w + x).saturating_mul(channels)).copied().unwrap_or(0.0);
+            if value >= 0.5 {
+                ex0 = ex0.min(x);
+                ey0 = ey0.min(y);
+                ex1 = ex1.max(x + 1);
+                ey1 = ey1.max(y + 1);
+            }
+        }
+    }
+    if ex1 <= ex0 || ey1 <= ey0 {
+        return None;
+    }
+    Some(BubbleBodyScan {
+        rect,
+        gw,
+        gh,
+        body,
+        bbox_surface: Rect::new(rect.x0 + ex0 as i32, rect.y0 + ey0 as i32, rect.x0 + ex1 as i32, rect.y0 + ey1 as i32),
+    })
+}
+
+fn contour_profile(selection: &Surface, bounds: Rect, body: Option<&BubbleBodyScan>) -> Result<Vec<(i32, i32, i32)>, String> {
     let bounds = selection.content_bounds().intersect(&bounds);
     if bounds.is_empty() {
         return Ok(Vec::new());
@@ -1600,7 +1958,8 @@ fn contour_profile(selection: &Surface, bounds: Rect) -> Result<Vec<(i32, i32, i
             }
         };
         for x in 0..width {
-            let selected = samples.get(x.saturating_mul(channels)).is_some_and(|value| *value >= 0.5);
+            let in_body = body.is_none_or(|scan| scan.contains(bounds.x0.saturating_add(x as i32), y));
+            let selected = in_body && samples.get(x.saturating_mul(channels)).is_some_and(|value| *value >= 0.5);
             match (start, selected) {
                 (None, true) => start = Some(x),
                 (Some(begin), false) => {
@@ -2250,6 +2609,16 @@ pub fn detect_bubble_chambers(selection: &Surface, bounds: Rect) -> Vec<Rect> {
         vec![Rect::new(x0, y0, x1, y1)]
     };
 
+    // A single chamber may still carry a long tail: trim it with the opened body bbox.
+    if chambers.len() == 1
+        && let Some(scan) = bubble_body_scan_surface(selection, b)
+    {
+        let trimmed = chambers[0].intersect(&scan.bbox_surface);
+        if !trimmed.is_empty() {
+            chambers[0] = trimmed;
+        }
+    }
+
     chambers.sort_by(|a, c| {
         let top_first = a.y0.cmp(&c.y0);
         if top_first != std::cmp::Ordering::Equal {
@@ -2429,11 +2798,16 @@ pub fn fit_script_text_to_selection(
         return Ok(None);
     }
     let mut text = crate::snow_knuth_plass::bind_orphan_prepositions(text);
-    let profile = contour_profile(selection, document_bounds)?;
+    // Tail/spike cleanup: filter both the sampled contour and the fit box through the opened
+    // bubble body, so a long tail cannot steal lines or inflate the available height.
+    let body_scan = bubble_body_scan_surface(selection, document_bounds);
+    let profile = contour_profile(selection, document_bounds, body_scan.as_ref())?;
     if profile.len() < 2 {
         return Ok(None);
     }
-    let fit_bounds = selection.content_bounds().intersect(&document_bounds);
+    let fit_bounds = body_scan
+        .as_ref()
+        .map_or_else(|| selection.content_bounds().intersect(&document_bounds), |scan| scan.bbox_surface.intersect(&document_bounds));
     if fit_bounds.width() < 8 || fit_bounds.height() < 8 {
         return Ok(None);
     }
@@ -3434,5 +3808,87 @@ mod tests {
         }
         let line_counts: std::collections::BTreeSet<usize> = variants.iter().map(|variant| variant.lines).collect();
         assert!(line_counts.len() >= 2, "the menu offers visibly different heights: {line_counts:?}");
+    }
+
+    #[test]
+    fn default_preset_does_not_force_caps_but_old_json_keeps_true() {
+        assert!(!TextStylePreset::default().all_caps, "the default dialogue preset must keep normal case");
+        let mut value = serde_json::to_value(TextStylePreset::default()).expect("preset serializes");
+        value["all_caps"] = serde_json::json!(true);
+        let restored: TextStylePreset = serde_json::from_value(value).expect("old JSON deserializes");
+        assert!(restored.all_caps, "an explicit all_caps:true from an old file must survive");
+    }
+
+    #[test]
+    fn detect_speech_bubble_bounds_ignores_a_long_tail() {
+        let (w, h) = (300usize, 300usize);
+        let mut pixels = vec![0.0f32; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let dx = (x as f32 - 150.0) / 90.0;
+                let dy = (y as f32 - 120.0) / 80.0;
+                if dx * dx + dy * dy <= 1.0 {
+                    let i = (y * w + x) * 4;
+                    pixels[i..i + 4].copy_from_slice(&[1.0, 1.0, 1.0, 1.0]);
+                }
+            }
+        }
+        // A long, 50 px wide tail hangs from the bottom of the oval.
+        for y in 190..285 {
+            for x in 125..175 {
+                let i = (y * w + x) * 4;
+                pixels[i..i + 4].copy_from_slice(&[1.0, 1.0, 1.0, 1.0]);
+            }
+        }
+        let mut surface = Surface::new(photocraft_color::PixelFormat::RGBA32F);
+        surface.write_region(Rect::new(0, 0, 300, 300), &pixels);
+
+        let body = detect_speech_bubble_bounds_in_surface(&surface, 150, 120, 250).expect("closed bubble with a tail");
+        assert!(body.width() > 150 && body.height() > 130, "the body box must stay large: {body:?}");
+        assert!(body.height() <= 210, "the long tail must not inflate the body height: {body:?}");
+        assert!(body.y1 <= 215, "the tail must be excluded from the bottom edge: {body:?}");
+    }
+
+    #[test]
+    fn fit_script_text_on_a_huge_tailed_bubble_stays_fast_and_inside_the_body() {
+        let bounds = Rect::new(0, 0, 2000, 2000);
+        let mut pixels = vec![0.0f32; 2000 * 2000];
+        for y in 0..2000usize {
+            for x in 0..2000usize {
+                let dx = (x as f32 - 1000.0) / 700.0;
+                let dy = (y as f32 - 900.0) / 600.0;
+                let in_body = dx * dx + dy * dy <= 1.0;
+                let in_tail = (900..1100).contains(&x) && (1450..1950).contains(&y);
+                if in_body || in_tail {
+                    pixels[y * 2000 + x] = 1.0;
+                }
+            }
+        }
+        let mut selection = Surface::new(photocraft_color::PixelFormat::GRAY8);
+        selection.write_region(bounds, &pixels);
+        let mut preset = TextStylePreset {
+            font_family: "Inter".into(),
+            font_postscript: String::new(),
+            font_size: 24.0,
+            leading: 28.0,
+            ..TextStylePreset::default()
+        };
+        let text = "This is a long sample dialogue that must be wrapped strictly inside the round body of the speech bubble, and it keeps going well beyond a single line so the layout has to break it";
+        let started = std::time::Instant::now();
+        let fitted = fit_script_text_to_selection(text, &mut preset, &selection, bounds, 72.0, true, 75.0).unwrap();
+        let elapsed = started.elapsed();
+        assert!(elapsed < std::time::Duration::from_secs(5), "tail cleanup must stay fast on 2000x2000: {elapsed:?}");
+        assert!(fitted.is_some(), "the large bubble body must fit the sample dialogue");
+        assert!(fitted.as_deref().is_some_and(|text| text.contains('\n')), "the dialogue must wrap");
+
+        // The sampled width profile must never leak into the tail below the body.
+        let scan = bubble_body_scan_surface(&selection, bounds);
+        let profile = contour_profile(&selection, bounds, scan.as_ref()).unwrap();
+        assert!(profile.len() >= 2, "a valid profile is required: {profile:?}");
+        assert!(
+            profile.iter().all(|(y, _, _)| *y <= 1560),
+            "profile rows leaked into the tail: {:?}",
+            profile.iter().filter(|(y, _, _)| *y > 1560).collect::<Vec<_>>()
+        );
     }
 }

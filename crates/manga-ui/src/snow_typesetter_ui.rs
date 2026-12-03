@@ -1334,7 +1334,7 @@ impl TypesetterUi {
             let label_rect = egui::Rect::from_min_size(egui::pos2(minus_rect.max.x, stepper_rect.min.y), vec2(label_w, 26.0));
             ui.painter().rect_filled(label_rect, 0.0, ty.ui_dark);
             ui.painter().rect_stroke(label_rect, 0.0, Stroke::new(1.0, ty.line), egui::StrokeKind::Inside);
-            ui.painter().text(label_rect.center(), egui::Align2::CENTER_CENTER, "1 px", egui::FontId::proportional(11.0), ty.text);
+            ui.painter().text(label_rect.center(), egui::Align2::CENTER_CENTER, "1 pt", egui::FontId::proportional(11.0), ty.text);
 
             let plus_rect = egui::Rect::from_min_size(egui::pos2(label_rect.max.x, stepper_rect.min.y), vec2(btn_w, 26.0));
             let plus_resp = ui.interact(plus_rect, ui.scope_id().with("stepper_plus"), Sense::click()).on_hover_text(tl!("Increase text size"));

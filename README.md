@@ -2,6 +2,8 @@
 
 Этот репозиторий — форк и модульная «чемодан-надстройка» над [PhotoCraft](https://github.com/storytold/photocraft) (open-source графическим редактором на Rust), адаптированная под задачи манги, комиксов и сканлейта.
 
+<img width="1811" height="982" alt="image" src="https://github.com/user-attachments/assets/faeba90c-2277-4ac2-a7dc-2761a4f2f553" />
+
 Форк включает переработанный код и идеи **wilwal2020**, **SnowE22** и **Nikki**.
 
 Основная идея архитектуры («чемодан»): все инструменты для манги, тайпсеттинга, баллонов, скринтонов, клина и SFX вынесены в отдельные изолированные крейты (`photocraft-manga-core`, `photocraft-manga-ui`, `photocraft-manga-bridge`, `photocraft-tone`) и подключаются к ядру PhotoCraft через тонкие точки интеграции (`SeamFlags`, `manga_seam.rs`). Это позволяет обновлять базовый движок PhotoCraft (как при переезде на `0.23.1`) без переписывания его ядра.

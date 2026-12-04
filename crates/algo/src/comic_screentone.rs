@@ -374,6 +374,105 @@ pub fn built_in_presets() -> Vec<ScreentonePreset> {
                 ..Default::default()
             },
         },
+        ScreentonePreset {
+            id: "euclid-60",
+            name: "Euclidean 60 LPI",
+            category: "Calibrated",
+            // The static reference: 10 px at 600 DPI is 60 LPI. The panel re-derives the step
+            // from the document's DPI when the preset is picked.
+            spec: ScreentoneSpec {
+                pattern_type: PatternType::Dots,
+                dot_shape: DotShape::Euclidean,
+                auto_dot_size: true,
+                mode: ScreentoneMode::Sheet,
+                density: 0.50,
+                spacing_x: 10.0,
+                spacing_y: 10.0,
+                angle: 45.0,
+                row_offset: 0.5,
+                ..Default::default()
+            },
+        },
+        ScreentonePreset {
+            id: "sand-fiber",
+            name: "Sand Fiber",
+            category: "Texture",
+            spec: ScreentoneSpec {
+                pattern_type: PatternType::SandNoise,
+                spacing_x: 8.0,
+                spacing_y: 8.0,
+                density: 0.45,
+                sand_aspect_x: 3.0,
+                sand_aspect_y: 0.6,
+                sand_octaves_mix: 0.40,
+                ..Default::default()
+            },
+        },
+        ScreentonePreset {
+            id: "kakeami-3",
+            name: "Progressive Kakeami 3-Stage",
+            category: "Lines & Hatching",
+            spec: ScreentoneSpec {
+                pattern_type: PatternType::Crosshatch,
+                spacing_x: 10.0,
+                spacing_y: 10.0,
+                line_width: 1.1,
+                angle: 45.0,
+                cross_angle: 90.0,
+                density: 0.65,
+                line_progressive: true,
+                ..Default::default()
+            },
+        },
+        ScreentonePreset {
+            id: "hand-hatch",
+            name: "Hand-Drawn Hatch",
+            category: "Lines & Hatching",
+            spec: ScreentoneSpec {
+                pattern_type: PatternType::Lines,
+                spacing_x: 10.0,
+                spacing_y: 10.0,
+                line_width: 1.4,
+                angle: 45.0,
+                density: 0.55,
+                line_wobble: 0.35,
+                line_wave_freq: 1.6,
+                line_dash: 0.25,
+                jitter_pos: 18.0,
+                jitter_size: 20.0,
+                ..Default::default()
+            },
+        },
+        ScreentonePreset {
+            id: "wavy-lines",
+            name: "Wavy Lines",
+            category: "Lines & Hatching",
+            spec: ScreentoneSpec {
+                pattern_type: PatternType::Lines,
+                spacing_x: 12.0,
+                spacing_y: 12.0,
+                line_width: 1.6,
+                angle: 0.0,
+                density: 0.50,
+                line_wobble: 0.65,
+                line_wave_freq: 2.2,
+                ..Default::default()
+            },
+        },
+        ScreentonePreset {
+            id: "focus-burst",
+            name: "Focus Burst (Shuchu-sen)",
+            category: "Lines & Hatching",
+            spec: ScreentoneSpec {
+                pattern_type: PatternType::FocusLines,
+                spacing_x: 12.0,
+                spacing_y: 12.0,
+                line_width: 1.8,
+                density: 0.60,
+                focus_inner_radius: 180.0,
+                ..Default::default()
+            },
+        },
     ]
 }
 
@@ -2179,13 +2278,70 @@ mod tests {
     #[test]
     fn test_presets_validity() {
         let presets = built_in_presets();
-        assert_eq!(presets.len(), 26, "clover, asterisk, orbital cluster and calibrated films were added");
+        assert_eq!(presets.len(), 32, "clover, asterisk, orbital cluster, calibrated films and Phase 3C presets were added");
         for p in presets {
             assert!(!p.name.is_empty());
             assert!(!p.category.is_empty());
             assert!(p.spec.spacing_x > 0.0);
             assert!(p.spec.spacing_y > 0.0);
         }
+    }
+
+    #[test]
+    fn phase_3c_presets_carry_their_calibrated_properties() {
+        let presets = built_in_presets();
+        let find = |id: &str| presets.iter().find(|p| p.id == id).unwrap_or_else(|| panic!("preset {id} exists"));
+
+        let euclid = find("euclid-60");
+        assert_eq!(euclid.category, "Calibrated");
+        assert_eq!(euclid.spec.pattern_type, PatternType::Dots);
+        assert_eq!(euclid.spec.dot_shape, DotShape::Euclidean);
+        assert!(euclid.spec.auto_dot_size);
+        assert_eq!(euclid.spec.mode, ScreentoneMode::Sheet);
+        assert_eq!(euclid.spec.spacing_x, 10.0);
+        assert_eq!(euclid.spec.spacing_y, 10.0);
+        assert_eq!(euclid.spec.density, 0.50);
+        assert_eq!(euclid.spec.angle, 45.0);
+        assert_eq!(euclid.spec.row_offset, 0.5);
+
+        let sand = find("sand-fiber");
+        assert_eq!(sand.category, "Texture");
+        assert_eq!(sand.spec.pattern_type, PatternType::SandNoise);
+        assert_eq!((sand.spec.spacing_x, sand.spec.spacing_y), (8.0, 8.0));
+        assert_eq!(sand.spec.density, 0.45);
+        assert_eq!((sand.spec.sand_aspect_x, sand.spec.sand_aspect_y), (3.0, 0.6));
+        assert_eq!(sand.spec.sand_octaves_mix, 0.40);
+
+        let kakeami = find("kakeami-3");
+        assert_eq!(kakeami.spec.pattern_type, PatternType::Crosshatch);
+        assert!(kakeami.spec.line_progressive);
+        assert_eq!((kakeami.spec.spacing_x, kakeami.spec.spacing_y), (10.0, 10.0));
+        assert_eq!(kakeami.spec.line_width, 1.1);
+        assert_eq!((kakeami.spec.angle, kakeami.spec.cross_angle), (45.0, 90.0));
+        assert_eq!(kakeami.spec.density, 0.65);
+
+        let hatch = find("hand-hatch");
+        assert_eq!(hatch.spec.pattern_type, PatternType::Lines);
+        assert_eq!(hatch.spec.line_width, 1.4);
+        assert_eq!(hatch.spec.line_wobble, 0.35);
+        assert_eq!(hatch.spec.line_wave_freq, 1.6);
+        assert_eq!(hatch.spec.line_dash, 0.25);
+        assert_eq!((hatch.spec.jitter_pos, hatch.spec.jitter_size), (18.0, 20.0));
+
+        let wavy = find("wavy-lines");
+        assert_eq!(wavy.spec.pattern_type, PatternType::Lines);
+        assert_eq!((wavy.spec.spacing_x, wavy.spec.spacing_y), (12.0, 12.0));
+        assert_eq!(wavy.spec.line_width, 1.6);
+        assert_eq!(wavy.spec.angle, 0.0);
+        assert_eq!(wavy.spec.line_wobble, 0.65);
+        assert_eq!(wavy.spec.line_wave_freq, 2.2);
+
+        let focus = find("focus-burst");
+        assert_eq!(focus.spec.pattern_type, PatternType::FocusLines);
+        assert_eq!((focus.spec.spacing_x, focus.spec.spacing_y), (12.0, 12.0));
+        assert_eq!(focus.spec.line_width, 1.8);
+        assert_eq!(focus.spec.density, 0.60);
+        assert_eq!(focus.spec.focus_inner_radius, 180.0);
     }
 
     #[test]

@@ -680,6 +680,10 @@ mod native {
         }
         let target = active_screentone_info(app);
         app.manga.ui.screentone_gizmo.sync_active_layer(&mut app.manga.ui.screentone_ui, target.as_ref());
+        // The LPI field calibrates against the document; the X=Y lock follows a newly selected
+        // tone layer once, never a manual click on the same layer.
+        app.manga.ui.screentone_ui.doc_dpi = app.session.active().map_or(72.0, |st| st.doc.resolution_dpi.max(1.0));
+        app.manga.ui.screentone_ui.sync_lock_to_layer(target.as_ref());
         let mut pat_opts: Vec<(String, String)> = Vec::new();
         for pat in &app.session.patterns.items {
             if !pat_opts.iter().any(|(id, _)| id == &pat.id) {

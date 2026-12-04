@@ -23,7 +23,9 @@ use photocraft_geom::Rect as DocRect;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::comic_screentone_panel::{ScreentoneTargetInfo, ScreentoneUi, freeze_layer_command, sync_spec_command};
+use crate::comic_screentone_panel::{
+    ScreentoneTargetInfo, ScreentoneUi, apply_lpi, apply_spacing_x, freeze_layer_command, lpi_from_spacing, sync_spec_command,
+};
 use crate::theme::Tokens;
 use crate::{BridgeDocId, OutCommand};
 
@@ -393,17 +395,43 @@ pub(crate) fn toggle_euclidean_dot_shape(spec: &mut ScreentoneSpec) {
 fn draw_screentone(ui: &mut Ui, screentone: &mut ScreentoneUi, view: &CapsuleView<'_>, out: &mut CapsuleOutput) {
     ui.label(RichText::new(tl!("Tone")).strong().color(Color32::from_rgb(100, 200, 255)));
     let mut changed = false;
+    let doc_dpi = view.doc.map_or(72.0, |doc| doc.resolution_dpi.max(1.0));
     let spacing_label = ui.label(format!("{}:", tl!("Spacing X")));
-    changed |= ui
+    let mut spacing_x = screentone.spec.spacing_x;
+    if ui
         .add(
-            DragValue::new(&mut screentone.spec.spacing_x)
+            DragValue::new(&mut spacing_x)
                 .speed(0.25)
                 .range(1.0..=2000.0)
                 .clamp_existing_to_range(false)
                 .suffix("px"),
         )
         .labelled_by(spacing_label.id)
-        .changed();
+        .changed()
+    {
+        apply_spacing_x(&mut screentone.spec, screentone.link_spacing_xy, spacing_x);
+        changed = true;
+    }
+    ui.horizontal(|ui| {
+        let mut linked = screentone.link_spacing_xy;
+        if ui.checkbox(&mut linked, "🔗 X=Y").on_hover_text(tl!("Link X=Y")).changed() {
+            screentone.link_spacing_xy = linked;
+            if linked {
+                screentone.spec.spacing_y = screentone.spec.spacing_x;
+            }
+            changed = true;
+        }
+        if screentone.spec.pattern_type != PatternType::FocusLines {
+            let mut lpi = lpi_from_spacing(doc_dpi, screentone.spec.spacing_x).clamp(5.0, 120.0);
+            let response =
+                ui.add(DragValue::new(&mut lpi).speed(0.25).range(5.0..=120.0).fixed_decimals(1).suffix(" LPI"));
+            if response.changed() {
+                apply_lpi(&mut screentone.spec, doc_dpi, lpi, screentone.link_spacing_xy);
+                changed = true;
+            }
+            ui.label(RichText::new(format!("{doc_dpi:.0} DPI")).small());
+        }
+    });
     let angle_label = ui.label(tl!("Angle:"));
     let angle = ui.add(DragValue::new(&mut screentone.spec.angle).speed(1.0).suffix("°")).labelled_by(angle_label.id);
     if angle.changed() {
@@ -639,7 +667,7 @@ pub fn show_embedded(
 #[cfg(test)]
 mod tests {
     use egui::{Context, Rect, Response, Ui, pos2, vec2};
-    use photocraft_doc::LayerId;
+    use photocraft_doc::{ColorMode, Document, LayerId, SampleType, Size};
 
     use super::{
         AiBackendChoice, CapsuleMode, CanvasCapsuleState, CapsuleCallbacks, CapsuleOutput, CapsuleView, PANEL, capsule_mode, has_active_context, show,
@@ -846,6 +874,28 @@ mod tests {
         });
         full.textures_delta.clear();
         assert_eq!(tone.spec.spacing_x, 120.0);
+    }
+
+    #[test]
+    fn capsule_lpi_edits_use_the_document_dpi_and_keep_wide_steps() {
+        use crate::comic_screentone_panel::{apply_lpi, apply_spacing_x};
+
+        let mut doc = Document::new("Tone", Size { width: 16, height: 16 }, ColorMode::Rgb, SampleType::U8);
+        doc.resolution_dpi = 600.0;
+        let dpi = doc.resolution_dpi.max(1.0);
+
+        let mut tone = ScreentoneUi::default();
+        tone.spec.spacing_x = 12.0;
+        tone.spec.spacing_y = 8.0;
+        tone.link_spacing_xy = false;
+        apply_lpi(&mut tone.spec, dpi, 60.0, tone.link_spacing_xy);
+        assert_eq!(tone.spec.spacing_x, 10.0, "60 LPI at 600 DPI");
+        assert!((tone.spec.spacing_y - 10.0 * (8.0 / 12.0)).abs() < 1e-5, "unlinked Y keeps its ratio");
+
+        tone.link_spacing_xy = true;
+        apply_spacing_x(&mut tone.spec, true, 120.0);
+        assert_eq!((tone.spec.spacing_x, tone.spec.spacing_y), (120.0, 120.0));
+        assert!(tone.spec.spacing_x > 64.0, "the capsule never re-clamps the spacing to 64 px");
     }
 
     #[test]

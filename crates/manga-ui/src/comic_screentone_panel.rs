@@ -68,6 +68,20 @@ pub struct ScreentoneUi {
     /// Host-supplied pattern library entries `(id, display_name)` for `PatternType::CustomTexture`.
     #[serde(skip)]
     pub available_patterns: Vec<(String, String)>,
+    /// Keep `Spacing X` and `Spacing Y` equal while either is edited.
+    #[serde(default = "default_link_spacing_xy")]
+    pub link_spacing_xy: bool,
+    /// The document resolution the LPI field calibrates against (host-supplied, not persisted).
+    #[serde(skip)]
+    pub doc_dpi: f32,
+    /// The `(doc, layer)` whose screentone spec the panel last saw, so the lock follows a layer
+    /// change exactly once and never overrides a manual click on the same layer.
+    #[serde(skip)]
+    pub synced_layer_id: Option<(crate::BridgeDocId, photocraft_doc::LayerId)>,
+}
+
+fn default_link_spacing_xy() -> bool {
+    true
 }
 
 impl Default for ScreentoneUi {
@@ -90,6 +104,28 @@ impl Default for ScreentoneUi {
             preset: String::new(),
             name: String::new(),
             available_patterns: Vec::new(),
+            link_spacing_xy: true,
+            doc_dpi: 600.0,
+            synced_layer_id: None,
+        }
+    }
+}
+
+impl ScreentoneUi {
+    /// The document DPI the LPI field uses, with 600 DPI for a host that has not supplied one.
+    pub fn effective_doc_dpi(&self) -> f32 {
+        if self.doc_dpi.is_finite() && self.doc_dpi > 0.0 { self.doc_dpi } else { 600.0 }
+    }
+
+    /// Resets the `X=Y` lock from a newly selected screentone layer once per layer, so a manual
+    /// click on the lock survives every frame on the same layer.
+    pub fn sync_lock_to_layer(&mut self, target: Option<&ScreentoneTargetInfo>) {
+        let key = target.map(|target| (target.doc_id, target.layer_id));
+        if self.synced_layer_id != key {
+            self.synced_layer_id = key;
+            if let Some(target) = target {
+                self.link_spacing_xy = (target.spec.spacing_x - target.spec.spacing_y).abs() < 0.01;
+            }
         }
     }
 }
@@ -193,6 +229,59 @@ fn merge_preset(spec: &mut ScreentoneSpec, preset: &ScreentoneSpec) {
     spec.line_thickness = prev_line_thick;
 }
 
+/// Lines per inch for a screen step: a 10 px lattice at 600 DPI is 60 LPI.
+pub(crate) fn lpi_from_spacing(doc_dpi: f32, spacing_x: f32) -> f32 {
+    doc_dpi.max(1.0) / spacing_x.max(1.0)
+}
+
+/// The pixel step a line screen needs at `doc_dpi`, clamped to a printable range.
+pub(crate) fn spacing_from_lpi(doc_dpi: f32, lpi: f32) -> f32 {
+    (doc_dpi.max(1.0) / lpi.clamp(5.0, 120.0)).clamp(2.0, 2000.0)
+}
+
+/// Sets `Spacing X`, mirroring it to `Spacing Y` while the `X=Y` lock is on.
+pub(crate) fn apply_spacing_x(spec: &mut ScreentoneSpec, link_xy: bool, value: f32) {
+    let value = value.clamp(1.0, 2000.0);
+    spec.spacing_x = value;
+    if link_xy {
+        spec.spacing_y = value;
+    }
+}
+
+/// Sets `Spacing Y`, mirroring it to `Spacing X` while the `X=Y` lock is on.
+pub(crate) fn apply_spacing_y(spec: &mut ScreentoneSpec, link_xy: bool, value: f32) {
+    let value = value.clamp(1.0, 2000.0);
+    spec.spacing_y = value;
+    if link_xy {
+        spec.spacing_x = value;
+    }
+}
+
+/// Converts an LPI entry into the screen step. With the lock off, `Spacing Y` keeps its ratio to
+/// `Spacing X`; with it on, both axes become the new step.
+pub(crate) fn apply_lpi(spec: &mut ScreentoneSpec, doc_dpi: f32, lpi: f32, link_xy: bool) {
+    let new_x = spacing_from_lpi(doc_dpi, lpi);
+    let old_x = spec.spacing_x;
+    let old_y = spec.spacing_y;
+    if link_xy {
+        spec.spacing_y = new_x;
+    } else if old_x > 1.0 {
+        spec.spacing_y = (new_x * (old_y / old_x)).clamp(1.0, 2000.0);
+    }
+    spec.spacing_x = new_x;
+}
+
+/// Applies a built-in preset, re-deriving the calibrated `euclid-60` step from the document DPI
+/// and refreshing the `X=Y` lock from the resulting spacing.
+fn apply_preset(st: &mut ScreentoneUi, preset: &photocraft_algo::screentone::ScreentonePreset) {
+    merge_preset(&mut st.spec, &preset.spec);
+    if preset.id == "euclid-60" {
+        let doc_dpi = st.effective_doc_dpi();
+        apply_lpi(&mut st.spec, doc_dpi, 60.0, true);
+    }
+    st.link_spacing_xy = (st.spec.spacing_x - st.spec.spacing_y).abs() < 0.01;
+}
+
 fn draw_mode_row(ui: &mut egui::Ui, st: &mut ScreentoneUi, t: Tokens) {
     ui.horizontal(|ui| {
         row(ui, t, tl!("Mode:"));
@@ -239,7 +328,7 @@ fn draw_core_grid(ui: &mut egui::Ui, st: &mut ScreentoneUi, t: Tokens) {
         if crate::widgets::dropdown_literal(ui, "screentone-preset", &mut cur, &opts, 176.0) && cur != st.preset {
             st.preset = cur.clone();
             if let Some(p) = presets.iter().find(|p| p.id == cur) {
-                merge_preset(&mut st.spec, &p.spec);
+                apply_preset(st, p);
             }
         }
         ui.end_row();
@@ -306,8 +395,64 @@ fn draw_core_grid(ui: &mut egui::Ui, st: &mut ScreentoneUi, t: Tokens) {
         ui.end_row();
 
         row(ui, t, tl!("Scrape Angle:"));
-        crate::widgets::value_field(ui, &mut st.spec.scrape_angle, -180.0..=180.0, "°", 76.0);
+        crate::widgets::value_field(ui, &mut st.spec.scrape_angle, -180.0..=180.0, "В°", 76.0);
         ui.end_row();
+
+        row(ui, t, &crate::i18n::param_label("spacingX"));
+        ui.horizontal(|ui| {
+            let mut value = st.spec.spacing_x;
+            if crate::widgets::value_field(ui, &mut value, 1.0..=2000.0, "px", 76.0).changed() {
+                apply_spacing_x(&mut st.spec, st.link_spacing_xy, value);
+            }
+            let linked = st.link_spacing_xy;
+            if ui.selectable_label(linked, "🔗 X=Y").on_hover_text(tl!("Link X=Y")).clicked() {
+                st.link_spacing_xy = !linked;
+                if st.link_spacing_xy {
+                    st.spec.spacing_y = st.spec.spacing_x;
+                }
+            }
+        });
+        ui.end_row();
+
+        row(ui, t, &crate::i18n::param_label("spacingY"));
+        {
+            let mut value = st.spec.spacing_y;
+            if crate::widgets::value_field(ui, &mut value, 1.0..=2000.0, "px", 76.0).changed() {
+                apply_spacing_y(&mut st.spec, st.link_spacing_xy, value);
+            }
+        }
+        ui.end_row();
+
+        if st.spec.pattern_type != PatternType::FocusLines {
+            let doc_dpi = st.effective_doc_dpi();
+            row(ui, t, "LPI:");
+            ui.horizontal(|ui| {
+                let mut lpi = lpi_from_spacing(doc_dpi, st.spec.spacing_x).clamp(5.0, 120.0);
+                let response = ui.add(
+                    egui::DragValue::new(&mut lpi).speed(0.25).range(5.0..=120.0).fixed_decimals(1).suffix(" LPI"),
+                );
+                if response.changed() {
+                    apply_lpi(&mut st.spec, doc_dpi, lpi, st.link_spacing_xy);
+                }
+                ui.label(egui::RichText::new(format!("{doc_dpi:.0} DPI")).small());
+                if doc_dpi < 150.0 {
+                    ui.label(egui::RichText::new("⚠").color(egui::Color32::from_rgb(214, 179, 54)))
+                        .on_hover_text(tl!("Low canvas DPI: high LPI clamps to the 2 px minimum"));
+                }
+            });
+            ui.end_row();
+
+            row(ui, t, "");
+            ui.horizontal(|ui| {
+                for chip in [27.5_f32, 42.5, 60.0, 85.0] {
+                    let label = if chip.fract() == 0.0 { format!("{chip:.0}") } else { format!("{chip}") };
+                    if ui.small_button(label).clicked() {
+                        apply_lpi(&mut st.spec, doc_dpi, chip, st.link_spacing_xy);
+                    }
+                }
+            });
+            ui.end_row();
+        }
 
         row(ui, t, &crate::i18n::param_label("spacingX"));
         crate::widgets::value_field(ui, &mut st.spec.spacing_x, 1.0..=2000.0, "px", 76.0);
@@ -832,10 +977,10 @@ pub fn panel(ui: &mut egui::Ui, st: &mut ScreentoneUi, active_tone: Option<&Scre
 #[cfg(test)]
 mod tests {
     use super::{
-        CMD_FILTER, CMD_LAYER, CMD_PATTERN, ScreentoneTargetInfo, ScreentoneUi, action_command, freeze_layer_command, from_id, id_of, panel, params,
-        sync_spec_command,
+        CMD_FILTER, CMD_LAYER, CMD_PATTERN, ScreentoneTargetInfo, ScreentoneUi, action_command, apply_lpi, apply_preset, apply_spacing_x,
+        apply_spacing_y, freeze_layer_command, from_id, id_of, lpi_from_spacing, panel, params, spacing_from_lpi, sync_spec_command,
     };
-    use photocraft_algo::{DotShape, PatternType, ScreentoneGradientType};
+    use photocraft_algo::{DotShape, PatternType, ScreentoneGradientType, ScreentoneSpec};
     use serde_json::json;
 
     fn target(st: &ScreentoneUi) -> ScreentoneTargetInfo {
@@ -1073,6 +1218,86 @@ mod tests {
             .join("\n");
         for forbidden in ["Sand Noise", "Custom Texture", "Euclidean", "Reflect Layer Opacity", "Sand Aspect X", "Texture Scale"] {
             assert!(!rendered_text.contains(forbidden), "panel_for_sfx must not expose Block C control `{forbidden}`");
+        }
+    }
+
+    #[test]
+    fn lpi_and_spacing_helpers_follow_link_and_proportions() {
+        assert_eq!(lpi_from_spacing(600.0, 10.0), 60.0);
+        assert_eq!(lpi_from_spacing(0.0, 0.0), 1.0);
+        assert_eq!(spacing_from_lpi(600.0, 60.0), 10.0);
+        assert_eq!(spacing_from_lpi(72.0, 85.0), 2.0, "72 DPI at 85 LPI hits the 2 px floor");
+        assert_eq!(spacing_from_lpi(2400.0, 5.0), 480.0);
+
+        let mut linked = ScreentoneSpec { spacing_x: 12.0, spacing_y: 12.0, ..Default::default() };
+        apply_lpi(&mut linked, 600.0, 60.0, true);
+        assert_eq!((linked.spacing_x, linked.spacing_y), (10.0, 10.0));
+
+        let mut unlinked = ScreentoneSpec { spacing_x: 12.0, spacing_y: 8.0, ..Default::default() };
+        apply_lpi(&mut unlinked, 600.0, 60.0, false);
+        assert_eq!(unlinked.spacing_x, 10.0);
+        assert!((unlinked.spacing_y - 10.0 * (8.0 / 12.0)).abs() < 1e-5, "unlinked Y keeps the 2:3 ratio");
+
+        let mut spec = ScreentoneSpec::default();
+        apply_spacing_x(&mut spec, true, 120.0);
+        assert_eq!((spec.spacing_x, spec.spacing_y), (120.0, 120.0));
+        apply_spacing_x(&mut spec, false, 1500.0);
+        assert_eq!((spec.spacing_x, spec.spacing_y), (1500.0, 120.0));
+        apply_spacing_y(&mut spec, false, 64.0);
+        assert_eq!((spec.spacing_x, spec.spacing_y), (1500.0, 64.0));
+        apply_spacing_x(&mut spec, false, 0.1);
+        assert_eq!(spec.spacing_x, 1.0, "the step never drops below one pixel");
+    }
+
+    #[test]
+    fn euclid_preset_recalibrates_to_the_document_dpi() {
+        let preset = photocraft_algo::screentone::built_in_presets().into_iter().find(|p| p.id == "euclid-60").unwrap();
+        let mut st = ScreentoneUi::default();
+        st.doc_dpi = 1200.0;
+        apply_preset(&mut st, &preset);
+        assert_eq!(st.spec.dot_shape, DotShape::Euclidean);
+        assert!(st.spec.auto_dot_size);
+        assert_eq!(st.spec.spacing_x, 20.0, "60 LPI at 1200 DPI");
+        assert_eq!(st.spec.spacing_y, 20.0);
+        assert!(st.link_spacing_xy, "the calibrated preset locks the axes");
+    }
+
+    #[test]
+    fn sfx_panel_keeps_link_and_lpi_out() {
+        let ctx = egui::Context::default();
+        let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(360.0, 900.0))), ..Default::default() };
+        let mut st = ScreentoneUi::default();
+        let banner = super::SfxScreentoneBanner { layer_name: "SFX: TON", is_secondary: false };
+        let mut out = ctx.run_ui(input, |ui| {
+            let _ = egui::CentralPanel::default().show(ui, |ui| super::panel_for_sfx(ui, &mut st, &banner));
+        });
+        out.textures_delta.clear();
+        let rendered_text: String = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::epaint::Shape::Text(t) => Some(t.galley.job.text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        for forbidden in ["LPI", "X=Y", "🔗"] {
+            assert!(!rendered_text.contains(forbidden), "panel_for_sfx must not expose `{forbidden}`");
+        }
+    }
+
+    #[test]
+    fn panel_renders_every_pattern_including_focus_lines() {
+        let ctx = egui::Context::default();
+        let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(420.0, 1200.0))), ..Default::default() };
+        let mut st = ScreentoneUi::default();
+        st.doc_dpi = 72.0;
+        for id in super::PATTERNS {
+            st.spec.pattern_type = from_id::<PatternType>(id).unwrap();
+            let mut out = ctx.run_ui(input.clone(), |ui| {
+                let _ = egui::CentralPanel::default().show(ui, |ui| panel(ui, &mut st, None));
+            });
+            out.textures_delta.clear();
         }
     }
 }

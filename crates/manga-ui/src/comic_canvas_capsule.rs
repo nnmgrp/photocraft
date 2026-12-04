@@ -18,13 +18,13 @@
 use egui::{Color32, CornerRadius, DragValue, Frame, Id, Margin, Order, Pos2, Rect, RichText, Sense, Stroke, Ui, pos2, vec2};
 use photocraft_doc::sfx::{SfxData, SfxFreeTransform};
 use photocraft_doc::vector::BalloonTextFitMode;
-use photocraft_doc::{Document, DotShape, LayerContent, LayerId, PatternType, ScreentoneSpec};
+use photocraft_doc::{Document, DotShape, LayerContent, LayerId, PatternType, ScreentoneMode, ScreentoneSpec};
 use photocraft_geom::Rect as DocRect;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::comic_screentone_panel::{
-    ScreentoneTargetInfo, ScreentoneUi, apply_lpi, apply_spacing_x, freeze_layer_command, lpi_from_spacing, sync_spec_command,
+    ScreentoneTargetInfo, ScreentoneUi, apply_lpi, apply_mode, apply_spacing_x, freeze_layer_command, lpi_from_spacing, sync_spec_command,
 };
 use crate::theme::Tokens;
 use crate::{BridgeDocId, OutCommand};
@@ -393,8 +393,18 @@ pub(crate) fn toggle_euclidean_dot_shape(spec: &mut ScreentoneSpec) {
 
 /// Screentone-layer controls: quick tone edits, Sync, full panel, Freeze and selection actions.
 fn draw_screentone(ui: &mut Ui, screentone: &mut ScreentoneUi, view: &CapsuleView<'_>, out: &mut CapsuleOutput) {
-    ui.label(RichText::new(tl!("Tone")).strong().color(Color32::from_rgb(100, 200, 255)));
     let mut changed = false;
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(tl!("Tone")).strong().color(Color32::from_rgb(100, 200, 255)));
+        if ui.selectable_label(screentone.spec.mode == ScreentoneMode::Shading, tl!("Shading")).clicked() {
+            apply_mode(&mut screentone.spec, ScreentoneMode::Shading);
+            changed = true;
+        }
+        if ui.selectable_label(screentone.spec.mode == ScreentoneMode::Sheet, tl!("Sheet")).clicked() {
+            apply_mode(&mut screentone.spec, ScreentoneMode::Sheet);
+            changed = true;
+        }
+    });
     let doc_dpi = view.doc.map_or(72.0, |doc| doc.resolution_dpi.max(1.0));
     let spacing_label = ui.label(format!("{}:", tl!("Spacing X")));
     let mut spacing_x = screentone.spec.spacing_x;
@@ -667,14 +677,14 @@ pub fn show_embedded(
 #[cfg(test)]
 mod tests {
     use egui::{Context, Rect, Response, Ui, pos2, vec2};
-    use photocraft_doc::{ColorMode, Document, LayerId, SampleType, Size};
+    use photocraft_doc::{ColorMode, Document, LayerId, SampleType, ScreentoneMode, Size};
 
     use super::{
         AiBackendChoice, CapsuleMode, CanvasCapsuleState, CapsuleCallbacks, CapsuleOutput, CapsuleView, PANEL, capsule_mode, has_active_context, show,
         show_embedded,
     };
     use crate::BridgeDocId;
-    use crate::comic_screentone_panel::{ScreentoneTargetInfo, ScreentoneUi};
+    use crate::comic_screentone_panel::{ScreentoneTargetInfo, ScreentoneUi, apply_mode, sync_spec_command};
     use crate::view::CanvasViewXform;
 
     struct TestCallbacks;
@@ -874,6 +884,37 @@ mod tests {
         });
         full.textures_delta.clear();
         assert_eq!(tone.spec.spacing_x, 120.0);
+    }
+
+    #[test]
+    fn capsule_exposes_shading_and_sheet_toggles_and_syncs_the_mode() {
+        let ctx = Context::default();
+        let mut tone = ScreentoneUi::default();
+        assert_eq!(tone.spec.mode, ScreentoneMode::Shading);
+        let view = sample_view(true, "screentone", Some(tone_target()));
+        let mut out = CapsuleOutput::default();
+        let mut full = ctx.run_ui(Default::default(), |ui| {
+            super::draw_screentone(ui, &mut tone, &view, &mut out);
+        });
+        full.textures_delta.clear();
+        let texts: Vec<&str> = full
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::epaint::Shape::Text(text) => Some(text.galley.job.text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(texts.iter().any(|text| *text == "Shading" || *text == "Тени"), "the Shading toggle is drawn: {texts:?}");
+        assert!(texts.iter().any(|text| *text == "Sheet" || *text == "Лист"), "the Sheet toggle is drawn: {texts:?}");
+
+        // The Sheet switch keeps the dependent fields so the restyle command matches the layer.
+        apply_mode(&mut tone.spec, ScreentoneMode::Sheet);
+        let target = tone_target();
+        let command = sync_spec_command(&tone, &target).expect("switching the mode syncs the layer");
+        assert_eq!(command.params["mode"], serde_json::json!("sheet"));
+        assert_eq!(command.params["useSourceLuminance"], serde_json::json!(false));
+        assert_eq!(command.params["background"][3].as_f64(), Some(0.0));
     }
 
     #[test]

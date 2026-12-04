@@ -203,6 +203,22 @@ pub fn freeze_layer_command(layer_id: photocraft_doc::LayerId) -> crate::OutComm
     crate::OutCommand::new("layer.rasterize.layer", json!({"layer": layer_id.0}))
 }
 
+/// Switches between halftone shading and a flat pattern sheet, keeping the dependent switches
+/// (`use_source_luminance`, the paper alpha that selects Multiply on restyle) in sync.
+pub(crate) fn apply_mode(spec: &mut ScreentoneSpec, mode: ScreentoneMode) {
+    spec.mode = mode;
+    match mode {
+        ScreentoneMode::Shading => {
+            spec.use_source_luminance = true;
+            spec.background[3] = 1.0;
+        }
+        ScreentoneMode::Sheet => {
+            spec.use_source_luminance = false;
+            spec.background[3] = 0.0;
+        }
+    }
+}
+
 /// Applies a built-in preset without losing the panel's own mode and tone-curve settings.
 fn merge_preset(spec: &mut ScreentoneSpec, preset: &ScreentoneSpec) {
     let prev_mode = spec.mode;
@@ -216,9 +232,15 @@ fn merge_preset(spec: &mut ScreentoneSpec, preset: &ScreentoneSpec) {
     let prev_line_thresh = spec.line_threshold;
     let prev_line_thick = spec.line_thickness;
     *spec = preset.clone();
-    spec.mode = prev_mode;
-    spec.use_source_luminance = prev_mode == ScreentoneMode::Shading;
-    spec.background[3] = prev_bg_alpha;
+    if preset.mode == ScreentoneMode::Sheet {
+        // A calibrated flat film stays flat: Sheet also clears the paper alpha so restyle uses
+        // Multiply instead of drawing the sheet over the artwork.
+        apply_mode(spec, ScreentoneMode::Sheet);
+    } else {
+        spec.mode = prev_mode;
+        spec.use_source_luminance = prev_mode == ScreentoneMode::Shading;
+        spec.background[3] = prev_bg_alpha;
+    }
     spec.brightness = prev_brightness;
     spec.contrast = prev_contrast;
     spec.white_threshold = prev_white;
@@ -286,14 +308,10 @@ fn draw_mode_row(ui: &mut egui::Ui, st: &mut ScreentoneUi, t: Tokens) {
     ui.horizontal(|ui| {
         row(ui, t, tl!("Mode:"));
         if ui.selectable_label(st.spec.mode == ScreentoneMode::Shading, tl!("Manga / Shading")).clicked() {
-            st.spec.mode = ScreentoneMode::Shading;
-            st.spec.use_source_luminance = true;
-            st.spec.background[3] = 1.0;
+            apply_mode(&mut st.spec, ScreentoneMode::Shading);
         }
         if ui.selectable_label(st.spec.mode == ScreentoneMode::Sheet, tl!("Sheet / Pattern")).clicked() {
-            st.spec.mode = ScreentoneMode::Sheet;
-            st.spec.use_source_luminance = false;
-            st.spec.background[3] = 0.0;
+            apply_mode(&mut st.spec, ScreentoneMode::Sheet);
         }
     });
 }
@@ -395,7 +413,7 @@ fn draw_core_grid(ui: &mut egui::Ui, st: &mut ScreentoneUi, t: Tokens) {
         ui.end_row();
 
         row(ui, t, tl!("Scrape Angle:"));
-        crate::widgets::value_field(ui, &mut st.spec.scrape_angle, -180.0..=180.0, "В°", 76.0);
+        crate::widgets::value_field(ui, &mut st.spec.scrape_angle, -180.0..=180.0, "°", 76.0);
         ui.end_row();
 
         row(ui, t, &crate::i18n::param_label("spacingX"));
@@ -453,14 +471,6 @@ fn draw_core_grid(ui: &mut egui::Ui, st: &mut ScreentoneUi, t: Tokens) {
             });
             ui.end_row();
         }
-
-        row(ui, t, &crate::i18n::param_label("spacingX"));
-        crate::widgets::value_field(ui, &mut st.spec.spacing_x, 1.0..=2000.0, "px", 76.0);
-        ui.end_row();
-
-        row(ui, t, &crate::i18n::param_label("spacingY"));
-        crate::widgets::value_field(ui, &mut st.spec.spacing_y, 1.0..=2000.0, "px", 76.0);
-        ui.end_row();
 
         row(ui, t, tl!("Row Offset:"));
         crate::widgets::value_field(ui, &mut st.spec.row_offset, -1.0..=1.0, "", 76.0);
@@ -980,7 +990,7 @@ mod tests {
         CMD_FILTER, CMD_LAYER, CMD_PATTERN, ScreentoneTargetInfo, ScreentoneUi, action_command, apply_lpi, apply_preset, apply_spacing_x,
         apply_spacing_y, freeze_layer_command, from_id, id_of, lpi_from_spacing, panel, params, spacing_from_lpi, sync_spec_command,
     };
-    use photocraft_algo::{DotShape, PatternType, ScreentoneGradientType, ScreentoneSpec};
+    use photocraft_algo::{DotShape, PatternType, ScreentoneGradientType, ScreentoneMode, ScreentoneSpec};
     use serde_json::json;
 
     fn target(st: &ScreentoneUi) -> ScreentoneTargetInfo {
@@ -1299,5 +1309,57 @@ mod tests {
             });
             out.textures_delta.clear();
         }
+    }
+
+    #[test]
+    fn sheet_presets_keep_sheet_and_shading_presets_keep_the_previous_mode() {
+        let presets = photocraft_algo::screentone::built_in_presets();
+        let mut st = ScreentoneUi::default();
+        assert_eq!(st.spec.mode, ScreentoneMode::Shading);
+
+        let sheet = presets.iter().find(|p| p.id == "calibrated-30").unwrap();
+        apply_preset(&mut st, sheet);
+        assert_eq!(st.spec.mode, ScreentoneMode::Sheet, "a flat calibrated film must not fall back to Shading");
+        assert!(!st.spec.use_source_luminance);
+        assert_eq!(st.spec.background[3], 0.0, "flat sheet restyle uses Multiply");
+
+        let euclid = presets.iter().find(|p| p.id == "euclid-60").unwrap();
+        apply_preset(&mut st, euclid);
+        assert_eq!(st.spec.mode, ScreentoneMode::Sheet);
+        assert_eq!(st.spec.background[3], 0.0);
+
+        // A Shading preset keeps the panel's current mode, even when it is Sheet.
+        st.spec.mode = ScreentoneMode::Sheet;
+        st.spec.use_source_luminance = false;
+        st.spec.background[3] = 0.0;
+        let classic = presets.iter().find(|p| p.id == "classic-10").unwrap();
+        apply_preset(&mut st, classic);
+        assert_eq!(st.spec.mode, ScreentoneMode::Sheet);
+        assert!(!st.spec.use_source_luminance);
+        assert_eq!(st.spec.background[3], 0.0);
+    }
+
+    #[test]
+    fn panel_renders_one_spacing_row_and_no_broken_degree() {
+        let ctx = egui::Context::default();
+        let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(420.0, 1400.0))), ..Default::default() };
+        let mut st = ScreentoneUi::default();
+        crate::i18n::with_locale("en", || {
+            let mut out = ctx.run_ui(input, |ui| {
+                let _ = egui::CentralPanel::default().show(ui, |ui| panel(ui, &mut st, None));
+            });
+            out.textures_delta.clear();
+            let texts: Vec<&str> = out
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    egui::epaint::Shape::Text(text) => Some(text.galley.job.text.as_str()),
+                    _ => None,
+                })
+                .collect();
+            let spacing_rows = texts.iter().filter(|text| text.starts_with("Spacing X") || text.starts_with("Шаг X")).count();
+            assert_eq!(spacing_rows, 1, "the core grid must render Spacing X exactly once: {texts:?}");
+            assert!(!texts.iter().any(|text| text.contains("В°")), "the Scrape Angle suffix must be a plain degree: {texts:?}");
+        });
     }
 }

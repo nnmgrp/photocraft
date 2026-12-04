@@ -145,9 +145,9 @@ pub struct NakamaDockConfig {
    - `Linework` → активирует вкладку `linework` (`window.panel.activate` `"linework"`) / векторную кривую
    - `SFX` → `Tool::Sfx` (+ повторный клик переключает вкладку `sfx`)
 2. **Плитки цвета и прозрачности (`[■]`, `[□]`, `[▦]`):**
-   - `[■]` Чёрный → `app.run("tools.setColors", json!({"foreground": [0.0, 0.0, 0.0, 1.0]}))` + сброс `Clear` в `"Normal"`, если он был включён плиткой `[▦]`.
-   - `[□]` Белый → `app.run("tools.setColors", json!({"foreground": [1.0, 1.0, 1.0, 1.0]}))` + сброс `Clear` в `"Normal"`.
-   - `[▦]` Прозрачный (CSP-стиль) → вызывает штатную `tools.setBrush` с `"mode": "Clear"` (повторный клик → `"Normal"`). *Перед правкой проверить, как `tools.setBrush` ведёт себя для `Brush`/`Pencil` в `crates/ui-egui/src/brush_blend_keys_behind_tests.rs:72-86`.*
+   - `[■]` Чёрный → `app.run("tools.setColors", json!({"foreground": [0.0, 0.0, 0.0, 1.0]}))` + сброс `app.ui.tool_options.brush_clear = false` и `pencil_clear = false`.
+   - `[□]` Белый → `app.run("tools.setColors", json!({"foreground": [1.0, 1.0, 1.0, 1.0]}))` + сброс `app.ui.tool_options.brush_clear = false` и `pencil_clear = false`.
+   - `[▦]` Прозрачный (CSP-стиль, **НЕ через `tools.setBrush`** — `tools.setBrush` принимает `BlendMode` и не знает `"Clear"`!) → переключает UI-флаги `app.ui.tool_options.brush_clear` (для `Tool::Brush`) / `pencil_clear` (для `Tool::Pencil`); если активен не-рисовочный инструмент — активирует `Tool::Brush` и включает `brush_clear = true` (повторный клик по `[▦]` выключает `clear`). По проверке `rasterize_prompt.rs:118-121`, `tool_input.rs:625-626`, `strokes.rs:346-350` и `brush_cmds.rs:502` оба флага через `paint_mouse::clears` пробрасывают `erase = true` + `"mode": "clear"` и автоматически создают/стирают по `GRAY8`-маске на `Screentone`, `Kakeami` и `Balloon` (`Shape`) без растрирования; обязательно закрыть тестом мазка с `brush_clear = true` по живому `Screentone` / `Balloon` без маски (в т.ч. для `Pencil` проверить `with_blend_mode` в `brush_cmds::pencil`).
 3. **Перо-защита:**
    - Никакого macOS-увеличения при наведении — фиксированные кнопки (`32×32 px` / `28×28 px`), подсветка фоном/рамкой и точкой-индикатором `4×4 px`.
    - Пока `is_stroke_active && config.dim_during_stroke`: `Area::interactable(false)` + прозрачность `0.20`, чтобы перо не цепляло док при быстром штрихе.

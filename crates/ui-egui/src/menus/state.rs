@@ -217,6 +217,7 @@ pub(super) fn checked(app: &PhotocraftApp, id: &str) -> Option<bool> {
         "window.togglePanels" => p.toolbar || p.options_bar || p.dock,
         "window.toggle.options" => p.options_bar,
         "window.toggle.contextualTaskBar" => p.context_task_bar,
+        "window.toggle.nakamaDock" | "window.panel.nakamaDock" => crate::manga_seam::nakama_dock_visible(app),
         "window.toggle.brushSettings" => p.brush_settings,
         "window.toggle.brushes" => p.brushes,
         "window.toggle.manga" => p.manga,

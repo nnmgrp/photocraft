@@ -809,4 +809,5 @@ pub static CATALOG: &[(&[&str], &str, Option<&str>, &str)] = &[
     (&["Window"], "Options", None, "window.panel.options"),
     (&["Window"], "Tools", None, "window.panel.tools"),
     (&["Window"], "Contextual Task Bar", None, "window.panel.contextualTaskBar"),
+    (&["Window"], "Nakama Dock", None, "window.panel.nakamaDock"),
 ];

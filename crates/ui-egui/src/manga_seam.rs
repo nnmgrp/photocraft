@@ -72,6 +72,7 @@ mod native {
     use photocraft_manga_ui::comic_screentone_gizmo::{self, GizmoView, PreviewInput};
     use photocraft_manga_ui::comic_screentone_panel::{self, ScreentoneTargetInfo, ScreentoneUi, SfxScreentoneBanner};
     use photocraft_manga_ui::layer_search::{self, SearchActivation, SearchDoc};
+    use photocraft_manga_ui::manga_rooms::{self, MangaRoom, MangaRoomLayout, MangaRoomPanels, MangaRoomState};
     use photocraft_manga_ui::nakama_dock::{self, NakamaAction, NakamaActiveTool, NakamaDockConfig, NakamaDockMode, NakamaView};
     use photocraft_manga_ui::snow_clean;
     use photocraft_manga_ui::snow_fx_scrub::{self, FxDragTarget, FxHudState};
@@ -96,6 +97,17 @@ mod native {
 
     use super::{SaiCurveParams, ScrubOutcome, SfxCreateDrag};
 
+    /// The desktop layout (legacy panels and craft-ui docking) saved before a preset room.
+    #[derive(Clone)]
+    pub struct RoomHostSnapshot {
+        panels: Panels,
+        dock: crate::dock::DockLayout,
+        dock_tabs: crate::state::DockTabs,
+        docking: Option<Value>,
+        docking_returns: Value,
+        docking_collapsed: Vec<String>,
+    }
+
     /// Suitcase manga state held on [`PhotocraftApp`].
     #[derive(Default)]
     pub struct MangaSeamState {
@@ -106,6 +118,10 @@ mod native {
         pub typesetter_paste_on_click_was_enabled: bool,
         /// The Nakama Dock config has been read from `prefs.panel_layout` once this session.
         pub nakama_dock_loaded: bool,
+        /// The Manga Rooms state has been read from `prefs.panel_layout` once this session.
+        pub manga_rooms_loaded: bool,
+        /// The layout saved on the first preset-room entry (`None` while `Free`).
+        pub room_snapshot: Option<RoomHostSnapshot>,
         /// Active `Tool::Sfx` drag-to-create box (document coordinates).
         pub sfx_create_drag: Option<SfxCreateDrag>,
         /// Isolated Gentonik (Screentone) panel state used ONLY when live-editing an SFX layer's
@@ -2198,6 +2214,7 @@ mod native {
     pub fn frame_overlays(app: &mut PhotocraftApp, ctx: &egui::Context) {
         sync_tokens(app, ctx);
         ensure_nakama_dock_loaded(app);
+        ensure_manga_rooms_loaded(app);
         typesetter_requests(app, ctx);
         draw_typesetter_aux_windows(app, ctx);
         show_nakama_dock(app, ctx);
@@ -2353,7 +2370,7 @@ mod native {
     /// standalone capsule.
     fn capsule_is_embedded_in_island(app: &PhotocraftApp) -> bool {
         let dock = app.manga.ui.nakama_dock.clone();
-        dock.visible && dock.mode == NakamaDockMode::FloatingJoinedIsland
+        dock.visible && !dock.collapsed && dock.mode == NakamaDockMode::FloatingJoinedIsland
     }
 
     fn ensure_nakama_dock_loaded(app: &mut PhotocraftApp) {
@@ -2376,6 +2393,177 @@ mod native {
             }
             prefs.panel_layout[nakama_dock::CONFIG_KEY] = value;
         });
+    }
+
+    fn ensure_manga_rooms_loaded(app: &mut PhotocraftApp) {
+        if app.manga.manga_rooms_loaded {
+            return;
+        }
+        if let Some(value) = app.session.prefs().panel_layout.get(manga_rooms::ROOM_KEY).cloned()
+            && let Ok(mut state) = serde_json::from_value::<MangaRoomState>(value)
+        {
+            // The snapshot is session-only: a preset restored from preferences cannot restore a
+            // layout it never captured, so it starts from Free with the layout untouched.
+            if state.active.is_preset() && state.saved_before_room.is_none() {
+                state.active = MangaRoom::Free;
+            }
+            app.manga.ui.manga_room = state;
+        }
+        app.manga.manga_rooms_loaded = true;
+    }
+
+    fn save_manga_room(app: &mut PhotocraftApp) {
+        let Ok(value) = serde_json::to_value(&app.manga.ui.manga_room) else { return };
+        app.session.edit_prefs(|prefs| {
+            if !prefs.panel_layout.is_object() {
+                prefs.panel_layout = json!({});
+            }
+            prefs.panel_layout[manga_rooms::ROOM_KEY] = value;
+        });
+    }
+
+    fn room_layout_of(app: &PhotocraftApp) -> MangaRoomLayout {
+        let p = &app.ui.panels;
+        MangaRoomLayout {
+            panels: MangaRoomPanels {
+                layers: p.layers,
+                color: p.color,
+                properties: p.properties,
+                character: p.character,
+                navigator: p.navigator,
+                history: p.history,
+                manga: p.manga,
+                brushes: p.brushes,
+            },
+            manga_tab: MANGA_PANELS.get(app.ui.dock_tabs.manga).map(|panel| panel.0.to_owned()),
+        }
+    }
+
+    fn capture_room_snapshot(app: &PhotocraftApp) -> RoomHostSnapshot {
+        RoomHostSnapshot {
+            panels: app.ui.panels.clone(),
+            dock: app.ui.dock.clone(),
+            dock_tabs: app.ui.dock_tabs,
+            docking: app.ui.docking.as_ref().and_then(|workspace| serde_json::to_value(workspace).ok()),
+            docking_returns: serde_json::to_value(&app.ui.docking_returns).unwrap_or(Value::Null),
+            docking_collapsed: app.ui.docking_collapsed.clone(),
+        }
+    }
+
+    fn group_panel_ids(group: Group, pro: bool) -> Vec<String> {
+        group.tabs(pro).iter().filter_map(|label| crate::panels::panel_docking::normalize(label)).map(str::to_owned).collect()
+    }
+
+    fn set_docking_group(app: &mut PhotocraftApp, group: Group, wanted: bool, pro: bool) {
+        let members = group_panel_ids(group, pro);
+        let Some(first) = members.first() else { return };
+        let shown = app.ui.docking.as_ref().is_some_and(|workspace| members.iter().any(|id| workspace.layout.contains(id)));
+        if wanted && !shown {
+            let _ = app.run("window.panel.activate", json!({ "panel": first }));
+        } else if !wanted && shown {
+            let _ = app.run("window.panel.group", json!({ "panel": first, "operation": "close" }));
+        }
+    }
+
+    fn apply_room_docking(app: &mut PhotocraftApp, target: &MangaRoomLayout) {
+        let pro = app.ui.theme.is_pro();
+        for (group, wanted) in [
+            (Group::Color, target.panels.color),
+            (Group::Properties, target.panels.properties),
+            (Group::Character, target.panels.character),
+            (Group::Navigator, target.panels.navigator),
+            (Group::History, target.panels.history),
+            (Group::Brushes, target.panels.brushes),
+        ] {
+            set_docking_group(app, group, wanted, pro);
+        }
+        // Layers stays visible in every room.
+        set_docking_group(app, Group::Layers, true, pro);
+        if target.panels.manga {
+            let tab = target.manga_tab.as_deref().unwrap_or("balloon");
+            let id = if crate::panels::panel_docking::normalize(tab).is_some() { tab } else { "balloon" };
+            let _ = app.run("window.panel.activate", json!({ "panel": id }));
+        } else {
+            set_docking_group(app, Group::Manga, false, pro);
+        }
+        crate::panels::panel_docking::sync_visibility(app);
+    }
+
+    fn apply_room_legacy(app: &mut PhotocraftApp, target: &MangaRoomLayout) {
+        let panels = &mut app.ui.panels;
+        panels.layers = true;
+        panels.color = target.panels.color;
+        panels.properties = target.panels.properties;
+        panels.character = target.panels.character;
+        panels.navigator = target.panels.navigator;
+        panels.history = target.panels.history;
+        panels.manga = target.panels.manga;
+        panels.brushes = target.panels.brushes;
+        if target.panels.manga
+            && let Some(id) = target.manga_tab.as_deref()
+            && let Some(index) = manga_tab_index(id).or_else(|| manga_tab_index("balloon"))
+        {
+            app.ui.panels.manga = true;
+            app.ui.dock_tabs.manga = index;
+            crate::dock::reveal(app, Group::Manga);
+        }
+    }
+
+    fn restore_room_snapshot(app: &mut PhotocraftApp, snapshot: RoomHostSnapshot) {
+        app.ui.panels = snapshot.panels;
+        app.ui.dock = snapshot.dock;
+        app.ui.dock_tabs = snapshot.dock_tabs;
+        if app.ui.docking.is_some() {
+            app.ui.docking = snapshot.docking.and_then(|value| serde_json::from_value(value).ok());
+            app.ui.docking_returns = serde_json::from_value(snapshot.docking_returns).unwrap_or_default();
+            app.ui.docking_collapsed = snapshot.docking_collapsed;
+            crate::panels::panel_docking::sync_visibility(app);
+        }
+    }
+
+    /// Switches the active Manga Room: the presets keep the first user snapshot and `Free`
+    /// restores it, in both the legacy panel dock and craft-ui's docking.
+    fn apply_manga_room(app: &mut PhotocraftApp, room: MangaRoom) {
+        if app.manga.ui.manga_room.active == room {
+            return;
+        }
+        let current = room_layout_of(app);
+        if room.is_preset() && app.manga.ui.manga_room.saved_before_room.is_none() {
+            app.manga.room_snapshot = Some(capture_room_snapshot(app));
+        }
+        let target = app.manga.ui.manga_room.switch(room, &current);
+        if app.ui.docking.is_some() {
+            if room == MangaRoom::Free {
+                if let Some(snapshot) = app.manga.room_snapshot.take() {
+                    restore_room_snapshot(app, snapshot);
+                }
+            } else {
+                apply_room_docking(app, &target);
+            }
+        } else {
+            apply_room_legacy(app, &target);
+            if room == MangaRoom::Free {
+                if let Some(snapshot) = app.manga.room_snapshot.take() {
+                    restore_room_snapshot(app, snapshot);
+                }
+            }
+        }
+        save_manga_room(app);
+    }
+
+    /// `Window в†’ Nakama Dock`: flip the dock's visibility (and unfold it when it comes back).
+    pub(crate) fn nakama_dock_visible(app: &PhotocraftApp) -> bool {
+        app.manga.ui.nakama_dock.visible
+    }
+
+    pub(crate) fn toggle_nakama_dock(app: &mut PhotocraftApp) {
+        ensure_nakama_dock_loaded(app);
+        let dock = &mut app.manga.ui.nakama_dock;
+        dock.visible = !dock.visible;
+        if dock.visible {
+            dock.collapsed = false;
+        }
+        save_nakama_dock(app);
     }
 
     fn nakama_active_tool(app: &PhotocraftApp) -> NakamaActiveTool {
@@ -2411,7 +2599,11 @@ mod native {
                 }
             }
             NakamaAction::SelectKakeami => {
+                // The `Kak` chip highlights only with the Screentone tool active: switch the tool
+                // and open the Kakeami tab in one action.
                 app.manga.ui.kakeami_ui.active_tab = ToneDockTab::Kakeami;
+                app.ui.tool = Tool::Screentone;
+                app.ui.remember_group_tool(Tool::Screentone);
                 let _ = app.run("window.panel.activate", json!({ "panel": "screentone" }));
             }
             NakamaAction::SelectLinework => {
@@ -2427,6 +2619,7 @@ mod native {
                     app.ui.remember_group_tool(Tool::Sfx);
                 }
             }
+            NakamaAction::SelectRoom(room) => apply_manga_room(app, room),
             NakamaAction::SetBlack => {
                 let _ = app.run("tools.setColors", json!({ "foreground": [0.0, 0.0, 0.0, 1.0] }));
                 app.ui.tool_options.brush_clear = false;
@@ -2481,7 +2674,6 @@ mod native {
         if canvas_rect.width() <= 320.0 || canvas_rect.height() <= 240.0 {
             return;
         }
-        let Some(frame) = build_capsule_frame(app) else { return };
         let is_stroke_active = app.live_stroke.is_some()
             || app.press_stroke
             || app.drag.is_some()
@@ -2489,6 +2681,13 @@ mod native {
             || app.manga.ui.sfx_gizmo.has_active_drag()
             || app.manga.ui.screentone_gizmo.has_active_drag()
             || app.manga.ui.balloon_gizmo.drag.is_some();
+        // Only the joined island needs the capsule context; every other placement stays cheap.
+        let embed_candidate = dock.mode == NakamaDockMode::FloatingJoinedIsland
+            && !dock.collapsed
+            && app.session.seam_flags().canvas_capsule
+            && app.ui.panels.canvas_capsule;
+        let frame = if embed_candidate { build_capsule_frame(app) } else { None };
+        let embed = frame.as_ref().is_some_and(|frame| comic_canvas_capsule::has_active_context(&frame.view()));
         let view = NakamaView {
             canvas_rect,
             is_stroke_active,
@@ -2499,24 +2698,27 @@ mod native {
                 Tool::Pencil => app.ui.tool_options.pencil_clear,
                 _ => false,
             },
+            active_room: app.manga.ui.manga_room.active,
         };
-        let embed = dock.mode == NakamaDockMode::FloatingJoinedIsland
-            && app.session.seam_flags().canvas_capsule
-            && app.ui.panels.canvas_capsule
-            && comic_canvas_capsule::has_active_context(&frame.view());
+        let previous_mode = dock.mode;
         let mut config = std::mem::take(&mut app.manga.ui.nakama_dock);
         let mut capsule_state = std::mem::take(&mut app.manga.ui.canvas_capsule);
         let mut tone = app.manga.ui.screentone_ui.clone();
-        let out = if embed {
-            let capsule_view = frame.view();
-            let mut cb = AppCapsuleCallbacks { app };
-            let mut render =
-                |ui: &mut egui::Ui| comic_canvas_capsule::show_embedded(ui, &mut capsule_state, &mut tone, &capsule_view, &mut cb);
-            let capsule: Option<&mut dyn FnMut(&mut egui::Ui) -> comic_canvas_capsule::CapsuleOutput> = Some(&mut render);
-            nakama_dock::show(ctx, &mut config, &view, capsule)
-        } else {
-            nakama_dock::show(ctx, &mut config, &view, None)
+        let out = match frame.as_ref().filter(|_| embed) {
+            Some(frame) => {
+                let capsule_view = frame.view();
+                let mut cb = AppCapsuleCallbacks { app };
+                let mut render =
+                    |ui: &mut egui::Ui| comic_canvas_capsule::show_embedded(ui, &mut capsule_state, &mut tone, &capsule_view, &mut cb);
+                let capsule: Option<&mut dyn FnMut(&mut egui::Ui) -> comic_canvas_capsule::CapsuleOutput> = Some(&mut render);
+                nakama_dock::show(ctx, &mut config, &view, capsule)
+            }
+            None => nakama_dock::show(ctx, &mut config, &view, None),
         };
+        if config.visible && config.mode == NakamaDockMode::FloatingJoinedIsland && previous_mode != config.mode {
+            // Picking the joined island must actually show two floors: enable the capsule floor.
+            app.ui.panels.canvas_capsule = true;
+        }
         app.manga.ui.nakama_dock = config;
         app.manga.ui.canvas_capsule = capsule_state;
         app.manga.ui.screentone_ui = tone;
@@ -5482,6 +5684,100 @@ mod native {
                 .build_ui_state(|ui, app: &mut PhotocraftApp| show_nakama_dock(app, ui.ctx()), app);
             h.run_steps(4);
             assert!(h.query_by_label("Text fit:").is_some(), "the balloon capsule context is rendered inside the island");
+        }
+
+        #[test]
+        fn window_menu_toggles_the_nakama_dock_and_unfolds_it() {
+            let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), Services::default());
+            app.background_jobs = false;
+            app.manga.ui.nakama_dock.visible = true;
+            app.manga.ui.nakama_dock.collapsed = true;
+            assert!(nakama_dock_visible(&app));
+
+            let item = crate::menus::menu_items(&app)
+                .into_iter()
+                .find(|item| item.id == "window.panel.nakamaDock")
+                .expect("Window > Nakama Dock must be listed");
+            assert!(item.enabled, "the toggle is always available");
+            assert_eq!(item.checked, Some(true), "the checkmark follows the dock");
+
+            let ctx = egui::Context::default();
+            crate::menus::invoke(&mut app, &ctx, "window.panel.nakamaDock", json!({})).unwrap();
+            assert!(!nakama_dock_visible(&app));
+            let item = crate::menus::menu_items(&app).into_iter().find(|item| item.id == "window.panel.nakamaDock").unwrap();
+            assert_eq!(item.checked, Some(false));
+
+            crate::menus::invoke(&mut app, &ctx, "window.panel.nakamaDock", json!({})).unwrap();
+            assert!(nakama_dock_visible(&app));
+            assert!(!app.manga.ui.nakama_dock.collapsed, "showing the dock again unfolds it");
+        }
+
+        #[test]
+        fn select_kakeami_switches_the_tool_so_the_chip_highlights() {
+            let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), Services::default());
+            app.background_jobs = false;
+            app.run("file.new", json!({ "width": 64, "height": 64 })).unwrap();
+            app.ui.tool = Tool::Balloon;
+            app.manga.ui.kakeami_ui.active_tab = ToneDockTab::Screentones;
+
+            apply_nakama_action(&mut app, NakamaAction::SelectKakeami);
+
+            assert_eq!(app.ui.tool, Tool::Screentone);
+            assert_eq!(app.manga.ui.kakeami_ui.active_tab, ToneDockTab::Kakeami);
+            assert_eq!(nakama_active_tool(&app), NakamaActiveTool::Kakeami);
+        }
+
+        #[test]
+        fn collapsed_island_leaves_the_standalone_capsule_alone() {
+            let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), Services::default());
+            app.manga.ui.nakama_dock.visible = true;
+            app.manga.ui.nakama_dock.mode = NakamaDockMode::FloatingJoinedIsland;
+            app.manga.ui.nakama_dock.collapsed = false;
+            assert!(capsule_is_embedded_in_island(&app));
+
+            app.manga.ui.nakama_dock.collapsed = true;
+            assert!(!capsule_is_embedded_in_island(&app), "the folded tab must not mute the standalone capsule");
+        }
+
+        #[test]
+        fn manga_rooms_keep_layers_and_free_restores_the_user_layout() {
+            let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), Services::default());
+            app.background_jobs = false;
+            app.run("file.new", json!({ "width": 320, "height": 240 })).unwrap();
+            let panels = &mut app.ui.panels;
+            panels.layers = true;
+            panels.color = true;
+            panels.properties = true;
+            panels.navigator = true;
+            panels.history = true;
+            panels.manga = true;
+            panels.brushes = true;
+            app.ui.dock_tabs.manga = 0;
+            let original = room_layout_of(&app);
+
+            apply_manga_room(&mut app, MangaRoom::Clean);
+            assert_eq!(app.manga.ui.manga_room.active, MangaRoom::Clean);
+            assert!(app.ui.panels.layers, "Clean must keep Layers");
+            assert!(!app.ui.panels.color && !app.ui.panels.manga);
+            assert_eq!(app.manga.ui.manga_room.saved_before_room.as_ref(), Some(&original));
+
+            apply_manga_room(&mut app, MangaRoom::Typeset);
+            assert_eq!(app.manga.ui.manga_room.saved_before_room.as_ref(), Some(&original), "a preset switch keeps the first snapshot");
+            assert!(app.ui.panels.layers && app.ui.panels.manga);
+            assert_eq!(app.ui.dock_tabs.manga, manga_tab_index("typesetter").unwrap());
+
+            apply_manga_room(&mut app, MangaRoom::SfxAndTones);
+            assert!(app.ui.panels.layers);
+            assert_eq!(app.ui.dock_tabs.manga, manga_tab_index("sfx").unwrap());
+
+            apply_manga_room(&mut app, MangaRoom::PrintPrep);
+            assert!(app.ui.panels.layers);
+            assert_eq!(app.ui.dock_tabs.manga, manga_tab_index("pages").unwrap());
+
+            apply_manga_room(&mut app, MangaRoom::Free);
+            assert_eq!(app.manga.ui.manga_room.active, MangaRoom::Free);
+            assert_eq!(room_layout_of(&app), original, "Free restores the user's layout");
+            assert!(app.manga.ui.manga_room.saved_before_room.is_none());
         }
     }
 }

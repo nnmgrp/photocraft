@@ -11,6 +11,7 @@ pub(crate) fn panel_alias(id: &str) -> Option<&'static str> {
         "tools" => "window.toggle.toolbar",
         "options" => "window.toggle.options",
         "contextualTaskBar" => "window.toggle.contextualTaskBar",
+        "nakamaDock" => "window.toggle.nakamaDock",
         "brushSettings" => "window.toggle.brushSettings",
         "brushes" => "window.toggle.brushes",
         "manga" => "window.toggle.manga",
@@ -903,6 +904,10 @@ fn toggle_panel(app: &mut PhotocraftApp, id: &str) -> Result<Value, String> {
     // A shown but collapsed dock group is expanded rather than hidden (#129).
     if let Some(group) = crate::dock::Group::from_key(key).filter(|group| group.shown(&app.ui.panels) && app.ui.dock.is_collapsed(*group)) {
         crate::dock::reveal(app, group);
+        return Ok(Value::Null);
+    }
+    if key == "nakamaDock" {
+        crate::manga_seam::toggle_nakama_dock(app);
         return Ok(Value::Null);
     }
     let panels = &mut app.ui.panels;

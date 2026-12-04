@@ -1,17 +1,19 @@
 //! 仲間 (Nakama) Dock: the manga tool/color bar with a joined Canvas Capsule floor.
 //!
-//! Phase 2A has no Manga Rooms: only the five live tool buttons, the three colour tiles and the
-//! dock's own settings. Four placements are available: a macOS-style bar pinned to the bottom of
-//! the canvas, a floating two-floor island that can host the Canvas Capsule, a docked toolbar and a
-//! two-column locker. Everything is plain `egui` + `manga-ui` state: the host decides the Canvas
-//! Capsule context and dispatches the returned [`NakamaAction`]s.
+//! The dock carries the five live tool buttons, the three colour tiles and the Manga Rooms
+//! chips, plus its own settings. Four placements are available: a macOS-style bar pinned to the
+//! bottom of the canvas, a floating two-floor island that can host the Canvas Capsule, a docked
+//! toolbar and a two-column locker. Everything is plain `egui` + `manga-ui` state: the host
+//! decides the Canvas Capsule context, the active room and dispatches the returned
+//! [`NakamaAction`]s.
 
 use egui::{Area, Button, Color32, Context, CursorIcon, Frame, Id, Margin, Order, Pos2, Rect, RichText, Sense, Slider, Stroke, Ui, pos2, vec2};
 use serde::{Deserialize, Serialize};
 
 use crate::comic_canvas_capsule::CapsuleOutput;
+use crate::manga_rooms::MangaRoom;
 
-/// `panel_layout` key the host persists [`NakamaDockConfig`] under (Phase 2A).
+/// `panel_layout` key the host persists [`NakamaDockConfig`] under.
 pub const CONFIG_KEY: &str = "nakamaDock";
 
 /// Where the dock lives on the canvas.
@@ -29,13 +31,28 @@ pub enum NakamaDockMode {
     FloatingLocker,
 }
 
-/// Reorderable dock sections. `Rooms` arrives in Phase 2B, not here.
+/// Reorderable dock sections.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum NakamaDockSection {
     #[default]
     Tools,
     Colors,
+    Rooms,
+}
+
+impl NakamaDockSection {
+    /// Canonical order, used to fill a section list that lost an entry.
+    pub const ALL: [NakamaDockSection; 3] = [NakamaDockSection::Tools, NakamaDockSection::Colors, NakamaDockSection::Rooms];
+
+    /// Localised section name for the settings menu.
+    pub fn label(self) -> &'static str {
+        match self {
+            NakamaDockSection::Tools => tl!("Tools"),
+            NakamaDockSection::Colors => tl!("Colors"),
+            NakamaDockSection::Rooms => tl!("Rooms"),
+        }
+    }
 }
 
 /// Horizontal alignment of the macOS-style bar inside the canvas.
@@ -54,16 +71,37 @@ pub enum MacOsAlign {
 pub struct NakamaDockConfig {
     pub visible: bool,
     pub mode: NakamaDockMode,
-    pub section_order: [NakamaDockSection; 2],
+    /// Stage 2A saved two entries (`["tools", "colors"]`); the list is completed on load.
+    #[serde(default = "default_section_order", deserialize_with = "lenient_sections")]
+    pub section_order: Vec<NakamaDockSection>,
     pub macos_align: MacOsAlign,
     /// Folded into the small `仲間 ▲` tab.
     pub collapsed: bool,
     pub idle_opacity: f32,
     pub dim_during_stroke: bool,
+    /// The Rooms chips can be hidden for an even smaller dock; the room itself keeps applying.
+    pub show_rooms: bool,
     /// Normalised `0..=1` position of the joined island inside the canvas.
     pub floating_rel_pos: [f32; 2],
     /// Normalised `0..=1` position of the floating locker inside the canvas.
     pub locker_rel_pos: [f32; 2],
+}
+
+fn default_section_order() -> Vec<NakamaDockSection> {
+    NakamaDockSection::ALL.to_vec()
+}
+
+/// Read a section list leniently: Stage 2A's two-entry array, an empty array, duplicates and
+/// unknown names must not fail the whole config. Missing entries are appended by
+/// [`NakamaDockConfig::sanitized`].
+fn lenient_sections<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<NakamaDockSection>, D::Error> {
+    let value = serde_json::Value::deserialize(d)?;
+    Ok(value
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| serde_json::from_value::<NakamaDockSection>(entry.clone()).ok())
+        .collect())
 }
 
 impl Default for NakamaDockConfig {
@@ -71,11 +109,12 @@ impl Default for NakamaDockConfig {
         Self {
             visible: true,
             mode: NakamaDockMode::PinnedMacOs,
-            section_order: [NakamaDockSection::Tools, NakamaDockSection::Colors],
+            section_order: default_section_order(),
             macos_align: MacOsAlign::Center,
             collapsed: false,
             idle_opacity: 0.72,
             dim_during_stroke: true,
+            show_rooms: true,
             floating_rel_pos: [0.5, 0.85],
             locker_rel_pos: [0.04, 0.25],
         }
@@ -83,7 +122,8 @@ impl Default for NakamaDockConfig {
 }
 
 impl NakamaDockConfig {
-    /// Clamp values that older or hand-edited preference files may carry.
+    /// Clamp values that older or hand-edited preference files may carry and complete the
+    /// section list (all three sections once, in the user's order).
     pub fn sanitized(mut self) -> Self {
         self.idle_opacity = if self.idle_opacity.is_finite() { self.idle_opacity.clamp(0.25, 1.0) } else { 0.72 };
         for pos in [&mut self.floating_rel_pos, &mut self.locker_rel_pos] {
@@ -91,6 +131,18 @@ impl NakamaDockConfig {
                 *value = if value.is_finite() { value.clamp(0.0, 1.0) } else { 0.5 };
             }
         }
+        let mut order: Vec<NakamaDockSection> = Vec::with_capacity(NakamaDockSection::ALL.len());
+        for section in self.section_order.drain(..) {
+            if !order.contains(&section) {
+                order.push(section);
+            }
+        }
+        for section in NakamaDockSection::ALL {
+            if !order.contains(&section) {
+                order.push(section);
+            }
+        }
+        self.section_order = order;
         self
     }
 }
@@ -119,6 +171,8 @@ pub struct NakamaView {
     pub foreground: [f32; 4],
     /// Clear mode of the active Brush/Pencil.
     pub clear_active: bool,
+    /// The active Manga Room, highlighted in the Rooms chips.
+    pub active_room: MangaRoom,
 }
 
 /// Deferred actions the host performs after drawing the dock.
@@ -132,6 +186,7 @@ pub enum NakamaAction {
     SetBlack,
     SetWhite,
     ToggleClear,
+    SelectRoom(MangaRoom),
     ResetPosition,
     ConfigChanged,
 }
@@ -151,6 +206,7 @@ pub struct NakamaDockOutput {
 
 const BUTTON: f32 = 28.0;
 const TILE: f32 = 22.0;
+const CHIP: f32 = 46.0;
 const EDGE: f32 = 8.0;
 
 /// Transparency of the floating dock for this frame: dimmed while a stroke is in progress.
@@ -172,9 +228,18 @@ pub fn clamp_position(canvas: Rect, dock_size: egui::Vec2, rel: [f32; 2]) -> Pos
     pos2(min.x + t.x * (max.x - min.x), min.y + t.y * (max.y - min.y))
 }
 
-/// Swap the two section chips (the settings menu's `Colors → Tools` entry).
-pub fn swap_sections(config: &mut NakamaDockConfig) {
-    config.section_order.swap(0, 1);
+/// Moves one section chip `delta` places in the settings menu.
+pub fn move_section(config: &mut NakamaDockConfig, index: usize, delta: isize) -> bool {
+    let len = config.section_order.len();
+    if index >= len {
+        return false;
+    }
+    let target = (index as isize + delta).clamp(0, len.saturating_sub(1) as isize) as usize;
+    if target == index {
+        return false;
+    }
+    config.section_order.swap(index, target);
+    true
 }
 
 fn dimmed(config: &NakamaDockConfig, view: &NakamaView) -> bool {
@@ -211,6 +276,13 @@ fn pinned_position(canvas: Rect, size: egui::Vec2, align: MacOsAlign) -> Pos2 {
     };
     let max_x = (canvas.max.x - size.x - EDGE).max(canvas.min.x + EDGE);
     pos2(x.clamp(canvas.min.x + EDGE, max_x), (canvas.max.y - size.y - 18.0).max(canvas.min.y + EDGE))
+}
+
+/// The dock's size last frame, so positions and the drag grip use the real card, not a guess.
+fn area_size(ctx: &Context, id: Id, fallback: egui::Vec2) -> egui::Vec2 {
+    ctx.memory(|m| m.area_rect(id))
+        .filter(|rect| rect.size().x > 1.0 && rect.size().y > 1.0)
+        .map_or(fallback, |rect| rect.size())
 }
 
 fn action_button(ui: &mut Ui, label: &str, tip: &str, active: bool, action: NakamaAction, out: &mut NakamaDockOutput) {
@@ -266,9 +338,44 @@ fn show_colors(ui: &mut Ui, view: &NakamaView, out: &mut NakamaDockOutput) {
     );
 }
 
-fn settings_menu(ui: &mut Ui, config: &mut NakamaDockConfig) -> bool {
+fn show_rooms(ui: &mut Ui, view: &NakamaView, out: &mut NakamaDockOutput) {
+    ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+    for (room, label, tip) in [
+        (MangaRoom::Free, "Free", tl!("Free room")),
+        (MangaRoom::Clean, "Clean", tl!("Clean room")),
+        (MangaRoom::Typeset, "Typeset", tl!("Typesetting room")),
+        (MangaRoom::SfxAndTones, "Sfx", tl!("SFX and tones room")),
+        (MangaRoom::PrintPrep, "Prep", tl!("Print preparation room")),
+    ] {
+        let mut button = Button::new(RichText::new(label).small());
+        if view.active_room == room {
+            button = button.fill(ui.visuals().selection.bg_fill);
+        }
+        let response = ui.add_sized([CHIP, BUTTON], button).on_hover_text(tip);
+        #[cfg(test)]
+        out.hit_targets.push((response.rect, NakamaAction::SelectRoom(room)));
+        if response.clicked() {
+            out.actions.push(NakamaAction::SelectRoom(room));
+        }
+    }
+}
+
+fn show_section(ui: &mut Ui, section: NakamaDockSection, view: &NakamaView, out: &mut NakamaDockOutput) {
+    match section {
+        NakamaDockSection::Tools => show_tools(ui, view, out),
+        NakamaDockSection::Colors => show_colors(ui, view, out),
+        NakamaDockSection::Rooms => show_rooms(ui, view, out),
+    }
+}
+
+/// Sections in the user's order, with Rooms dropped while the chips are hidden.
+fn visible_sections(config: &NakamaDockConfig) -> Vec<NakamaDockSection> {
+    config.section_order.iter().copied().filter(|section| config.show_rooms || *section != NakamaDockSection::Rooms).collect()
+}
+
+fn settings_menu(ui: &mut Ui, config: &mut NakamaDockConfig, active_room: MangaRoom, actions: &mut Vec<NakamaAction>) -> bool {
     let mut changed = false;
-    ui.set_min_width(230.0);
+    ui.set_min_width(240.0);
     ui.label(RichText::new(tl!("Nakama Dock")).strong());
     for (mode, label) in [
         (NakamaDockMode::PinnedMacOs, tl!("Pinned (macOS)")),
@@ -280,14 +387,21 @@ fn settings_menu(ui: &mut Ui, config: &mut NakamaDockConfig) -> bool {
     }
     ui.separator();
     ui.label(RichText::new(tl!("Sections")).small());
-    let colors_first = config.section_order[0] == NakamaDockSection::Colors;
-    if ui.selectable_label(!colors_first, tl!("Tools → Colors")).clicked() && colors_first {
-        swap_sections(config);
-        changed = true;
-    }
-    if ui.selectable_label(colors_first, tl!("Colors → Tools")).clicked() && !colors_first {
-        swap_sections(config);
-        changed = true;
+    for index in 0..config.section_order.len() {
+        let section = config.section_order[index];
+        ui.horizontal(|ui| {
+            ui.label(section.label());
+            if ui.add_enabled(index > 0, Button::new("↑").small()).on_hover_text(tl!("Move section up")).clicked() {
+                changed |= move_section(config, index, -1);
+            }
+            if ui
+                .add_enabled(index + 1 < config.section_order.len(), Button::new("↓").small())
+                .on_hover_text(tl!("Move section down"))
+                .clicked()
+            {
+                changed |= move_section(config, index, 1);
+            }
+        });
     }
     if config.mode == NakamaDockMode::PinnedMacOs {
         ui.separator();
@@ -299,9 +413,19 @@ fn settings_menu(ui: &mut Ui, config: &mut NakamaDockConfig) -> bool {
     ui.separator();
     changed |= ui.add(Slider::new(&mut config.idle_opacity, 0.25..=1.0).text(tl!("Idle opacity"))).changed();
     changed |= ui.checkbox(&mut config.dim_during_stroke, tl!("Dim while drawing")).changed();
+    let rooms_were_shown = config.show_rooms;
+    changed |= ui.checkbox(&mut config.show_rooms, tl!("Show rooms")).changed();
+    if rooms_were_shown && !config.show_rooms && active_room != MangaRoom::Free {
+        // Returning to Free restores the manual layout instead of locking the user in a preset.
+        actions.push(NakamaAction::SelectRoom(MangaRoom::Free));
+    }
     ui.separator();
     if ui.button(tl!("Collapse to tab")).clicked() {
         config.collapsed = true;
+        changed = true;
+    }
+    if ui.button(tl!("Hide")).clicked() {
+        config.visible = false;
         changed = true;
     }
     if ui.button(tl!("Reset position")).clicked() {
@@ -317,16 +441,16 @@ pub fn show_inline(ui: &mut Ui, config: &mut NakamaDockConfig, view: &NakamaView
     let mut out = NakamaDockOutput::default();
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
-        for section in config.section_order {
-            match section {
-                NakamaDockSection::Tools => show_tools(ui, view, &mut out),
-                NakamaDockSection::Colors => show_colors(ui, view, &mut out),
+        for (index, section) in visible_sections(config).into_iter().enumerate() {
+            if index > 0 {
+                ui.separator();
             }
-            ui.separator();
+            show_section(ui, section, view, &mut out);
         }
+        ui.separator();
         let mut menu_changed = false;
         ui.menu_button("⚙", |ui| {
-            menu_changed = settings_menu(ui, config);
+            menu_changed = settings_menu(ui, config, view.active_room, &mut out.actions);
         });
         out.config_changed |= menu_changed;
     });
@@ -356,14 +480,15 @@ fn drag_grip(ui: &mut Ui, rel: &mut [f32; 2], canvas: Rect, dock_size: egui::Vec
 
 fn show_collapsed(ctx: &Context, config: &mut NakamaDockConfig, view: &NakamaView) -> NakamaDockOutput {
     let mut out = NakamaDockOutput::default();
-    let size = vec2(74.0, 26.0);
+    let id = Id::unique("nakama_dock_collapsed");
+    let size = area_size(ctx, id, vec2(74.0, 26.0));
     let pos = match config.mode {
         NakamaDockMode::PinnedMacOs => pinned_position(view.canvas_rect, size, config.macos_align),
         NakamaDockMode::FloatingLocker => clamp_position(view.canvas_rect, size, config.locker_rel_pos),
         _ => clamp_position(view.canvas_rect, size, config.floating_rel_pos),
     };
     let dim = dimmed(config, view);
-    Area::new(Id::unique("nakama_dock_collapsed"))
+    Area::new(id)
         .order(Order::Middle)
         .fixed_pos(pos)
         .interactable(!dim)
@@ -399,9 +524,10 @@ pub fn show(
     let opacity = dock_opacity(config, view);
     match config.mode {
         NakamaDockMode::PinnedMacOs => {
-            let size = vec2(352.0, 52.0);
+            let id = Id::unique("nakama_dock_pinned");
+            let size = area_size(ctx, id, vec2(460.0, 52.0));
             let pos = pinned_position(view.canvas_rect, size, config.macos_align);
-            Area::new(Id::unique("nakama_dock_pinned"))
+            Area::new(id)
                 .order(Order::Middle)
                 .fixed_pos(pos)
                 .interactable(!dim)
@@ -411,19 +537,23 @@ pub fn show(
                 });
         }
         NakamaDockMode::DockedToolbar => {
+            let id = Id::unique("nakama_dock_toolbar");
             let pos = view.canvas_rect.min + vec2(EDGE, EDGE);
-            Area::new(Id::unique("nakama_dock_toolbar"))
+            Area::new(id)
                 .order(Order::Middle)
                 .fixed_pos(pos)
                 .interactable(!dim)
                 .show(ctx, |ui| {
+                    // A dense toolbar stays opaque at rest and fades only while drawing.
+                    ui.set_opacity(if dim { 0.20 } else { 1.0 });
                     flat_frame(ui).show(ui, |ui| out = show_inline(ui, config, view));
                 });
         }
         NakamaDockMode::FloatingLocker => {
-            let size = vec2(210.0, 210.0);
+            let id = Id::unique("nakama_dock_locker");
+            let size = area_size(ctx, id, vec2(280.0, 230.0));
             let pos = clamp_position(view.canvas_rect, size, config.locker_rel_pos);
-            Area::new(Id::unique("nakama_dock_locker"))
+            Area::new(id)
                 .order(Order::Middle)
                 .fixed_pos(pos)
                 .interactable(!dim)
@@ -436,24 +566,28 @@ pub fn show(
                             ui.label(RichText::new("仲間").strong());
                         });
                         ui.separator();
-                        ui.horizontal(|ui| {
-                            ui.vertical(|ui| show_tools(ui, view, &mut inner));
-                            ui.separator();
-                            ui.vertical(|ui| show_colors(ui, view, &mut inner));
-                            ui.separator();
-                            let mut menu_changed = false;
-                            ui.menu_button("⚙", |ui| menu_changed = settings_menu(ui, config));
-                            inner.config_changed |= menu_changed;
+                        for (index, section) in visible_sections(config).into_iter().enumerate() {
+                            if index > 0 {
+                                ui.separator();
+                            }
+                            show_section(ui, section, view, &mut inner);
+                        }
+                        ui.separator();
+                        let mut menu_changed = false;
+                        ui.menu_button("⚙", |ui| {
+                            menu_changed = settings_menu(ui, config, view.active_room, &mut inner.actions);
                         });
+                        inner.config_changed |= menu_changed;
                         out = inner;
                     });
                 });
         }
         NakamaDockMode::FloatingJoinedIsland => {
+            let id = Id::unique("nakama_dock_island");
             let has_capsule = capsule.is_some();
-            let size = vec2(430.0, if has_capsule { 136.0 } else { 86.0 });
+            let size = area_size(ctx, id, vec2(460.0, if has_capsule { 136.0 } else { 86.0 }));
             let pos = clamp_position(view.canvas_rect, size, config.floating_rel_pos);
-            Area::new(Id::unique("nakama_dock_island"))
+            Area::new(id)
                 .order(Order::Middle)
                 .fixed_pos(pos)
                 .interactable(!dim)
@@ -497,6 +631,7 @@ mod tests {
             active_tool: NakamaActiveTool::Other,
             foreground: [0.0, 0.0, 0.0, 1.0],
             clear_active: false,
+            active_room: MangaRoom::Free,
         }
     }
 
@@ -504,11 +639,12 @@ mod tests {
     fn config_serde_round_trip_and_empty_default() {
         let mut config = NakamaDockConfig::default();
         config.mode = NakamaDockMode::FloatingJoinedIsland;
-        config.section_order = [NakamaDockSection::Colors, NakamaDockSection::Tools];
+        config.section_order = vec![NakamaDockSection::Colors, NakamaDockSection::Rooms, NakamaDockSection::Tools];
         config.macos_align = MacOsAlign::Right;
         config.collapsed = true;
         config.idle_opacity = 0.5;
         config.dim_during_stroke = false;
+        config.show_rooms = false;
         config.floating_rel_pos = [0.25, 0.75];
         config.locker_rel_pos = [0.1, 0.2];
         let json = serde_json::to_string(&config).unwrap();
@@ -519,9 +655,24 @@ mod tests {
         let default = NakamaDockConfig::default();
         assert_eq!(empty, default);
         assert!(empty.visible);
+        assert!(empty.show_rooms);
         assert_eq!(empty.mode, NakamaDockMode::PinnedMacOs);
-        assert_eq!(empty.section_order, [NakamaDockSection::Tools, NakamaDockSection::Colors]);
+        assert_eq!(empty.section_order, vec![NakamaDockSection::Tools, NakamaDockSection::Colors, NakamaDockSection::Rooms]);
         assert_eq!(empty.idle_opacity, 0.72);
+    }
+
+    #[test]
+    fn stage_2a_section_order_loads_as_three_unique_sections() {
+        let old: NakamaDockConfig = serde_json::from_str(r#"{"sectionOrder":["tools","colors"]}"#).unwrap();
+        let old = old.sanitized();
+        assert_eq!(old.section_order, vec![NakamaDockSection::Tools, NakamaDockSection::Colors, NakamaDockSection::Rooms]);
+
+        let empty = serde_json::from_str::<NakamaDockConfig>(r#"{"sectionOrder":[]}"#).unwrap().sanitized();
+        assert_eq!(empty.section_order, vec![NakamaDockSection::Tools, NakamaDockSection::Colors, NakamaDockSection::Rooms]);
+
+        let duplicates =
+            serde_json::from_str::<NakamaDockConfig>(r#"{"sectionOrder":["rooms","rooms","colors","tools","unknown"]}"#).unwrap().sanitized();
+        assert_eq!(duplicates.section_order, vec![NakamaDockSection::Rooms, NakamaDockSection::Colors, NakamaDockSection::Tools]);
     }
 
     #[test]
@@ -534,13 +685,15 @@ mod tests {
     }
 
     #[test]
-    fn section_order_swaps() {
+    fn sections_move_up_and_down_without_losing_entries() {
         let mut config = NakamaDockConfig::default();
-        assert_eq!(config.section_order, [NakamaDockSection::Tools, NakamaDockSection::Colors]);
-        swap_sections(&mut config);
-        assert_eq!(config.section_order, [NakamaDockSection::Colors, NakamaDockSection::Tools]);
-        swap_sections(&mut config);
-        assert_eq!(config.section_order, [NakamaDockSection::Tools, NakamaDockSection::Colors]);
+        assert!(move_section(&mut config, 2, -1));
+        assert_eq!(config.section_order, vec![NakamaDockSection::Tools, NakamaDockSection::Rooms, NakamaDockSection::Colors]);
+        assert!(move_section(&mut config, 0, 1));
+        assert_eq!(config.section_order, vec![NakamaDockSection::Rooms, NakamaDockSection::Tools, NakamaDockSection::Colors]);
+        assert!(!move_section(&mut config, 0, -1), "the first chip cannot move up");
+        assert!(!move_section(&mut config, 2, 1), "the last chip cannot move down");
+        assert_eq!(config.section_order.len(), 3);
     }
 
     #[test]
@@ -614,17 +767,29 @@ mod tests {
     }
 
     #[test]
-    fn tool_and_color_buttons_emit_the_expected_actions() {
+    fn tool_color_and_room_buttons_emit_the_expected_actions() {
         let ctx = Context::default();
         let mut config = NakamaDockConfig::default();
         let view = view();
         // One frame collects the real button rectangles; each click then starts a fresh context
         // pass so the widget ids and hit areas stay identical.
         let layout = frame(&ctx, &mut config, &view, Vec::new());
-        assert_eq!(layout.hit_targets.len(), 8, "five tools and three colour tiles");
+        assert_eq!(layout.hit_targets.len(), 13, "five tools, three colour tiles and five rooms");
+        assert_eq!(layout.hit_targets.iter().filter(|(_, action)| matches!(action, NakamaAction::SelectRoom(_))).count(), 5);
         for (rect, expected) in layout.hit_targets.clone() {
             let out = click(&ctx, &mut config, &view, rect.center());
             assert!(out.actions.contains(&expected), "{expected:?} not emitted by a click at {:?}: {:?}", rect.center(), out.actions);
         }
+    }
+
+    #[test]
+    fn hiding_rooms_leaves_only_the_tools_and_colours() {
+        let ctx = Context::default();
+        let mut config = NakamaDockConfig::default();
+        config.show_rooms = false;
+        let view = view();
+        let layout = frame(&ctx, &mut config, &view, Vec::new());
+        assert_eq!(layout.hit_targets.len(), 8, "five tools and three colour tiles");
+        assert!(!layout.hit_targets.iter().any(|(_, action)| matches!(action, NakamaAction::SelectRoom(_))));
     }
 }

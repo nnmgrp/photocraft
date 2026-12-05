@@ -477,7 +477,7 @@ fn draw_core_grid(ui: &mut egui::Ui, st: &mut ScreentoneUi, t: Tokens) {
             // hover text so the DragValue alone stays inside the control column.
             let narrow_grid = grid_avail < 280.0;
             let mut lpi = lpi_from_spacing(doc_dpi, st.spec.spacing_x).clamp(5.0, 120.0);
-            let mut response = ui.add(
+            let response = ui.add(
                 egui::DragValue::new(&mut lpi).speed(0.25).range(5.0..=120.0).fixed_decimals(1).suffix(" LPI"),
             );
             if response.changed() {
@@ -488,15 +488,13 @@ fn draw_core_grid(ui: &mut egui::Ui, st: &mut ScreentoneUi, t: Tokens) {
             } else {
                 format!("{doc_dpi:.0} DPI")
             };
+            let _ = response.on_hover_text(&dpi_note);
             if !narrow_grid {
-                response = response.on_hover_text(&dpi_note);
                 ui.label(egui::RichText::new(format!("{doc_dpi:.0} DPI")).small());
                 if doc_dpi < 150.0 {
                     ui.label(egui::RichText::new("⚠").color(egui::Color32::from_rgb(214, 179, 54)))
                         .on_hover_text(tl!("Low canvas DPI: high LPI clamps to the 2 px minimum"));
                 }
-            } else {
-                response = response.on_hover_text(&dpi_note);
             }
             ui.end_row();
 

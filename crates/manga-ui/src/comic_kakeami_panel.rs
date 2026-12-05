@@ -197,11 +197,13 @@ pub struct KakeamiTargetInfo {
 /// ТЗ-2 headless-test hook: rects of the widgets [`panel`] drew in the last frame. Tests clear
 /// it before a frame and assert the widgets stay inside the narrow dock width.
 #[cfg(test)]
-pub(crate) static TEST_WIDGET_RECTS: std::sync::Mutex<Vec<(&'static str, egui::Rect)>> = std::sync::Mutex::new(Vec::new());
+std::thread_local! {
+    pub(crate) static TEST_WIDGET_RECTS: std::cell::RefCell<Vec<(&'static str, egui::Rect)>> = std::cell::RefCell::new(Vec::new());
+}
 
 #[cfg(test)]
 fn capture(name: &'static str, rect: egui::Rect) {
-    TEST_WIDGET_RECTS.lock().unwrap_or_else(|e| e.into_inner()).push((name, rect));
+    TEST_WIDGET_RECTS.with_borrow_mut(|rects| rects.push((name, rect)));
 }
 
 fn row_label(ui: &mut egui::Ui, t: Tokens, text: &str) {
@@ -794,17 +796,11 @@ mod tests {
     }
 
     fn clear_capture() {
-        TEST_WIDGET_RECTS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        TEST_WIDGET_RECTS.with_borrow_mut(|rects| rects.clear());
     }
 
     fn captured(name: &str) -> Vec<egui::Rect> {
-        TEST_WIDGET_RECTS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .filter(|(n, _)| *n == name)
-            .map(|(_, r)| *r)
-            .collect()
+        TEST_WIDGET_RECTS.with_borrow(|rects| rects.iter().filter(|(n, _)| *n == name).map(|(_, r)| *r).collect())
     }
 
     /// ТЗ-2 Задача 2: at a 250 px dock width the whole form must draw inside the dock — no
@@ -829,9 +825,11 @@ mod tests {
         // Presets and Rasterize were captured and stay inside the dock width.
         assert!(captured("preset").len() >= 2, "preset buttons must be captured on the narrow dock");
         assert_eq!(captured("rasterize").len(), 1, "the Rasterize button must be captured");
-        for (name, rect) in TEST_WIDGET_RECTS.lock().unwrap_or_else(|e| e.into_inner()).iter() {
-            assert!(rect.right() <= 251.5, "{name} overflows the 250 px dock: {rect:?}");
-        }
+        TEST_WIDGET_RECTS.with_borrow(|rects| {
+            for (name, rect) in rects {
+                assert!(rect.right() <= 251.5, "{name} overflows the 250 px dock: {rect:?}");
+            }
+        });
 
         // No drawn shape at all may pass the 250 px dock edge (covers sliders, combos, labels).
         let max_right = full.shapes.iter().map(|cs| cs.shape.visual_bounding_rect().right()).fold(0.0_f32, f32::max);

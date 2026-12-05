@@ -137,6 +137,12 @@ mod native {
         pub sfx_gpu_layer_cleared: Option<(DocId, LayerId)>,
         /// Non-blocking tiled GPU commit runner (zero CPU freezes on WASM button clicks & slider release).
         pub sfx_gpu_async_bake: crate::canvas::sfx_gpu_preview::SfxGpuAsyncBake,
+        /// ТЗ-1 Задача 2: one-frame handoff after an async SFX GPU bake commit
+        /// `(doc_id, layer_id, revision)`. The committed layer texture must reach the canvas
+        /// caches before `sfx_gpu_live_draft` is dropped, otherwise the cleared layer pixels
+        /// show for 1+ frames (the `БАМ!` blink). Cleared instantly by `flush_pending_sfx_bake`
+        /// and every new preview/bake session.
+        pub sfx_gpu_handoff_pending: Option<(DocId, LayerId, u64)>,
     }
 
     /// Canonical order matches [`Group::Manga::tabs`].
@@ -427,6 +433,7 @@ mod native {
         if let Some((doc_id, lid)) = active_target {
             if !target_exists(app, doc_id, lid) {
                 app.manga.sfx_gpu_async_bake.cancel();
+                app.manga.sfx_gpu_handoff_pending = None;
                 app.manga.sfx_gpu_live_draft = None;
                 app.manga.sfx_gpu_layer_cleared = None;
                 return;
@@ -442,6 +449,7 @@ mod native {
                     done.surface,
                     done.coalesce,
                 );
+                app.manga.sfx_gpu_handoff_pending = None;
                 app.manga.sfx_gpu_live_draft = None;
                 app.manga.sfx_gpu_layer_cleared = None;
                 return;
@@ -450,6 +458,7 @@ mod native {
         }
 
         if let Some((doc_id, lid, sfx)) = app.manga.sfx_gpu_live_draft.take() {
+            app.manga.sfx_gpu_handoff_pending = None;
             app.manga.sfx_gpu_layer_cleared = None;
             if !target_exists(app, doc_id, lid) {
                 return;
@@ -495,6 +504,8 @@ mod native {
                 // Zero-CPU, zero-doc-recomposite 60 FPS GPU preview: clear old pixels ONCE, then
                 // stream live SfxData solely into `sfx_gpu_live_draft` without bumping `doc.revision`.
                 app.manga.sfx_gpu_async_bake.cancel();
+                // A stale handoff from a previous bake must not clear the NEW draft.
+                app.manga.sfx_gpu_handoff_pending = None;
                 clear_sfx_layer_once_for_gpu(app, doc_id, lid, &sfx, coalesce.as_deref());
                 app.manga.sfx_gpu_live_draft = Some((doc_id, lid, sfx));
                 return Some(json!({ "ok": true, "layer": lid.0 }));
@@ -506,6 +517,8 @@ mod native {
             if let Some(rs) = app.gpu_render_state.clone() {
                 clear_sfx_layer_once_for_gpu(app, doc_id, lid, &sfx, coalesce.as_deref());
                 app.manga.sfx_gpu_live_draft = Some((doc_id, lid, sfx.clone()));
+                // A stale handoff from a previous bake must not clear the NEW overlay.
+                app.manga.sfx_gpu_handoff_pending = None;
                 if app.manga.sfx_gpu_async_bake.start(&rs, doc_id, lid, sfx, fmt, dpi, coalesce) {
                     return Some(json!({ "ok": true, "layer": lid.0 }));
                 }
@@ -514,6 +527,7 @@ mod native {
 
         // Native full commit (uses the installed native GPU tiled hook!) or CPU fallback.
         app.manga.sfx_gpu_async_bake.cancel();
+        app.manga.sfx_gpu_handoff_pending = None;
         app.manga.sfx_gpu_live_draft = None;
         app.manga.sfx_gpu_layer_cleared = None;
         match app.run(cmd.id, cmd.params) {
@@ -535,6 +549,7 @@ mod native {
             }
             if matches!(cmd.id, "sfx.bakeToRaster" | "sfx.create" | "sfx.presets.apply") {
                 app.manga.sfx_gpu_async_bake.cancel();
+                app.manga.sfx_gpu_handoff_pending = None;
                 app.manga.sfx_gpu_live_draft = None;
                 app.manga.sfx_gpu_layer_cleared = None;
             }
@@ -2134,6 +2149,26 @@ mod native {
     /// Commits a full-resolution SFX render once the user releases the mouse after dragging a
     /// control in the SFX dock, standard Character dock, or Canvas Bar.
     fn flush_pending_sfx_full_render(app: &mut PhotocraftApp, ctx: &egui::Context) {
+        // 0. ТЗ-1 Задача 2: seamless overlay handoff. Drop the live GPU draft only once the
+        //    canvas caches have caught up with the committed revision (or no deferred redraw is
+        //    running), so the cleared layer pixels never show for a frame.
+        if let Some((doc_id, layer_id, rev)) = app.manga.sfx_gpu_handoff_pending {
+            let cache_ready = app
+                .canvases
+                .get(&(doc_id, crate::canvas::GPU_OUTPUT))
+                .is_some_and(|c| c.revision >= rev);
+            if cache_ready || !app.redraws.contains_key(&doc_id) {
+                app.manga.sfx_gpu_handoff_pending = None;
+                if app.manga.sfx_gpu_live_draft.as_ref().is_some_and(|(d, l, _)| *d == doc_id && *l == layer_id) {
+                    app.manga.sfx_gpu_live_draft = None;
+                    app.manga.sfx_gpu_layer_cleared = None;
+                }
+            } else {
+                // A deferred background composite is still running: keep the overlay up.
+                ctx.request_repaint();
+            }
+        }
+
         // 1. Poll any in-flight non-blocking WASM GPU tiled commit first.
         if let Some(rs) = app.gpu_render_state.clone()
             && let Some(done) = app.manga.sfx_gpu_async_bake.poll(&rs, ctx)
@@ -2147,8 +2182,17 @@ mod native {
                 done.coalesce,
             );
             if app.manga.sfx_gpu_live_draft.as_ref().is_some_and(|(d, l, _)| *d == done.doc_id && *l == done.layer_id) {
-                app.manga.sfx_gpu_live_draft = None;
-                app.manga.sfx_gpu_layer_cleared = None;
+                // ТЗ-1 Задача 2: do NOT drop `sfx_gpu_live_draft` in the same frame — the layer
+                // pixels were cleared for the GPU preview and the committed surface may not have
+                // reached the canvas caches yet (REFRESH_DEFERRED). Defer the overlay handoff
+                // (handled at step 0 above), so the `БАМ!` lettering never blinks/empties.
+                let rev = app
+                    .session
+                    .documents()
+                    .iter()
+                    .find(|st| st.doc.id == done.doc_id)
+                    .map_or(0, |st| st.revision);
+                app.manga.sfx_gpu_handoff_pending = Some((done.doc_id, done.layer_id, rev));
             }
             ctx.request_repaint();
             return;

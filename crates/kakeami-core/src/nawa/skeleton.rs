@@ -846,6 +846,12 @@ impl SkeinCtx {
         // 0=none, 1=bridge, 2=coil_pos, 3=coil_neg
         let mut last_kind: u8 = 0;
         let mut last_coil_sign: i32 = sgn;
+        // ТЗ-1 Задача 3: consecutive bridge arcs (long bridge chains degenerate into rails).
+        let mut bridge_run: u32 = 0;
+        // ТЗ-1 Задача 3: straight-run limiter — accumulated heading change over the last
+        // window of steps.
+        let mut run_window_steps: u32 = 0;
+        let mut run_window_turn: f64 = 0.0;
 
         let max_len_base = (20.0 + rng.next_f64() * 14.0) * self.w * l_sc;
         let hard_max_len = (if self.seamless { 40.0 * self.w } else { 48.0 * self.w }) * l_sc.max(0.65);
@@ -885,7 +891,8 @@ impl SkeinCtx {
                                r_loc: &mut f64,
                                c_step_loc: &mut f64,
                                state_arc_rem: &mut f64,
-                               turn_rad: &mut f64| {
+                               turn_rad: &mut f64,
+                               bridge_run: &mut u32| {
             let rs = rng.next_f64();
             let w_now = self.stream_width_at(s_scale, b_phase, b_len);
             let bridge_len_mul = if self.flow_bias > 0.45 {
@@ -897,19 +904,22 @@ impl SkeinCtx {
             if *last_kind == 2 || *last_kind == 3 {
                 if rs < self.bridge_after_coil_prob {
                     *last_kind = 1;
+                    *bridge_run += 1;
                     *r_loc = (w_now * 1.85).max(self.r_base * (1.55 + rng.next_f64() * 1.05));
                     *state_arc_rem = *r_loc * ((55.0 + rng.next_f64() * 60.0) * PI / 180.0) * bridge_len_mul;
                     let steer_b = self.probe_lower_side(px, py, hd, *r_loc);
                     *sgn = if steer_b != 0 { steer_b } else { -*last_coil_sign };
                 } else {
+                    *bridge_run = 0;
                     *sgn = -*last_coil_sign;
                     *last_coil_sign = *sgn;
                     *last_kind = if *sgn > 0 { 2 } else { 3 };
                     *r_loc = (w_now * 1.20).max(self.r_base * (self.coil_r_min_mul + rng.next_f64() * self.coil_r_span_mul));
                     *state_arc_rem = *r_loc * ((self.coil_arc_min_deg + rng.next_f64() * self.coil_arc_span_deg) * PI / 180.0);
                 }
-            } else if *last_kind == 1 && rs < (0.22 + 0.45 * (1.0 - self.curliness)) {
+            } else if *last_kind == 1 && *bridge_run < 2 && rs < (0.22 + 0.45 * (1.0 - self.curliness)) {
                 *last_kind = 1;
+                *bridge_run += 1;
                 *r_loc = (w_now * 1.90).max(self.r_base * (1.60 + rng.next_f64() * 1.00));
                 *state_arc_rem = *r_loc * ((50.0 + rng.next_f64() * 55.0) * PI / 180.0) * bridge_len_mul;
                 let steer_e2 = self.probe_lower_side(px, py, hd, *r_loc);
@@ -931,6 +941,7 @@ impl SkeinCtx {
                 };
                 *last_coil_sign = *sgn;
                 *last_kind = if *sgn > 0 { 2 } else { 3 };
+                *bridge_run = 0;
                 *r_loc = (w_now * 1.20).max(self.r_base * (self.coil_r_min_mul + rng.next_f64() * self.coil_r_span_mul));
                 *state_arc_rem = *r_loc * ((self.coil_arc_min_deg + rng.next_f64() * self.coil_arc_span_deg) * PI / 180.0);
             }
@@ -940,7 +951,7 @@ impl SkeinCtx {
         pick_next_state(
             &mut rng, px, py, hd, b_len,
             &mut last_kind, &mut last_coil_sign, &mut sgn,
-            &mut r_loc, &mut c_step_loc, &mut state_arc_rem, &mut turn_rad,
+            &mut r_loc, &mut c_step_loc, &mut state_arc_rem, &mut turn_rad, &mut bridge_run,
         );
 
         while b_len < hard_max_len && step_count < 240 {
@@ -948,7 +959,7 @@ impl SkeinCtx {
                 pick_next_state(
                     &mut rng, px, py, hd, b_len,
                     &mut last_kind, &mut last_coil_sign, &mut sgn,
-                    &mut r_loc, &mut c_step_loc, &mut state_arc_rem, &mut turn_rad,
+                    &mut r_loc, &mut c_step_loc, &mut state_arc_rem, &mut turn_rad, &mut bridge_run,
                 );
             }
             let c_step = c_step_loc;
@@ -1045,6 +1056,26 @@ impl SkeinCtx {
             hd += d_theta_step;
             step_count += 1;
 
+            // ТЗ-1 Задача 3: hard cap on straight runs. A degenerate heading (zeroed by flow
+            // alignment or a clamped `turn_rad`) used to push a straight "rail" across the whole
+            // canvas; force a fresh coil once a window of steps has barely turned.
+            run_window_steps += 1;
+            run_window_turn += d_theta_step;
+            if run_window_steps >= 8 {
+                if run_window_turn.abs() < 16.0 * PI / 180.0 {
+                    let probe_run = self.probe_lower_side(px, py, hd, self.r_base);
+                    sgn = if probe_run != 0 { probe_run } else { -sgn };
+                    last_coil_sign = sgn;
+                    last_kind = if sgn > 0 { 2 } else { 3 };
+                    let w_run = self.stream_width_at(s_scale, b_phase, b_len);
+                    r_loc = (w_run * 1.20).max(self.r_base * (self.coil_r_min_mul + rng.next_f64() * self.coil_r_span_mul));
+                    state_arc_rem = r_loc * ((self.coil_arc_min_deg + rng.next_f64() * self.coil_arc_span_deg) * PI / 180.0);
+                    turn_rad = apply_curvature(w_run, c_step_loc, r_loc);
+                }
+                run_window_steps = 0;
+                run_window_turn = 0.0;
+            }
+
             if !self.seamless && self.outside_extended(px, py) {
                 break;
             }
@@ -1135,12 +1166,21 @@ impl SkeinCtx {
             }
             if !trimmed && !self.seamless {
                 let c_exit = self.w * 0.60;
+                // ТЗ-1 Задача 3: this exit used to push up to 64 ruler-straight steps (~38 rope
+                // widths) along the last heading — the main source of long straight "rails"
+                // through the sheet when `seamless == false`. Cap its length and bend it gently
+                // so an exit is never a rail.
+                let exit_turn = 4.0_f64 * PI / 180.0;
+                let max_exit_len = 6.0 * self.w;
+                let mut exit_len = 0.0f64;
                 let mut ee = 0;
-                while ee < 64 && self.inside_sheet(px, py, w_end_now * 0.60) {
+                while ee < 64 && exit_len < max_exit_len && self.inside_sheet(px, py, w_end_now * 0.60) {
                     px += hd.cos() * c_exit;
                     py += hd.sin() * c_exit;
                     b_pts.push(Pt { x: px, y: py });
                     b_len += c_exit;
+                    exit_len += c_exit;
+                    hd += br_sign * (sgn as f64) * exit_turn;
                     ee += 1;
                 }
             }
@@ -2135,5 +2175,131 @@ fn build_nawa_stream_skeleton(cfg: &KakeamiConfig) -> NawaSkeleton {
             chunk_count,
             unhidden_inside_ends,
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Longest run of consecutive segments whose heading change stays under 2 deg/segment —
+    /// a ruler-straight "rail" detector for the ТЗ-1 Задача 3 tests.
+    fn max_straight_run(pts: &[Pt]) -> f64 {
+        if pts.len() < 3 {
+            return 0.0;
+        }
+        let seg_dir = |a: &Pt, b: &Pt| (b.y - a.y).atan2(b.x - a.x);
+        let mut best = 0.0f64;
+        let mut run_len = dist_2d(pts[0].x, pts[0].y, pts[1].x, pts[1].y);
+        let mut prev_dir = seg_dir(&pts[0], &pts[1]);
+        for i in 2..pts.len() {
+            let dir = seg_dir(&pts[i - 1], &pts[i]);
+            let seg = dist_2d(pts[i - 1].x, pts[i - 1].y, pts[i].x, pts[i].y);
+            if wrap_angle_pi(dir - prev_dir).abs() < 2.0 * PI / 180.0 {
+                run_len += seg;
+            } else {
+                best = best.max(run_len);
+                run_len = seg;
+            }
+            prev_dir = dir;
+        }
+        best.max(run_len)
+    }
+
+    /// The straight-run limiter allows at most one 8-step window (~4.5 rope widths) of
+    /// near-zero turning and the bent exit adds a curved 6*w tail; keep a comfortable margin
+    /// above that but far below any canvas-crossing rail.
+    fn rail_bound(rope_w: f64) -> f64 {
+        8.0 * rope_w
+    }
+
+    fn assert_no_rails(sk: &NawaSkeleton, rope_w: f64) {
+        for (si, stream) in sk.streams.iter().enumerate() {
+            let rail = max_straight_run(&stream.pts);
+            assert!(
+                rail < rail_bound(rope_w),
+                "stream {si} has a straight rail of {rail:.0}px (bound {:.0}px, rope {rope_w}px)",
+                rail_bound(rope_w)
+            );
+        }
+    }
+
+    /// ТЗ-1 Задача 3: a `Kakeami v8 · Closed 4L` config (`seamless: false`, `base_angle: 10.0`,
+    /// `darken_cap: 75`, tiny rope 28 / coil 48, `wobble: 22`) switched to
+    /// `pattern_family = "nawa-ami"` must NOT degenerate into long straight rails across the
+    /// sheet (the old straight exit loop pushed up to ~38 rope widths of ruler-straight ribbon).
+    #[test]
+    fn kakeami_v8_config_switched_to_nawa_ami_has_no_straight_rails() {
+        let mut cfg = KakeamiConfig::default();
+        cfg.pattern_family = "nawa-ami".into();
+        cfg.seamless = false;
+        cfg.base_angle = 10.0;
+        cfg.darken_cap = 75;
+        cfg.nawa_rope_width = 28.0;
+        cfg.nawa_coil_radius = 48.0;
+        cfg.nawa_strands = 5;
+        cfg.wobble = 22;
+        let sk = build_nawa_stream_skeleton(&cfg);
+        assert!(sk.stats.stream_count > 0, "expected a populated nawa-ami skeleton, got {}", sk.stats.stream_count);
+        assert_no_rails(&sk, cfg.nawa_rope_width);
+    }
+
+    /// ТЗ-1 Задача 3: the panel's Family-switch normalization (`seamless = true`, rope 42,
+    /// coil 62, strands clamped to 4..8, wobble <= 12) on top of the Kakeami v8 inherited
+    /// config must also produce a rail-free skeleton.
+    #[test]
+    fn normalized_family_switch_config_has_no_straight_rails() {
+        let mut cfg = KakeamiConfig::default();
+        cfg.pattern_family = "nawa-ami".into();
+        cfg.base_angle = 10.0;
+        cfg.darken_cap = 75;
+        cfg.nawa_rope_width = 42.0;
+        cfg.nawa_coil_radius = 62.0;
+        cfg.nawa_strands = 5;
+        cfg.wobble = 12;
+        cfg.seamless = true;
+        let sk = build_nawa_stream_skeleton(&cfg);
+        assert!(sk.stats.stream_count > 0, "expected a populated nawa-ami skeleton, got {}", sk.stats.stream_count);
+        assert_no_rails(&sk, cfg.nawa_rope_width);
+    }
+
+    /// ТЗ-1 Задача 3 regression: the native `Nawa-ami · 60L Normal` (`seamless: true`,
+    /// `nawa_rope_width: 42.0`, `nawa_coil_radius: 62.0`) must keep its dense curly character —
+    /// a healthy stream count, no rails, substantial total skeleton length.
+    #[test]
+    fn nawa_60l_normal_keeps_dense_curly_pattern() {
+        let mut cfg = KakeamiConfig::default();
+        cfg.pattern_family = "nawa-ami".into();
+        cfg.finish_mode = "clean".into();
+        cfg.preset = "linear-bt".into();
+        cfg.nawa_tone_style = "normal".into();
+        cfg.nawa_lpi_preset = "60L".into();
+        cfg.nawa_join_style = "smooth-60l".into();
+        cfg.nawa_coil_style = "skein".into();
+        cfg.nawa_rope_width = 42.0;
+        cfg.nawa_coil_radius = 62.0;
+        cfg.nawa_strands = 6;
+        cfg.nawa_outline_pad = 0.0;
+        cfg.darken_cap = 55;
+        cfg.wobble = 6;
+        cfg.broken_ink = 0;
+        cfg.ink_pooling = 0.0;
+        cfg.seamless = true;
+        cfg.one_bit_mode = true;
+        let sk = build_nawa_stream_skeleton(&cfg);
+        assert!(
+            sk.stats.stream_count >= 8,
+            "60L Normal must still generate a healthy stream count, got {}",
+            sk.stats.stream_count
+        );
+        assert_no_rails(&sk, cfg.nawa_rope_width);
+        let total_len: f64 = sk.streams.iter().map(|s| s.total_arc).sum();
+        let sheet_area = (cfg.width as f64) * (cfg.height as f64);
+        assert!(
+            total_len / sheet_area > 0.02,
+            "60L Normal must stay dense: total_arc/sheet_area = {:.4} over {} streams",
+            total_len / sheet_area,
+            sk.stats.stream_count
+        );
     }
 }

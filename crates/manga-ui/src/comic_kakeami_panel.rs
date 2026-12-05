@@ -218,6 +218,33 @@ pub fn sync_from_target(st: &mut KakeamiPanelUi, target: Option<&KakeamiTargetIn
     }
 }
 
+/// Normalizes Kakeami-inherited fields to safe `nawa-ami` defaults when the user switches
+/// `Family` from a Kakeami family to `nawa-ami` (ТЗ-1 Задача 3): a Kakeami preset leaks
+/// `seamless = false` and tiny `nawa_rope_width` / `nawa_coil_radius`, which degenerates the
+/// Nawa-ami skeleton into long straight "rails" instead of dense curls. The density-map field
+/// (`preset`) keeps its inherited value — both families share the same valid presets.
+fn normalize_nawa_ami_config(c: &mut KakeamiConfig) {
+    c.seamless = true;
+    if c.nawa_rope_width < 32.0 {
+        c.nawa_rope_width = 42.0;
+    }
+    if c.nawa_coil_radius < 50.0 {
+        c.nawa_coil_radius = 62.0;
+    }
+    c.nawa_strands = c.nawa_strands.clamp(4, 8);
+    c.wobble = c.wobble.min(12);
+}
+
+/// Side effects of a `Family` combo change: the old preset button must stop glowing
+/// (`preset_id` cleared — it no longer describes the config), and a switch to `nawa-ami`
+/// inherits normalized rope parameters.
+fn on_family_changed(st: &mut KakeamiPanelUi) {
+    st.preset_id.clear();
+    if st.config.pattern_family == "nawa-ami" {
+        normalize_nawa_ami_config(&mut st.config);
+    }
+}
+
 /// Renders the starter Kakeami / Nawa-ami panel and returns commands to dispatch.
 pub fn panel(ui: &mut egui::Ui, st: &mut KakeamiPanelUi, target: Option<&KakeamiTargetInfo>) -> Vec<crate::OutCommand> {
     let t = Tokens::get(ui.ctx());
@@ -252,7 +279,7 @@ pub fn panel(ui: &mut egui::Ui, st: &mut KakeamiPanelUi, target: Option<&Kakeami
         // 2. Core parameters
         egui::Grid::new("kakeami_params_grid").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
             row_label(ui, t, "Family");
-            edited |= combo_str(
+            let family_changed = combo_str(
                 ui,
                 "kake_family",
                 &mut st.config.pattern_family,
@@ -263,6 +290,12 @@ pub fn panel(ui: &mut egui::Ui, st: &mut KakeamiPanelUi, target: Option<&Kakeami
                     ("kakeami-cluster", "Kakeami Cluster"),
                 ],
             );
+            if family_changed {
+                // ТЗ-1 Задача 3: the stale preset chip must stop glowing and a switch to
+                // `nawa-ami` must normalize the inherited Kakeami fields.
+                on_family_changed(st);
+            }
+            edited |= family_changed;
             ui.end_row();
 
             row_label(ui, t, "Finish");
@@ -455,4 +488,51 @@ pub fn panel(ui: &mut egui::Ui, st: &mut KakeamiPanelUi, target: Option<&Kakeami
     });
 
     cmds
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// ТЗ-1 Задача 3: switching `Family` from a Kakeami preset to `nawa-ami` must clear the
+    /// stale preset chip and normalize the inherited config to safe nawa-ami defaults.
+    #[test]
+    fn family_switch_to_nawa_ami_resets_preset_and_normalizes_config() {
+        // `Kakeami v8 · Closed 4L` inherited values.
+        let mut st = KakeamiPanelUi {
+            preset_id: "kake-v8-closed-4l".to_owned(),
+            config: preset_config("kake-v8-closed-4l"),
+            ..KakeamiPanelUi::default()
+        };
+        assert!(!st.config.seamless);
+        assert!(st.config.nawa_rope_width < 32.0, "kakeami preset leaks a tiny rope width");
+        assert!(st.config.nawa_coil_radius < 50.0, "kakeami preset leaks a tiny coil radius");
+        assert!(st.config.wobble > 12, "kakeami preset leaks a large wobble");
+
+        st.config.pattern_family = "nawa-ami".into();
+        on_family_changed(&mut st);
+
+        assert!(st.preset_id.is_empty(), "the Kakeami preset chip must stop glowing");
+        assert!(st.config.seamless, "nawa-ami must stay seamless");
+        assert!((st.config.nawa_rope_width - 42.0).abs() < 1e-9, "rope width normalized to 42");
+        assert!((st.config.nawa_coil_radius - 62.0).abs() < 1e-9, "coil radius normalized to 62");
+        assert!((4..=8).contains(&st.config.nawa_strands), "strands clamped to 4..8");
+        assert!(st.config.wobble <= 12, "wobble capped at 12");
+        assert_eq!(st.config.preset, "linear-bt", "density-map preset must keep a valid existing value");
+    }
+
+    /// Switching to another Kakeami family only clears the preset chip (no nawa normalization).
+    #[test]
+    fn family_switch_within_kakeami_only_resets_preset() {
+        let mut st = KakeamiPanelUi {
+            preset_id: "kake-v8-closed-4l".to_owned(),
+            config: preset_config("kake-v8-closed-4l"),
+            ..KakeamiPanelUi::default()
+        };
+        st.config.pattern_family = "kakeami-4".into();
+        on_family_changed(&mut st);
+        assert!(st.preset_id.is_empty(), "the stale preset chip must stop glowing");
+        assert!(!st.config.seamless, "kakeami-4 keeps its own seamless=false");
+        assert!((st.config.nawa_rope_width - 28.0).abs() < 1e-9, "kakeami rope width untouched");
+    }
 }

@@ -275,7 +275,10 @@ fn pinned_position(canvas: Rect, size: egui::Vec2, align: MacOsAlign) -> Pos2 {
         MacOsAlign::Right => canvas.max.x - size.x - EDGE,
     };
     let max_x = (canvas.max.x - size.x - EDGE).max(canvas.min.x + EDGE);
-    pos2(x.clamp(canvas.min.x + EDGE, max_x), (canvas.max.y - size.y - 18.0).max(canvas.min.y + EDGE))
+    // ТЗ-2 Задача 3: a safe 24 px bottom margin (the card shadow and the window's bottom border
+    // ate into the old fixed 18 px), clamped so a tiny canvas can never push the card above
+    // the top edge.
+    pos2(x.clamp(canvas.min.x + EDGE, max_x), (canvas.max.y - size.y - 24.0).max(canvas.min.y + EDGE))
 }
 
 /// The dock's size last frame, so positions and the drag grip use the real card, not a guess.
@@ -489,7 +492,7 @@ fn show_collapsed(ctx: &Context, config: &mut NakamaDockConfig, view: &NakamaVie
     };
     let dim = dimmed(config, view);
     Area::new(id)
-        .order(Order::Middle)
+        .order(Order::Foreground)
         .fixed_pos(pos)
         .interactable(!dim)
         .show(ctx, |ui| {
@@ -528,7 +531,7 @@ pub fn show(
             let size = area_size(ctx, id, vec2(460.0, 52.0));
             let pos = pinned_position(view.canvas_rect, size, config.macos_align);
             Area::new(id)
-                .order(Order::Middle)
+                .order(Order::Foreground)
                 .fixed_pos(pos)
                 .interactable(!dim)
                 .show(ctx, |ui| {
@@ -540,7 +543,7 @@ pub fn show(
             let id = Id::unique("nakama_dock_toolbar");
             let pos = view.canvas_rect.min + vec2(EDGE, EDGE);
             Area::new(id)
-                .order(Order::Middle)
+                .order(Order::Foreground)
                 .fixed_pos(pos)
                 .interactable(!dim)
                 .show(ctx, |ui| {
@@ -554,7 +557,7 @@ pub fn show(
             let size = area_size(ctx, id, vec2(280.0, 230.0));
             let pos = clamp_position(view.canvas_rect, size, config.locker_rel_pos);
             Area::new(id)
-                .order(Order::Middle)
+                .order(Order::Foreground)
                 .fixed_pos(pos)
                 .interactable(!dim)
                 .show(ctx, |ui| {
@@ -588,7 +591,7 @@ pub fn show(
             let size = area_size(ctx, id, vec2(460.0, if has_capsule { 136.0 } else { 86.0 }));
             let pos = clamp_position(view.canvas_rect, size, config.floating_rel_pos);
             Area::new(id)
-                .order(Order::Middle)
+                .order(Order::Foreground)
                 .fixed_pos(pos)
                 .interactable(!dim)
                 .show(ctx, |ui| {
@@ -791,5 +794,54 @@ mod tests {
         let layout = frame(&ctx, &mut config, &view, Vec::new());
         assert_eq!(layout.hit_targets.len(), 8, "five tools and three colour tiles");
         assert!(!layout.hit_targets.iter().any(|(_, action)| matches!(action, NakamaAction::SelectRoom(_))));
+    }
+
+    /// ТЗ-2 Задача 3: the macOS-style pinned card keeps a safe 24 px bottom margin (the card
+    /// shadow and the window border used to clip it with the old 18 px), stays clamped inside
+    /// the canvas on every alignment, and never panics on tiny viewports.
+    #[test]
+    fn pinned_position_keeps_safe_bottom_margin_and_clamps() {
+        let canvas = Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0));
+        let size = vec2(460.0, 52.0);
+        for align in [MacOsAlign::Left, MacOsAlign::Center, MacOsAlign::Right] {
+            let pos = pinned_position(canvas, size, align);
+            assert!(pos.y <= canvas.max.y - size.y - 24.0 + 1e-4, "{align:?} lost the 24 px bottom margin: {pos:?}");
+            assert!(pos.y >= canvas.min.y + EDGE, "{align:?} escaped the top edge: {pos:?}");
+            assert!(pos.x >= canvas.min.x + EDGE && pos.x <= canvas.max.x - size.x - EDGE, "{align:?} x out of range: {pos:?}");
+        }
+        // A viewport smaller than the card must not panic or leave the canvas.
+        let tiny = Rect::from_min_size(pos2(0.0, 0.0), vec2(120.0, 80.0));
+        let pos = pinned_position(tiny, size, MacOsAlign::Center);
+        assert!(pos.y.is_finite() && pos.x.is_finite(), "tiny canvas must clamp, not panic: {pos:?}");
+        assert!(pos.y >= tiny.min.y + EDGE, "tiny canvas must clamp to the top edge: {pos:?}");
+    }
+
+    /// ТЗ-2 Задача 3: every Nakama Dock area renders at `Order::Foreground`, so an active
+    /// panel/window of the dock (`Order::Middle`) can never overlap it while a slider is
+    /// dragged in the right panel.
+    #[test]
+    fn dock_areas_render_at_foreground_order() {
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 700.0));
+        for mode in [NakamaDockMode::PinnedMacOs, NakamaDockMode::FloatingLocker, NakamaDockMode::FloatingJoinedIsland] {
+            let ctx = Context::default();
+            let mut config = NakamaDockConfig { mode, ..NakamaDockConfig::default() };
+            let input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+            let mut full = ctx.run_ui(input, |ui| {
+                let view = view();
+                let _ = show(ui.ctx(), &mut config, &view, None);
+            });
+            full.textures_delta.clear();
+            let area_id = match mode {
+                NakamaDockMode::PinnedMacOs => Id::unique("nakama_dock_pinned"),
+                NakamaDockMode::FloatingLocker => Id::unique("nakama_dock_locker"),
+                NakamaDockMode::FloatingJoinedIsland => Id::unique("nakama_dock_island"),
+                _ => unreachable!(),
+            };
+            ctx.memory(|m| m.area_rect(area_id)).expect("the dock area must be laid out");
+            // The back-to-front layer order (top is last) must carry the dock's area at
+            // `Order::Foreground`, above any `Order::Middle` dock panel/window.
+            let layer = ctx.memory(|m| m.layer_ids().find(|l| l.id == area_id)).expect("the dock area must be in the layer order");
+            assert_eq!(layer.order, Order::Foreground, "{mode:?} must draw above Order::Middle panels/windows");
+        }
     }
 }

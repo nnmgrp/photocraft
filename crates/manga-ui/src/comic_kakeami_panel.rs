@@ -13,6 +13,10 @@ use crate::theme::Tokens;
 pub const CMD_CREATE: &str = "layer.kakeami.create";
 pub const CMD_UPDATE: &str = "layer.kakeami.update";
 
+/// Minimum interval between throttled `preview: true` ticks during a slider drag
+/// (ТЗ-2 Задача 1).
+const PREVIEW_THROTTLE_S: f64 = 0.055;
+
 /// Built-in Phase 2A starter presets (6 curated Kakeami v8 / Nawa-ami / Shibufude Pencil profiles).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct KakeamiPreset {
@@ -154,6 +158,13 @@ pub struct KakeamiPanelUi {
     pub dpi_sync: bool,
     pub clipped: bool,
     pub name: String,
+    /// Fast drag-preview latch (ТЗ-2 Задача 1): while `true`, exactly one final
+    /// `preview: false` update is still owed after the pointer is released.
+    #[serde(skip)]
+    pub pending_full_render: bool,
+    /// egui clock (`i.time`, seconds) of the last throttled `preview: true` tick.
+    #[serde(skip)]
+    pub last_preview_time: f64,
     #[serde(skip)]
     pub synced_layer: Option<(BridgeDocId, LayerId)>,
 }
@@ -168,6 +179,8 @@ impl Default for KakeamiPanelUi {
             dpi_sync: true,
             clipped: false,
             name: String::new(),
+            pending_full_render: false,
+            last_preview_time: 0.0,
             synced_layer: None,
         }
     }
@@ -179,6 +192,16 @@ pub struct KakeamiTargetInfo {
     pub layer_id: LayerId,
     pub layer: KakeamiLayer,
     pub clipped: bool,
+}
+
+/// ТЗ-2 headless-test hook: rects of the widgets [`panel`] drew in the last frame. Tests clear
+/// it before a frame and assert the widgets stay inside the narrow dock width.
+#[cfg(test)]
+pub(crate) static TEST_WIDGET_RECTS: std::sync::Mutex<Vec<(&'static str, egui::Rect)>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+fn capture(name: &'static str, rect: egui::Rect) {
+    TEST_WIDGET_RECTS.lock().unwrap_or_else(|e| e.into_inner()).push((name, rect));
 }
 
 fn row_label(ui: &mut egui::Ui, t: Tokens, text: &str) {
@@ -210,6 +233,9 @@ pub fn sync_from_target(st: &mut KakeamiPanelUi, target: Option<&KakeamiTargetIn
                 st.dpi_sync = info.layer.dpi_sync;
                 st.clipped = info.clipped;
                 st.synced_layer = Some(key);
+                // A fresh layer must not inherit a stale preview latch from the previous drag.
+                st.pending_full_render = false;
+                st.last_preview_time = 0.0;
             }
         }
         None => {
@@ -245,6 +271,349 @@ fn on_family_changed(st: &mut KakeamiPanelUi) {
     }
 }
 
+/// Builds the `layer.kakeami.update` command carrying the whole panel draft plus the
+/// `preview` flag and the mandatory coalesce key (ТЗ-2 Задача 1).
+fn kakeami_update_cmd(info: &KakeamiTargetInfo, st: &KakeamiPanelUi, preview: bool) -> crate::OutCommand {
+    crate::OutCommand::new(
+        CMD_UPDATE,
+        json!({
+            "layer": info.layer_id.0,
+            "config": st.config,
+            "color": st.color,
+            "dpiSync": st.dpi_sync,
+            "clipped": st.clipped,
+            "coalesce": format!("kakeami-panel:{}:{}", info.doc_id.0, info.layer_id.0),
+            "preview": preview,
+        }),
+    )
+}
+
+/// ТЗ-2 Задача 1: while the pointer is held (slider drag), stream throttled `preview: true`
+/// ticks through the fast `<= 1024 px` proxy cache and defer the full render; on release (or on
+/// the frame after an interrupted drag) send exactly one final `preview: false`. The edited
+/// draft itself is always kept in `st.config`, even on ticks throttled away.
+fn emit_kakeami_update(ui: &egui::Ui, st: &mut KakeamiPanelUi, target: Option<&KakeamiTargetInfo>, edited: bool, cmds: &mut Vec<crate::OutCommand>) {
+    let Some(info) = target else {
+        st.pending_full_render = false;
+        return;
+    };
+    let pointer_down = ui.ctx().input(|i| i.pointer.primary_down());
+    if edited {
+        if pointer_down {
+            st.pending_full_render = true;
+            let now = ui.ctx().input(|i| i.time);
+            if st.last_preview_time <= 0.0 || now - st.last_preview_time >= PREVIEW_THROTTLE_S {
+                st.last_preview_time = now;
+                cmds.push(kakeami_update_cmd(info, st, true));
+            }
+        } else {
+            st.pending_full_render = false;
+            st.last_preview_time = 0.0;
+            cmds.push(kakeami_update_cmd(info, st, false));
+        }
+    } else if st.pending_full_render && !pointer_down {
+        st.pending_full_render = false;
+        st.last_preview_time = 0.0;
+        cmds.push(kakeami_update_cmd(info, st, false));
+    }
+}
+
+/// Draws one `label above + full-width control below` slider row for the narrow layout
+/// (ТЗ-2 Задача 2).
+fn compact_slider<N: egui::emath::Numeric>(
+    ui: &mut egui::Ui,
+    t: Tokens,
+    label: &str,
+    value: &mut N,
+    range: std::ops::RangeInclusive<N>,
+    add: impl Fn(egui::Slider<'_>) -> egui::Slider<'_>,
+) -> egui::Response {
+    row_label(ui, t, label);
+    let avail_w = ui.available_width().max(120.0);
+    let prev_w = ui.spacing().slider_width;
+    // Leave room for the value readout so the number never clips on the right edge.
+    ui.spacing_mut().slider_width = (avail_w - 58.0).max(60.0);
+    let resp = ui.add(add(egui::Slider::new(value, range)));
+    ui.spacing_mut().slider_width = prev_w;
+    resp
+}
+
+/// Narrow-dock (< 295 px) parameter layout: every control sits on its own line at
+/// `ui.available_width()`, because a two-column `egui::Grid` never shrinks below its widest
+/// cell and would rip the `ScrollArea` wider than the dock (ТЗ-2 Задача 2).
+fn params_compact(ui: &mut egui::Ui, st: &mut KakeamiPanelUi, t: Tokens) -> bool {
+    let mut edited = false;
+
+    row_label(ui, t, "Family");
+    let family_changed = combo_str(
+        ui,
+        "kake_family",
+        &mut st.config.pattern_family,
+        &[
+            ("kakeami-v8", "Kakeami v8"),
+            ("nawa-ami", "Nawa-ami"),
+            ("kakeami-4", "Kakeami 4L"),
+            ("kakeami-cluster", "Kakeami Cluster"),
+        ],
+    );
+    if family_changed {
+        on_family_changed(st);
+    }
+    edited |= family_changed;
+
+    row_label(ui, t, "Finish");
+    edited |= combo_str(
+        ui,
+        "kake_finish",
+        &mut st.config.finish_mode,
+        &[
+            ("clean", "Clean"),
+            ("sugomi", "Sugomi Grain"),
+            ("pencil", "Shibufude v3 Pencil"),
+            ("macroDot", "Macro Stipple"),
+        ],
+    );
+
+    row_label(ui, t, "Density Map");
+    edited |= combo_str(
+        ui,
+        "kake_density_preset",
+        &mut st.config.preset,
+        &[
+            ("linear-bt", "Linear Bottom→Top"),
+            ("linear-tb", "Linear Top→Bottom"),
+            ("radial", "Radial"),
+            ("vignette", "Vignette"),
+            ("diagonal", "Diagonal"),
+            ("bokeh", "Bokeh"),
+            ("ramp-9", "9-Step Ramp"),
+        ],
+    );
+
+    if st.config.pattern_family == "nawa-ami" {
+        row_label(ui, t, "Nawa Style");
+        edited |= combo_str(
+            ui,
+            "kake_nawa_style",
+            &mut st.config.nawa_tone_style,
+            &[("normal", "Normal (60L)"), ("denseWhite", "Dense White (濃白)"), ("paleWhite", "Pale White (淡白)")],
+        );
+    } else if st.config.pattern_family == "kakeami-v8" {
+        row_label(ui, t, "Patch Style");
+        edited |= combo_str(
+            ui,
+            "kake_patch_style",
+            &mut st.config.kake_patch_style,
+            &[("closed-4l", "Closed 4L"), ("closed-2l", "Closed 2L"), ("open", "Open"), ("continuous", "Continuous")],
+        );
+
+        row_label(ui, t, "Fade Mode");
+        edited |= combo_str(
+            ui,
+            "kake_fade_mode",
+            &mut st.config.kake_fade_mode,
+            &[("stipple", "Stipple"), ("gaussian", "Gaussian"), ("layers", "Layers")],
+        );
+    }
+
+    {
+        let mut cap = st.config.darken_cap;
+        let cap_resp = compact_slider(ui, t, "Density Cap", &mut cap, 5..=100, |s| s.suffix("%"));
+        #[cfg(test)]
+        capture("density_cap", cap_resp.rect);
+        if cap_resp.changed() {
+            st.config.darken_cap = cap;
+            edited = true;
+        }
+    }
+    {
+        let mut scale = st.config.nawa_scale;
+        if compact_slider(ui, t, "Scale", &mut scale, 0.4..=4.0, |s| s.fixed_decimals(2)).changed() {
+            st.config.nawa_scale = scale;
+            edited = true;
+        }
+    }
+    {
+        let mut angle = st.config.base_angle;
+        if compact_slider(ui, t, "Angle", &mut angle, -90.0..=90.0, |s| s.suffix("°").fixed_decimals(1)).changed() {
+            st.config.base_angle = angle;
+            edited = true;
+        }
+    }
+    {
+        let mut sw = st.config.stroke_width;
+        if compact_slider(ui, t, "Stroke Width", &mut sw, 0.4..=4.0, |s| s.fixed_decimals(2)).changed() {
+            st.config.stroke_width = sw;
+            edited = true;
+        }
+    }
+
+    row_label(ui, t, "Seed");
+    ui.horizontal_wrapped(|ui| {
+        let mut seed = st.config.seed;
+        if ui.add(egui::DragValue::new(&mut seed).speed(1)).changed() {
+            st.config.seed = seed;
+            edited = true;
+        }
+        if ui.button("Dice").clicked() {
+            st.config.seed = st.config.seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223) % 999_999;
+            edited = true;
+        }
+    });
+
+    row_label(ui, t, "Ink Color");
+    ui.horizontal_wrapped(|ui| {
+        if ui.color_edit_button_rgba_unmultiplied(&mut st.color).changed() {
+            edited = true;
+        }
+    });
+
+    edited
+}
+
+/// Wide-dock parameter layout: the original two-column `egui::Grid` (unchanged for panels wide
+/// enough to fit it).
+fn params_grid(ui: &mut egui::Ui, st: &mut KakeamiPanelUi, t: Tokens) -> bool {
+    let mut edited = false;
+    egui::Grid::new("kakeami_params_grid").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
+        row_label(ui, t, "Family");
+        let family_changed = combo_str(
+            ui,
+            "kake_family",
+            &mut st.config.pattern_family,
+            &[
+                ("kakeami-v8", "Kakeami v8"),
+                ("nawa-ami", "Nawa-ami"),
+                ("kakeami-4", "Kakeami 4L"),
+                ("kakeami-cluster", "Kakeami Cluster"),
+            ],
+        );
+        if family_changed {
+            // ТЗ-1 Задача 3: the stale preset chip must stop glowing and a switch to
+            // `nawa-ami` must normalize the inherited Kakeami fields.
+            on_family_changed(st);
+        }
+        edited |= family_changed;
+        ui.end_row();
+
+        row_label(ui, t, "Finish");
+        edited |= combo_str(
+            ui,
+            "kake_finish",
+            &mut st.config.finish_mode,
+            &[
+                ("clean", "Clean"),
+                ("sugomi", "Sugomi Grain"),
+                ("pencil", "Shibufude v3 Pencil"),
+                ("macroDot", "Macro Stipple"),
+            ],
+        );
+        ui.end_row();
+
+        row_label(ui, t, "Density Map");
+        edited |= combo_str(
+            ui,
+            "kake_density_preset",
+            &mut st.config.preset,
+            &[
+                ("linear-bt", "Linear Bottom→Top"),
+                ("linear-tb", "Linear Top→Bottom"),
+                ("radial", "Radial"),
+                ("vignette", "Vignette"),
+                ("diagonal", "Diagonal"),
+                ("bokeh", "Bokeh"),
+                ("ramp-9", "9-Step Ramp"),
+            ],
+        );
+        ui.end_row();
+
+        if st.config.pattern_family == "nawa-ami" {
+            row_label(ui, t, "Nawa Style");
+            edited |= combo_str(
+                ui,
+                "kake_nawa_style",
+                &mut st.config.nawa_tone_style,
+                &[("normal", "Normal (60L)"), ("denseWhite", "Dense White (濃白)"), ("paleWhite", "Pale White (淡白)")],
+            );
+            ui.end_row();
+        } else if st.config.pattern_family == "kakeami-v8" {
+            row_label(ui, t, "Patch Style");
+            edited |= combo_str(
+                ui,
+                "kake_patch_style",
+                &mut st.config.kake_patch_style,
+                &[("closed-4l", "Closed 4L"), ("closed-2l", "Closed 2L"), ("open", "Open"), ("continuous", "Continuous")],
+            );
+            ui.end_row();
+
+            row_label(ui, t, "Fade Mode");
+            edited |= combo_str(
+                ui,
+                "kake_fade_mode",
+                &mut st.config.kake_fade_mode,
+                &[("stipple", "Stipple"), ("gaussian", "Gaussian"), ("layers", "Layers")],
+            );
+            ui.end_row();
+        }
+
+        row_label(ui, t, "Density Cap");
+        let mut cap = st.config.darken_cap;
+        let cap_resp = ui.add(egui::Slider::new(&mut cap, 5..=100).suffix("%"));
+        #[cfg(test)]
+        capture("density_cap", cap_resp.rect);
+        if cap_resp.changed() {
+            st.config.darken_cap = cap;
+            edited = true;
+        }
+        ui.end_row();
+
+        row_label(ui, t, "Scale");
+        let mut scale = st.config.nawa_scale;
+        if ui.add(egui::Slider::new(&mut scale, 0.4..=4.0).fixed_decimals(2)).changed() {
+            st.config.nawa_scale = scale;
+            edited = true;
+        }
+        ui.end_row();
+
+        row_label(ui, t, "Angle");
+        let mut angle = st.config.base_angle;
+        if ui.add(egui::Slider::new(&mut angle, -90.0..=90.0).suffix("°").fixed_decimals(1)).changed() {
+            st.config.base_angle = angle;
+            edited = true;
+        }
+        ui.end_row();
+
+        row_label(ui, t, "Stroke Width");
+        let mut sw = st.config.stroke_width;
+        if ui.add(egui::Slider::new(&mut sw, 0.4..=4.0).fixed_decimals(2)).changed() {
+            st.config.stroke_width = sw;
+            edited = true;
+        }
+        ui.end_row();
+
+        row_label(ui, t, "Seed");
+        ui.horizontal_wrapped(|ui| {
+            let mut seed = st.config.seed;
+            if ui.add(egui::DragValue::new(&mut seed).speed(1)).changed() {
+                st.config.seed = seed;
+                edited = true;
+            }
+            if ui.button("Dice").clicked() {
+                st.config.seed = st.config.seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223) % 999_999;
+                edited = true;
+            }
+        });
+        ui.end_row();
+
+        row_label(ui, t, "Ink Color");
+        if ui.color_edit_button_rgba_unmultiplied(&mut st.color).changed() {
+            edited = true;
+        }
+        ui.end_row();
+    });
+    edited
+}
+
 /// Renders the starter Kakeami / Nawa-ami panel and returns commands to dispatch.
 pub fn panel(ui: &mut egui::Ui, st: &mut KakeamiPanelUi, target: Option<&KakeamiTargetInfo>) -> Vec<crate::OutCommand> {
     let t = Tokens::get(ui.ctx());
@@ -253,172 +622,64 @@ pub fn panel(ui: &mut egui::Ui, st: &mut KakeamiPanelUi, target: Option<&Kakeami
 
     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
         ui.spacing_mut().item_spacing.y = 6.0;
+        let avail_w = ui.available_width().max(120.0);
+        let narrow = avail_w < 290.0;
 
-        // 1. Starter Presets (6 curated presets)
+        // 1. Starter Presets (6 curated presets): on a narrow dock one full-width column per
+        // preset — long names must never widen the `ScrollArea` past the dock edge
+        // (ТЗ-2 Задача 2).
         ui.label(egui::RichText::new("Presets").strong().size(12.0));
-        egui::Grid::new("kakeami_presets_grid").num_columns(2).spacing([6.0, 5.0]).show(ui, |ui| {
-            let btn_w = ((ui.available_width() - 6.0) * 0.5).max(80.0);
-            for (idx, pr) in PRESETS.iter().enumerate() {
+        if narrow {
+            for pr in PRESETS.iter() {
                 let selected = st.preset_id == pr.id;
                 let btn = egui::Button::new(egui::RichText::new(pr.label).size(11.0))
                     .selected(selected)
-                    .min_size(egui::vec2(btn_w, 24.0));
-                if ui.add(btn).clicked() {
+                    .truncate()
+                    .min_size(egui::vec2(avail_w, 24.0));
+                let resp = ui.add(btn).on_hover_text(pr.label);
+                #[cfg(test)]
+                capture("preset", resp.rect);
+                if resp.clicked() {
                     st.preset_id = pr.id.to_string();
                     st.config = preset_config(pr.id);
                     edited = true;
                 }
-                if idx % 2 == 1 {
-                    ui.end_row();
-                }
             }
-        });
+        } else {
+            egui::Grid::new("kakeami_presets_grid").num_columns(2).spacing([6.0, 5.0]).show(ui, |ui| {
+                let btn_w = ((ui.available_width() - 6.0) * 0.5).max(80.0);
+                for (idx, pr) in PRESETS.iter().enumerate() {
+                    let selected = st.preset_id == pr.id;
+                    let btn = egui::Button::new(egui::RichText::new(pr.label).size(11.0))
+                        .selected(selected)
+                        .truncate()
+                        .min_size(egui::vec2(btn_w, 24.0));
+                    let resp = ui.add(btn).on_hover_text(pr.label);
+                    if idx == 0 || idx == PRESETS.len() - 1 {
+                        #[cfg(test)]
+                        capture("preset", resp.rect);
+                    }
+                    if resp.clicked() {
+                        st.preset_id = pr.id.to_string();
+                        st.config = preset_config(pr.id);
+                        edited = true;
+                    }
+                    if idx % 2 == 1 {
+                        ui.end_row();
+                    }
+                }
+            });
+        }
 
         ui.separator();
 
-        // 2. Core parameters
-        egui::Grid::new("kakeami_params_grid").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
-            row_label(ui, t, "Family");
-            let family_changed = combo_str(
-                ui,
-                "kake_family",
-                &mut st.config.pattern_family,
-                &[
-                    ("kakeami-v8", "Kakeami v8"),
-                    ("nawa-ami", "Nawa-ami"),
-                    ("kakeami-4", "Kakeami 4L"),
-                    ("kakeami-cluster", "Kakeami Cluster"),
-                ],
-            );
-            if family_changed {
-                // ТЗ-1 Задача 3: the stale preset chip must stop glowing and a switch to
-                // `nawa-ami` must normalize the inherited Kakeami fields.
-                on_family_changed(st);
-            }
-            edited |= family_changed;
-            ui.end_row();
-
-            row_label(ui, t, "Finish");
-            edited |= combo_str(
-                ui,
-                "kake_finish",
-                &mut st.config.finish_mode,
-                &[
-                    ("clean", "Clean"),
-                    ("sugomi", "Sugomi Grain"),
-                    ("pencil", "Shibufude v3 Pencil"),
-                    ("macroDot", "Macro Stipple"),
-                ],
-            );
-            ui.end_row();
-
-            row_label(ui, t, "Density Map");
-            edited |= combo_str(
-                ui,
-                "kake_density_preset",
-                &mut st.config.preset,
-                &[
-                    ("linear-bt", "Linear Bottom→Top"),
-                    ("linear-tb", "Linear Top→Bottom"),
-                    ("radial", "Radial"),
-                    ("vignette", "Vignette"),
-                    ("diagonal", "Diagonal"),
-                    ("bokeh", "Bokeh"),
-                    ("ramp-9", "9-Step Ramp"),
-                ],
-            );
-            ui.end_row();
-
-            if st.config.pattern_family == "nawa-ami" {
-                row_label(ui, t, "Nawa Style");
-                edited |= combo_str(
-                    ui,
-                    "kake_nawa_style",
-                    &mut st.config.nawa_tone_style,
-                    &[
-                        ("normal", "Normal (60L)"),
-                        ("denseWhite", "Dense White (濃白)"),
-                        ("paleWhite", "Pale White (淡白)"),
-                    ],
-                );
-                ui.end_row();
-            } else if st.config.pattern_family == "kakeami-v8" {
-                row_label(ui, t, "Patch Style");
-                edited |= combo_str(
-                    ui,
-                    "kake_patch_style",
-                    &mut st.config.kake_patch_style,
-                    &[
-                        ("closed-4l", "Closed 4L"),
-                        ("closed-2l", "Closed 2L"),
-                        ("open", "Open"),
-                        ("continuous", "Continuous"),
-                    ],
-                );
-                ui.end_row();
-
-                row_label(ui, t, "Fade Mode");
-                edited |= combo_str(
-                    ui,
-                    "kake_fade_mode",
-                    &mut st.config.kake_fade_mode,
-                    &[("stipple", "Stipple"), ("gaussian", "Gaussian"), ("layers", "Layers")],
-                );
-                ui.end_row();
-            }
-
-            row_label(ui, t, "Density Cap");
-            let mut cap = st.config.darken_cap;
-            if ui.add(egui::Slider::new(&mut cap, 5..=100).suffix("%")).changed() {
-                st.config.darken_cap = cap;
-                edited = true;
-            }
-            ui.end_row();
-
-            row_label(ui, t, "Scale");
-            let mut scale = st.config.nawa_scale;
-            if ui.add(egui::Slider::new(&mut scale, 0.4..=4.0).fixed_decimals(2)).changed() {
-                st.config.nawa_scale = scale;
-                edited = true;
-            }
-            ui.end_row();
-
-            row_label(ui, t, "Angle");
-            let mut angle = st.config.base_angle;
-            if ui.add(egui::Slider::new(&mut angle, -90.0..=90.0).suffix("°").fixed_decimals(1)).changed() {
-                st.config.base_angle = angle;
-                edited = true;
-            }
-            ui.end_row();
-
-            row_label(ui, t, "Stroke Width");
-            let mut sw = st.config.stroke_width;
-            if ui.add(egui::Slider::new(&mut sw, 0.4..=4.0).fixed_decimals(2)).changed() {
-                st.config.stroke_width = sw;
-                edited = true;
-            }
-            ui.end_row();
-
-            row_label(ui, t, "Seed");
-            ui.horizontal(|ui| {
-                let mut seed = st.config.seed;
-                if ui.add(egui::DragValue::new(&mut seed).speed(1)).changed() {
-                    st.config.seed = seed;
-                    edited = true;
-                }
-                if ui.button("Dice").clicked() {
-                    st.config.seed = st.config.seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223) % 999_999;
-                    edited = true;
-                }
-            });
-            ui.end_row();
-
-            row_label(ui, t, "Ink Color");
-            if ui.color_edit_button_rgba_unmultiplied(&mut st.color).changed() {
-                edited = true;
-            }
-            ui.end_row();
-        });
+        // 2. Core parameters: narrow docks switch from the 2-column grid to the vertical
+        // "label above + control below" layout (ТЗ-2 Задача 2).
+        if avail_w < 295.0 {
+            edited |= params_compact(ui, st, t);
+        } else {
+            edited |= params_grid(ui, st, t);
+        }
 
         ui.horizontal_wrapped(|ui| {
             let mut pencil = st.config.finish_mode == "pencil";
@@ -439,8 +700,9 @@ pub fn panel(ui: &mut egui::Ui, st: &mut KakeamiPanelUi, target: Option<&Kakeami
 
         ui.separator();
 
-        // 3. Actions
-        ui.horizontal(|ui| {
+        // 3. Actions: wrapped so `New Kakeami Layer` / `Rasterize` move to the next line on a
+        // narrow dock instead of clipping on the right (ТЗ-2 Задача 2).
+        ui.horizontal_wrapped(|ui| {
             let create_label = if target.is_some() { "New Kakeami Layer" } else { "Create Kakeami Layer" };
             if ui.button(egui::RichText::new(create_label).strong()).clicked() {
                 let name = if st.name.trim().is_empty() {
@@ -464,27 +726,18 @@ pub fn panel(ui: &mut egui::Ui, st: &mut KakeamiPanelUi, target: Option<&Kakeami
                 ));
             }
             if let Some(info) = target {
-                if ui.button("Rasterize").clicked() {
+                let rasterize_resp = ui.button("Rasterize");
+                #[cfg(test)]
+                capture("rasterize", rasterize_resp.rect);
+                if rasterize_resp.clicked() {
                     cmds.push(crate::OutCommand::new("layer.rasterize.layer", json!({"layer": info.layer_id.0})));
                 }
             }
         });
 
-        if edited
-            && let Some(info) = target
-        {
-            cmds.push(crate::OutCommand::new(
-                CMD_UPDATE,
-                json!({
-                    "layer": info.layer_id.0,
-                    "config": st.config,
-                    "color": st.color,
-                    "dpiSync": st.dpi_sync,
-                    "clipped": st.clipped,
-                    "coalesce": format!("kakeami-panel:{}:{}", info.doc_id.0, info.layer_id.0),
-                }),
-            ));
-        }
+        // ТЗ-2 Задача 1: fast drag preview emission (throttled `preview: true` while held, one
+        // final `preview: false` on release).
+        emit_kakeami_update(ui, st, target, edited, &mut cmds);
     });
 
     cmds
@@ -534,5 +787,114 @@ mod tests {
         assert!(st.preset_id.is_empty(), "the stale preset chip must stop glowing");
         assert!(!st.config.seamless, "kakeami-4 keeps its own seamless=false");
         assert!((st.config.nawa_rope_width - 28.0).abs() < 1e-9, "kakeami rope width untouched");
+    }
+
+    fn target() -> KakeamiTargetInfo {
+        KakeamiTargetInfo { doc_id: BridgeDocId(1), layer_id: LayerId(7), layer: KakeamiLayer::default(), clipped: false }
+    }
+
+    fn clear_capture() {
+        TEST_WIDGET_RECTS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+
+    fn captured(name: &str) -> Vec<egui::Rect> {
+        TEST_WIDGET_RECTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|(n, _)| *n == name)
+            .map(|(_, r)| *r)
+            .collect()
+    }
+
+    /// ТЗ-2 Задача 2: at a 250 px dock width the whole form must draw inside the dock — no
+    /// preset button, slider, checkbox or the `Rasterize` action may run past the right edge.
+    #[test]
+    fn panel_at_250_px_keeps_presets_and_rasterize_inside_the_dock() {
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(250.0, 900.0));
+        let mut st = KakeamiPanelUi::default();
+        let tgt = target();
+        let mut out_cmds = Vec::new();
+        let input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+        let mut full = ctx.run_ui(input, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                clear_capture();
+                out_cmds = panel(ui, &mut st, Some(&tgt));
+            });
+        });
+        full.textures_delta.clear();
+        assert!(out_cmds.is_empty(), "an idle frame must not dispatch kakeami updates");
+
+        // Presets and Rasterize were captured and stay inside the dock width.
+        assert!(captured("preset").len() >= 2, "preset buttons must be captured on the narrow dock");
+        assert_eq!(captured("rasterize").len(), 1, "the Rasterize button must be captured");
+        for (name, rect) in TEST_WIDGET_RECTS.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+            assert!(rect.right() <= 251.5, "{name} overflows the 250 px dock: {rect:?}");
+        }
+
+        // No drawn shape at all may pass the 250 px dock edge (covers sliders, combos, labels).
+        let max_right = full.shapes.iter().map(|cs| cs.shape.visual_bounding_rect().right()).fold(0.0_f32, f32::max);
+        assert!(max_right <= 251.5, "panel content overflowed the 250 px dock (right edge {max_right})");
+    }
+
+    /// ТЗ-2 Задача 1: with the pointer held a slider change streams `"preview": true`
+    /// (throttled to 55 ms); on release exactly one final `"preview": false` is sent and the
+    /// latch resets (no double commit on the next idle frame).
+    #[test]
+    fn panel_streams_preview_true_while_pointer_held_and_false_on_release() {
+        use egui::{Modifiers, PointerButton};
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(250.0, 900.0));
+        let mut st = KakeamiPanelUi::default();
+        let tgt = target();
+        let press = |pos: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        let frame = |st: &mut KakeamiPanelUi, events: Vec<egui::Event>, time: f64| -> Vec<crate::OutCommand> {
+            let mut cmds = Vec::new();
+            let input = egui::RawInput { screen_rect: Some(screen), events, time: Some(time), ..Default::default() };
+            let mut full = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    clear_capture();
+                    cmds = panel(ui, st, Some(&tgt));
+                });
+            });
+            full.textures_delta.clear();
+            cmds
+        };
+        let previews = |cmds: &[crate::OutCommand]| -> Vec<bool> {
+            cmds.iter()
+                .filter(|c| c.id == CMD_UPDATE)
+                .map(|c| c.params.get("preview").and_then(serde_json::Value::as_bool).unwrap_or(false))
+                .collect()
+        };
+
+        // Frame 1: idle render on the narrow dock locates the Density Cap slider track.
+        let _ = frame(&mut st, Vec::new(), 1.0);
+        let slider = captured("density_cap").pop().expect("the Density Cap slider must be drawn on the narrow dock");
+        let center = slider.center();
+
+        // Frame 2: pointer lands on the track (click jumps the value) while held -> exactly one
+        // throttled `preview: true` tick.
+        let cmds = frame(&mut st, vec![egui::Event::PointerMoved(center), press(center, true)], 1.10);
+        assert_eq!(previews(&cmds), vec![true], "a held-pointer edit must stream preview:true");
+        assert!(st.pending_full_render, "the drag must latch the pending full render");
+
+        // Frame 3: still held 20 ms later, the drag continues -> throttled to 55 ms, no tick.
+        let cmds = frame(&mut st, vec![egui::Event::PointerMoved(center + egui::vec2(12.0, 0.0))], 1.12);
+        assert!(cmds.is_empty(), "preview ticks must be throttled to 55 ms, got {cmds:?}");
+
+        // Frame 4: release -> exactly one final preview:false and the latch resets.
+        let cmds = frame(&mut st, vec![press(center, false)], 1.20);
+        assert_eq!(previews(&cmds), vec![false], "release must commit exactly one full render");
+        assert!(!st.pending_full_render, "the pending latch must reset after the commit");
+
+        // Frame 5: idle -> no double commit.
+        let cmds = frame(&mut st, Vec::new(), 1.30);
+        assert!(cmds.is_empty(), "no double commit on idle frames");
     }
 }

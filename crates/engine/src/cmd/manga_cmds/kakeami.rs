@@ -17,7 +17,7 @@ pub const UPDATE: &str = "layer.kakeami.update";
 const EAGER_CACHE_MAX_PIXELS: i64 = 16_000_000;
 
 const CREATE_PARAMS: &str = r##"{"config":object?,"color":color?,"origin":[f32,f32]?,"dpiSync":bool?,"fillFrame":[i32,i32,i32,i32]?,"clipped":bool?,"name":text?} → {layer,bounds}"##;
-const UPDATE_PARAMS: &str = r##"{"layer":id?,"config":object?,"color":color?,"origin":[f32,f32]?,"dpiSync":bool?,"fillFrame":[i32,i32,i32,i32]|null?,"clipped":bool?,"coalesce":text?} → {layer,bounds}"##;
+const UPDATE_PARAMS: &str = r##"{"layer":id?,"config":object?,"color":color?,"origin":[f32,f32]?,"dpiSync":bool?,"fillFrame":[i32,i32,i32,i32]|null?,"clipped":bool?,"coalesce":text?,"preview":bool?} → {layer,bounds}"##;
 
 fn has_doc(s: &Session) -> std::result::Result<(), String> {
     s.active().map(|_| ()).ok_or_else(|| "no document open".into())
@@ -82,6 +82,17 @@ fn maybe_build_cache(layer_id: LayerId, k: &KakeamiLayer, frame: Rect, doc_dpi: 
         return None;
     }
     photocraft_compose::kakeami::render_gray8_surface(layer_id, k, frame, doc_dpi, None)
+}
+
+/// Fast drag-preview cache (`preview == true`, ТЗ-2 Задача 1): renders the heavy `kakeami-core`
+/// pattern through the `<= 1024 px` proxy into a full 1:1 `GRAY8` surface over `frame`. Frames
+/// above [`EAGER_CACHE_MAX_PIXELS`] (checked in the compose preview path) keep `cache = None` —
+/// a drag must never allocate a 200 MB surface on a 17000×12000 canvas.
+fn maybe_build_preview_cache(layer_id: LayerId, k: &KakeamiLayer, frame: Rect, doc_dpi: f32) -> Option<Surface> {
+    if frame.is_empty() {
+        return None;
+    }
+    photocraft_compose::kakeami::render_gray8_surface_preview(layer_id, k, frame, doc_dpi, None)
 }
 
 fn run_create(s: &mut Session, p: &Value) -> Result<Value> {
@@ -155,6 +166,10 @@ fn run_update(s: &mut Session, p: &Value) -> Result<Value> {
         }
     };
 
+    // ТЗ-2 Задача 1: fast drag previews stream throttled `"preview": true` ticks and one final
+    // explicit `"preview": false` (absent on unrelated updates).
+    let preview = p.get("preview").and_then(Value::as_bool).unwrap_or(false);
+
     let (mut next_k, canvas, doc_dpi, effective_frame, next_clipped) = {
         let st = s.active().ok_or(EngineError::NoDocument)?;
         let layer = st.doc.layer(target_id).ok_or(EngineError::NoLayer(target_id))?;
@@ -188,6 +203,12 @@ fn run_update(s: &mut Session, p: &Value) -> Result<Value> {
         if geom_changed {
             next.cache = None;
         }
+        if !preview && p.get("preview").is_some() {
+            // Final full-resolution commit of a drag: the last preview tick already wrote this
+            // exact config, so `geom_changed` alone would keep the blurry proxy cache alive.
+            // Drop it explicitly and rebuild the exact 1:1 cache below.
+            next.cache = None;
+        }
         let canvas = st.doc.bounds();
         let frame = photocraft_compose::kakeami::effective_frame(layer, &next, canvas);
         let clipped = p.get("clipped").and_then(Value::as_bool);
@@ -195,7 +216,11 @@ fn run_update(s: &mut Session, p: &Value) -> Result<Value> {
     };
 
     if next_k.cache.is_none() {
-        next_k.cache = maybe_build_cache(target_id, &next_k, effective_frame, doc_dpi);
+        next_k.cache = if preview {
+            maybe_build_preview_cache(target_id, &next_k, effective_frame, doc_dpi)
+        } else {
+            maybe_build_cache(target_id, &next_k, effective_frame, doc_dpi)
+        };
     }
     let _ = canvas;
 
@@ -320,6 +345,87 @@ mod tests {
             panic!("expected Kakeami after redo");
         };
         assert_eq!(k_redo.color, [0.2, 0.3, 0.8, 0.9]);
+    }
+
+    /// ТЗ-2 Задача 1: a slider drag streams `"preview": true` ticks through the `<= 1024 px`
+    /// proxy cache (still 1:1 over the frame for GPU `SurfaceRef::Doc(cache)`), the final
+    /// `"preview": false` rebuilds the exact full cache, and the whole drag collapses into ONE
+    /// undo step (no undo spam from the preview ticks).
+    #[test]
+    fn kakeami_preview_drag_builds_proxy_cache_and_collapses_into_one_undo_step() {
+        let mut s = Session::new();
+        // A small `fillFrame` keeps `layer.kakeami.create` cheap; the drag then grows it over a
+        // large 2048×2048 frame whose long side exceeds the 1024 px proxy cap.
+        s.execute("file.new", json!({"width": 2048, "height": 2048})).unwrap();
+        let created = s
+            .execute(
+                super::CREATE,
+                json!({"name": "Kakeami Preview", "color": [0.0, 0.0, 0.0, 1.0], "fillFrame": [0, 0, 512, 512]}),
+            )
+            .unwrap();
+        let lid = LayerId(created["layer"].as_u64().unwrap());
+
+        let mut cfg = KakeamiConfig::default();
+        cfg.pattern_family = "nawa-ami".into();
+        cfg.finish_mode = "pencil".into();
+        cfg.preset = "linear-bt".into();
+        cfg.nawa_tone_style = "denseWhite".into();
+        cfg.seamless = true;
+        cfg.one_bit_mode = false;
+        let coalesce = format!("kakeami-panel:1:{}", lid.0);
+
+        // Three throttled preview ticks …
+        for _ in 0..3 {
+            s.execute(
+                super::UPDATE,
+                json!({"layer": lid.0, "config": cfg, "fillFrame": [0, 0, 2048, 2048], "coalesce": coalesce, "preview": true}),
+            )
+            .unwrap();
+        }
+        {
+            let st = s.active().unwrap();
+            let LayerContent::Kakeami(k) = &st.doc.layer(lid).unwrap().content else {
+                panic!("expected LayerContent::Kakeami");
+            };
+            let cache = k
+                .cache
+                .as_ref()
+                .expect("preview:true for a 2048×2048 frame must build the fast proxy cache, not stay empty");
+            assert_eq!(cache.format(), PixelFormat::GRAY8);
+            assert_eq!(
+                cache.tile_count(),
+                8 * 8,
+                "the proxy cache must keep full 1:1 frame coverage for GPU SurfaceRef::Doc(cache) (ceil(2048/256)=8)"
+            );
+        }
+
+        // … then the final explicit preview:false rebuilds the exact full cache.
+        s.execute(
+            super::UPDATE,
+            json!({"layer": lid.0, "config": cfg, "fillFrame": [0, 0, 2048, 2048], "coalesce": coalesce, "preview": false}),
+        )
+        .unwrap();
+        {
+            let st = s.active().unwrap();
+            let LayerContent::Kakeami(k) = &st.doc.layer(lid).unwrap().content else {
+                panic!("expected LayerContent::Kakeami");
+            };
+            assert!(
+                k.cache.as_ref().is_some_and(|c| c.format() == PixelFormat::GRAY8 && c.tile_count() > 0),
+                "preview:false must rebuild the exact full-resolution cache"
+            );
+        }
+
+        // No undo spam: all 4 updates share the panel coalesce key, so ONE undo reverts the
+        // whole drag back to the pre-drag config.
+        s.execute("edit.undo", json!({})).unwrap();
+        let st = s.active().unwrap();
+        let LayerContent::Kakeami(k) = &st.doc.layer(lid).unwrap().content else {
+            panic!("expected Kakeami after undo");
+        };
+        assert_eq!(k.config, KakeamiConfig::default(), "one undo must revert the whole preview drag");
+        // The pre-drag layer had the small eager `512²` cache from `layer.kakeami.create`.
+        assert_eq!(k.cache.as_ref().map(|c| c.tile_count()), Some(2 * 2), "one undo must restore the pre-drag small frame cache");
     }
 
     #[test]

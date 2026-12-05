@@ -682,9 +682,17 @@ mod native {
         {
             app.manga.ui.kakeami_ui.active_tab = ToneDockTab::Kakeami;
         }
-        ui.horizontal(|ui| {
-            ui.selectable_value(&mut app.manga.ui.kakeami_ui.active_tab, ToneDockTab::Screentones, "Screentones");
-            ui.selectable_value(&mut app.manga.ui.kakeami_ui.active_tab, ToneDockTab::Kakeami, "Kakeami / Nawa-ami");
+        // ТЗ-2 Задача 2: the tab row must never rip the ScrollArea wider than the dock — wrap
+        // on narrow widths and use compact labels so no letters get cut ("Kakeami / Nawa-a").
+        ui.horizontal_wrapped(|ui| {
+            let avail_w = ui.available_width();
+            let compact = avail_w < 265.0;
+            let tones_label = if compact && avail_w < 200.0 { "Tones" } else { "Screentones" };
+            let tones_resp = ui.selectable_value(&mut app.manga.ui.kakeami_ui.active_tab, ToneDockTab::Screentones, tones_label);
+            let _ = if compact { tones_resp.on_hover_text("Screentones") } else { tones_resp };
+            let kake_label = if compact { "Kake / Nawa" } else { "Kakeami / Nawa-ami" };
+            let kake_resp = ui.selectable_value(&mut app.manga.ui.kakeami_ui.active_tab, ToneDockTab::Kakeami, kake_label);
+            let _ = if compact { kake_resp.on_hover_text("Kakeami / Nawa-ami") } else { kake_resp };
         });
         ui.separator();
         if app.manga.ui.kakeami_ui.active_tab == ToneDockTab::Kakeami {
@@ -2199,7 +2207,12 @@ mod native {
         }
 
         let pointer_down = ctx.input(|i| i.pointer.primary_down());
-        if app.manga.ui.sfx_panel.pending_full_render && !pointer_down {
+        // ТЗ-1 Задача 2 (follow-up): an open popup (e.g. the colour picker) keeps the edit
+        // interactive — neither the pending flush below nor the abnormal-drag safety net may
+        // commit `preview: false` while any popup is open, matching `sfx_panel::panel`'s
+        // `sfx_edit_is_interactive` gate.
+        let popup_open = egui::Popup::is_any_open(ctx);
+        if app.manga.ui.sfx_panel.pending_full_render && !pointer_down && !popup_open {
             app.manga.ui.sfx_panel.pending_full_render = false;
             if let Some((doc_id, layer_id)) = app.manga.ui.sfx_panel.pending_full_target.take() {
                 let live = app
@@ -2235,7 +2248,9 @@ mod native {
         }
         // Safety net: if a live GPU preview drag ended abnormally (focus loss / alt-tab / widget
         // blur without a release event) and no async bake is running, flush full-res commit.
+        // While a popup is open (colour picker mid-edit) the commit stays deferred.
         if !pointer_down
+            && !popup_open
             && !app.manga.sfx_gpu_async_bake.is_active()
             && !app.manga.ui.sfx_gizmo.has_active_drag()
             && !app.manga.ui.sfx_panel.pending_full_render
@@ -2719,9 +2734,14 @@ mod native {
             return;
         }
         // Small test viewports keep the canvas free: the dock would cover the whole document.
-        if canvas_rect.width() <= 320.0 || canvas_rect.height() <= 240.0 {
+        // ТЗ-2 Задача 3: softened from 320×240 so a narrow (~250 px) right panel resizing the
+        // canvas below the old threshold can never accidentally hide the Nakama Dock.
+        if canvas_rect.width() <= 240.0 || canvas_rect.height() <= 160.0 {
             return;
         }
+        // `app.drag` / `app.live_stroke` / `press_stroke` are canvas-only strokes (set by
+        // `canvas/tool_input.rs`), so dragging sliders in the right panel never dims the dock —
+        // only real canvas strokes and gizmo drags do.
         let is_stroke_active = app.live_stroke.is_some()
             || app.press_stroke
             || app.drag.is_some()

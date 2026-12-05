@@ -28,6 +28,21 @@ const SURFACE_LRU_CAP: usize = 4;
 /// Maximum `GRAY8` cache pixels built automatically on the GPU read path (64 MiB at 1 B/px).
 const MAX_AUTO_CACHE_PIXELS: i64 = 64_000_000;
 
+/// Long-side cap of the fast drag-preview proxy buffer (`preview == true`, ТЗ-2 Задача 1): the
+/// heavy `kakeami-core` pattern is generated into a buffer no longer than 1024 px, which then
+/// upscales into a full 1:1 `GRAY8` surface over `frame`.
+pub const PREVIEW_MAX_SIDE: i32 = 1024;
+/// Fast drag previews never allocate a cache above this many pixels (16 MiB at 1 B/px): a
+/// `17000×12000` drag must keep `cache = None` instead of allocating a 200 MB surface.
+pub const PREVIEW_MAX_CACHE_PIXELS: i64 = 16_000_000;
+
+/// Scale factor mapping `frame` onto the fast drag-preview proxy buffer (`<= 1.0`; `1.0` when the
+/// frame is already small enough that the exact render is cheap).
+pub fn preview_proxy_scale(frame: Rect) -> f32 {
+    let long_side = frame.width().max(frame.height()).max(1);
+    (PREVIEW_MAX_SIDE as f32 / long_side as f32).min(1.0)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct SceneKey {
     layer_id: LayerId,
@@ -152,6 +167,109 @@ pub fn render_gray8_surface(
         ty += 2;
     }
     Some(surface)
+}
+
+/// Builds the fast drag-preview `GRAY8` cache for `frame` (`preview == true`, ТЗ-2 Задача 1).
+///
+/// The heavy `kakeami-core` pattern is generated once into a reduced proxy buffer
+/// (`<= [`PREVIEW_MAX_SIDE`] px on the long side) and then nearest-neighbour upscaled into a full
+/// 1:1 `GRAY8` surface covering `frame`, so the GPU keeps sampling `k.cache` 1:1 in document
+/// coordinates (`SurfaceRef::Doc(cache)` must never see a shrunken rect, otherwise the whole
+/// pattern would collapse into the top-left `1024×1024` corner of a 17K sheet). Frames above
+/// [`PREVIEW_MAX_CACHE_PIXELS`] return `None` — a drag must not allocate a 200 MB surface; the
+/// exact 1:1 cache is built by [`render_gray8_surface`] on the final `preview == false` update.
+pub fn render_gray8_surface_preview(
+    layer_id: LayerId,
+    k: &KakeamiLayer,
+    frame: Rect,
+    doc_dpi: f32,
+    cancel: Option<&AtomicBool>,
+) -> Option<Surface> {
+    if frame.is_empty() {
+        return Some(Surface::new(PixelFormat::GRAY8));
+    }
+    if i64::from(frame.width()) * i64::from(frame.height()) > PREVIEW_MAX_CACHE_PIXELS {
+        return None;
+    }
+    let scale = preview_proxy_scale(frame);
+    if scale >= 1.0 {
+        // Small frame: the exact path is already cheap enough for a drag tick.
+        return render_gray8_surface(layer_id, k, frame, doc_dpi, cancel);
+    }
+    let pw = ((frame.width() as f32 * scale).ceil() as i32).clamp(1, PREVIEW_MAX_SIDE);
+    let ph = ((frame.height() as f32 * scale).ceil() as i32).clamp(1, PREVIEW_MAX_SIDE);
+
+    // Mirror `scale_for_downsample`'s spatial scaling (plus the same `dpi_sync` factor the exact
+    // path applies in `effective_config`) so the upscaled proxy keeps the character of the full
+    // render: ropes/spokes stay proportionally sized and the `PreparedScene` LRU key stays
+    // distinct from the exact-render scene.
+    let mut cfg = k.config.clone();
+    cfg.width = pw as u32;
+    cfg.height = ph as u32;
+    let dpi_factor = if k.dpi_sync && doc_dpi.is_finite() && doc_dpi > 0.0 { f64::from(doc_dpi) / 600.0 } else { 1.0 };
+    cfg.nawa_scale = (cfg.nawa_scale * f64::from(scale) * dpi_factor).clamp(0.25, 8.0);
+    cfg.line_spacing = (cfg.line_spacing * f64::from(scale)).max(1.0);
+    cfg.cluster_size = (cfg.cluster_size * f64::from(scale)).max(8.0);
+    cfg.stroke_width = (cfg.stroke_width * f64::from(scale)).max(0.25);
+    let effective_dpi = if k.dpi_sync && doc_dpi.is_finite() && doc_dpi > 0.0 { doc_dpi } else { 600.0 };
+    let scene = prepared_scene(layer_id, &cfg, effective_dpi);
+    let mut scratch = RasterScratch::new();
+    let mut proxy = vec![0u8; pw as usize * ph as usize];
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return None;
+    }
+    // The proxy buffer is aligned to `frame.x0/y0`, so the pattern origin scales by `scale`.
+    let krect = KRect {
+        x: -f64::from(k.origin.0) * f64::from(scale),
+        y: -f64::from(k.origin.1) * f64::from(scale),
+        w: f64::from(pw),
+        h: f64::from(ph),
+    };
+    render_tile_gray_into(&scene, &cfg, krect, &mut scratch, &mut proxy);
+    // Polarity inversion once on the proxy: kakeami-core `0 = ink, 255 = paper` -> alpha `255 = ink`.
+    for px in proxy.iter_mut() {
+        *px = 255u8.saturating_sub(*px);
+    }
+    Some(upscale_proxy_to_surface(&proxy, pw, ph, frame, scale, cancel))
+}
+
+/// Nearest-neighbour upscales the inverted proxy block into a full 1:1 `GRAY8` surface covering
+/// `frame` (tile-aligned) so GPU `SurfaceRef::Doc(cache)` keeps honest 1:1 document coordinates.
+fn upscale_proxy_to_surface(proxy: &[u8], pw: i32, ph: i32, frame: Rect, scale: f32, cancel: Option<&AtomicBool>) -> Surface {
+    let mut surface = Surface::new(PixelFormat::GRAY8);
+    let tx0 = frame.x0.div_euclid(TILE_SIZE);
+    let ty0 = frame.y0.div_euclid(TILE_SIZE);
+    let tx1 = (frame.x1 - 1).div_euclid(TILE_SIZE) + 1;
+    let ty1 = (frame.y1 - 1).div_euclid(TILE_SIZE) + 1;
+    let mut ty = ty0;
+    while ty < ty1 {
+        let mut tx = tx0;
+        while tx < tx1 {
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                return surface;
+            }
+            let coord = TileCoord::new(tx, ty);
+            let clip = coord.rect().intersect(&frame);
+            if !clip.is_empty() {
+                let dst_x0 = (clip.x0 - coord.rect().x0) as usize;
+                let dst_y0 = (clip.y0 - coord.rect().y0) as usize;
+                let mut tile = surface.tile_mut(coord).bytes_mut();
+                let stride = TILE_SIZE as usize;
+                for row in 0..clip.height() as usize {
+                    let sy = (((clip.y0 - frame.y0 + row as i32) as f32 * scale) as usize).min(ph as usize - 1);
+                    let src_row = &proxy[sy * pw as usize..(sy + 1) * pw as usize];
+                    let dst_off = (dst_y0 + row) * stride + dst_x0;
+                    for (col, dst) in tile[dst_off..dst_off + clip.width() as usize].iter_mut().enumerate() {
+                        let sx = (((clip.x0 - frame.x0 + col as i32) as f32 * scale) as usize).min(pw as usize - 1);
+                        *dst = src_row[sx];
+                    }
+                }
+            }
+            tx += 1;
+        }
+        ty += 1;
+    }
+    surface
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -474,6 +592,41 @@ mod tests {
         let cached_mono = crate::render(&doc, bounds);
         let cache_diff = mono.px.iter().zip(&cached_mono.px).filter(|(a, b)| a != b).count();
         assert_eq!(cache_diff, 0, "4×256² GRAY8 cache differed from monolithic render by {cache_diff} px");
+    }
+
+    #[test]
+    fn preview_proxy_covers_frame_1_to_1_caps_long_side_and_skips_giant_frames() {
+        let mut cfg = KakeamiConfig::default();
+        cfg.pattern_family = "nawa-ami".into();
+        cfg.finish_mode = "pencil".into();
+        cfg.preset = "linear-bt".into();
+        cfg.nawa_tone_style = "denseWhite".into();
+        cfg.one_bit_mode = false;
+        cfg.seamless = true;
+        let mut k = KakeamiLayer::new(cfg);
+        k.dpi_sync = false;
+        let layer_id = photocraft_doc::LayerId::fresh();
+
+        // 3000×3000 (9 MP <= 16 MP) is a "big" frame whose long side far exceeds 1024 px: the
+        // preview must go through the reduced proxy while the cache itself stays 1:1.
+        let frame = Rect::new(0, 0, 3000, 3000);
+        let scale = super::preview_proxy_scale(frame);
+        assert!(scale < 1.0, "a 3000 px frame must be reduced for the proxy buffer");
+        let pw = (frame.width() as f32 * scale).ceil() as i32;
+        assert!(pw <= super::PREVIEW_MAX_SIDE, "proxy long side must stay <= 1024 px, got {pw}");
+
+        let preview = super::render_gray8_surface_preview(layer_id, &k, frame, 600.0, None).unwrap();
+        assert_eq!(preview.format(), PixelFormat::GRAY8);
+        // Full 1:1 frame coverage for GPU `SurfaceRef::Doc(cache)`: ceil(3000 / 256) = 12 tiles per axis.
+        assert_eq!(preview.tile_count(), 12 * 12, "preview cache must stay a full 1:1 frame-sized surface");
+        // The proxy must actually render ink (not an empty surface).
+        let mut alpha = Vec::new();
+        preview.read_region_into(Rect::new(0, 0, 256, 256), &mut alpha);
+        assert!(alpha.iter().any(|&a| a > 0.0), "the upscaled proxy must contain ink");
+
+        // Ultra-large frames must not allocate a 200 MB surface on a drag.
+        let huge = Rect::new(0, 0, 17000, 12000);
+        assert!(super::render_gray8_surface_preview(layer_id, &k, huge, 600.0, None).is_none());
     }
 
     trait ConfigExt {

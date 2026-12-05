@@ -305,7 +305,8 @@ fn apply_preset(st: &mut ScreentoneUi, preset: &photocraft_algo::screentone::Scr
 }
 
 fn draw_mode_row(ui: &mut egui::Ui, st: &mut ScreentoneUi, t: Tokens) {
-    ui.horizontal(|ui| {
+    // ТЗ-2 Задача 2: `Mode:` + two long chips exceed a ~250 px dock — wrap instead of clipping.
+    ui.horizontal_wrapped(|ui| {
         row(ui, t, tl!("Mode:"));
         if ui.selectable_label(st.spec.mode == ScreentoneMode::Shading, tl!("Manga / Shading")).clicked() {
             apply_mode(&mut st.spec, ScreentoneMode::Shading);
@@ -317,7 +318,8 @@ fn draw_mode_row(ui: &mut egui::Ui, st: &mut ScreentoneUi, t: Tokens) {
 }
 
 fn draw_engine_row(ui: &mut egui::Ui, st: &mut ScreentoneUi, t: Tokens) {
-    ui.horizontal(|ui| {
+    // ТЗ-2 Задача 2: same wrap guard as `draw_mode_row`.
+    ui.horizontal_wrapped(|ui| {
         row(ui, t, tl!("Engine:"));
         if ui.selectable_label(st.spec.backend == ScreentoneBackend::Auto, tl!("Auto")).on_hover_text(tl!("GPU on large canvases, CPU on small")).clicked() {
             st.spec.backend = ScreentoneBackend::Auto;
@@ -335,7 +337,18 @@ fn draw_engine_row(ui: &mut egui::Ui, st: &mut ScreentoneUi, t: Tokens) {
     });
 }
 
+/// ТЗ-2 Задача 2: fixed dropdown widths must never rip the two-column grid wider than the
+/// dock. `widgets::dropdown` takes the width verbatim (`widgets.rs` is outside this task's
+/// whitelist), and the width must be clamped BEFORE the `egui::Grid` call: a Grid measures its
+/// cells with unbounded width, so `available_width()` inside a cell can never shrink it.
+/// `panel_w` is the panel width captured right before `Grid::show`; the label column and the
+/// grid spacing together stay within ~100 px.
+fn combo_w(_ui: &egui::Ui, panel_w: f32, want: f32) -> f32 {
+    want.min((panel_w - 100.0).max(80.0))
+}
+
 fn draw_core_grid(ui: &mut egui::Ui, st: &mut ScreentoneUi, t: Tokens) {
+    let grid_avail = ui.available_width();
     egui::Grid::new("screentone-grid").num_columns(2).spacing(egui::vec2(8.0, 4.0)).show(ui, |ui| {
         // The built-in presets seed the whole spec; "Custom" keeps what the panel has.
         row(ui, t, &crate::i18n::param_label("preset"));
@@ -343,7 +356,7 @@ fn draw_core_grid(ui: &mut egui::Ui, st: &mut ScreentoneUi, t: Tokens) {
         let mut opts: Vec<(String, &str)> = std::iter::once((String::new(), tl!("Custom"))).collect();
         opts.extend(presets.iter().map(|p| (p.id.to_string(), p.name)));
         let mut cur = st.preset.clone();
-        if crate::widgets::dropdown_literal(ui, "screentone-preset", &mut cur, &opts, 176.0) && cur != st.preset {
+        if crate::widgets::dropdown_literal(ui, "screentone-preset", &mut cur, &opts, combo_w(ui, grid_avail, 176.0)) && cur != st.preset {
             st.preset = cur.clone();
             if let Some(p) = presets.iter().find(|p| p.id == cur) {
                 apply_preset(st, p);
@@ -355,7 +368,7 @@ fn draw_core_grid(ui: &mut egui::Ui, st: &mut ScreentoneUi, t: Tokens) {
         let mut cur = id_of(&st.spec.pattern_type);
         let labels: Vec<String> = PATTERNS.iter().map(|p| crate::i18n::source_label(p)).collect();
         let opts: Vec<(String, &str)> = PATTERNS.iter().map(|p| p.to_string()).zip(labels.iter().map(String::as_str)).collect();
-        if crate::widgets::dropdown(ui, "screentone-pattern", &mut cur, &opts, 176.0)
+        if crate::widgets::dropdown(ui, "screentone-pattern", &mut cur, &opts, combo_w(ui, grid_avail, 176.0))
             && let Some(p) = from_id(&cur)
         {
             st.spec.pattern_type = p;
@@ -363,21 +376,32 @@ fn draw_core_grid(ui: &mut egui::Ui, st: &mut ScreentoneUi, t: Tokens) {
         ui.end_row();
 
         row(ui, t, &crate::i18n::param_label("dotShape"));
-        ui.horizontal(|ui| {
-            let mut cur = id_of(&st.spec.dot_shape);
-            let labels: Vec<String> = SHAPES.iter().map(|s| crate::i18n::source_label(s)).collect();
-            let opts: Vec<(String, &str)> = SHAPES.iter().map(|s| s.to_string()).zip(labels.iter().map(String::as_str)).collect();
-            if crate::widgets::dropdown(ui, "screentone-shape", &mut cur, &opts, 110.0)
-                && let Some(s) = from_id(&cur)
-            {
-                st.spec.dot_shape = s;
-            }
-            let is_eucl = st.spec.pattern_type == PatternType::Dots && st.spec.dot_shape == DotShape::Euclidean;
+        // ТЗ-2 Задача 2: on a narrow grid the 110 px dropdown + the Euclidean chip exceed the
+        // control column, so the chip moves onto its own grid row (a Grid measures its cells
+        // with unbounded width, so wrapping inside a cell cannot do this automatically).
+        let narrow_grid = grid_avail < 280.0;
+        let mut cur = id_of(&st.spec.dot_shape);
+        let labels: Vec<String> = SHAPES.iter().map(|s| crate::i18n::source_label(s)).collect();
+        let opts: Vec<(String, &str)> = SHAPES.iter().map(|s| s.to_string()).zip(labels.iter().map(String::as_str)).collect();
+        if crate::widgets::dropdown(ui, "screentone-shape", &mut cur, &opts, combo_w(ui, grid_avail, 110.0))
+            && let Some(s) = from_id(&cur)
+        {
+            st.spec.dot_shape = s;
+        }
+        let is_eucl = st.spec.pattern_type == PatternType::Dots && st.spec.dot_shape == DotShape::Euclidean;
+        if !narrow_grid {
             if ui.selectable_label(is_eucl, tl!("Euclidean")).clicked() {
                 crate::comic_canvas_capsule::toggle_euclidean_dot_shape(&mut st.spec);
             }
-        });
+        }
         ui.end_row();
+        if narrow_grid {
+            row(ui, t, "");
+            if ui.selectable_label(is_eucl, tl!("Euclidean")).on_hover_text(tl!("Euclidean")).clicked() {
+                crate::comic_canvas_capsule::toggle_euclidean_dot_shape(&mut st.spec);
+            }
+            ui.end_row();
+        }
 
         row(ui, t, tl!("Auto dot size"));
         crate::widgets::checkbox(ui, &mut st.spec.auto_dot_size, tl!("By area")).on_hover_text(tl!("Coverage = brightness × Density; dot size is ignored"));
@@ -394,6 +418,11 @@ fn draw_core_grid(ui: &mut egui::Ui, st: &mut ScreentoneUi, t: Tokens) {
         row(ui, t, tl!("Equalize area"));
         if st.spec.auto_dot_size {
             ui.label(tl!("Not used in auto mode"));
+        } else if narrow_grid {
+            // ТЗ-2 Задача 2: the long chip label (~160 px) overflows the control column on a
+            // narrow grid — the full text stays in the tooltip.
+            crate::widgets::checkbox(ui, &mut st.spec.equalize_area, tl!("Calibrate"))
+                .on_hover_text(tl!("Calibrate area by brightness"));
         } else {
             crate::widgets::checkbox(ui, &mut st.spec.equalize_area, tl!("Calibrate area by brightness"));
         }
@@ -444,31 +473,60 @@ fn draw_core_grid(ui: &mut egui::Ui, st: &mut ScreentoneUi, t: Tokens) {
         if st.spec.pattern_type != PatternType::FocusLines {
             let doc_dpi = st.effective_doc_dpi();
             row(ui, t, "LPI:");
-            ui.horizontal(|ui| {
-                let mut lpi = lpi_from_spacing(doc_dpi, st.spec.spacing_x).clamp(5.0, 120.0);
-                let response = ui.add(
-                    egui::DragValue::new(&mut lpi).speed(0.25).range(5.0..=120.0).fixed_decimals(1).suffix(" LPI"),
-                );
-                if response.changed() {
-                    apply_lpi(&mut st.spec, doc_dpi, lpi, st.link_spacing_xy);
-                }
+            // ТЗ-2 Задача 2: on a narrow grid the DPI readout and the ⚠ warning move into the
+            // hover text so the DragValue alone stays inside the control column.
+            let narrow_grid = grid_avail < 280.0;
+            let mut lpi = lpi_from_spacing(doc_dpi, st.spec.spacing_x).clamp(5.0, 120.0);
+            let mut response = ui.add(
+                egui::DragValue::new(&mut lpi).speed(0.25).range(5.0..=120.0).fixed_decimals(1).suffix(" LPI"),
+            );
+            if response.changed() {
+                apply_lpi(&mut st.spec, doc_dpi, lpi, st.link_spacing_xy);
+            }
+            let dpi_note = if doc_dpi < 150.0 {
+                format!("{doc_dpi:.0} DPI ⚠ — {}", tl!("Low canvas DPI: high LPI clamps to the 2 px minimum"))
+            } else {
+                format!("{doc_dpi:.0} DPI")
+            };
+            if !narrow_grid {
+                response = response.on_hover_text(&dpi_note);
                 ui.label(egui::RichText::new(format!("{doc_dpi:.0} DPI")).small());
                 if doc_dpi < 150.0 {
                     ui.label(egui::RichText::new("⚠").color(egui::Color32::from_rgb(214, 179, 54)))
                         .on_hover_text(tl!("Low canvas DPI: high LPI clamps to the 2 px minimum"));
                 }
-            });
+            } else {
+                response = response.on_hover_text(&dpi_note);
+            }
             ui.end_row();
 
             row(ui, t, "");
-            ui.horizontal(|ui| {
-                for chip in [27.5_f32, 42.5, 60.0, 85.0] {
-                    let label = if chip.fract() == 0.0 { format!("{chip:.0}") } else { format!("{chip}") };
-                    if ui.small_button(label).clicked() {
-                        apply_lpi(&mut st.spec, doc_dpi, chip, st.link_spacing_xy);
-                    }
+            // ТЗ-2 Задача 2: four chip buttons are ~185 px unwrapped — on a narrow grid they go
+            // two per grid row instead of ripping the column wider than the dock.
+            let chips = [27.5_f32, 42.5, 60.0, 85.0];
+            if narrow_grid {
+                for chunk in chips.chunks(2) {
+                    ui.horizontal(|ui| {
+                        for chip in chunk {
+                            let label = if chip.fract() == 0.0 { format!("{chip:.0}") } else { format!("{chip}") };
+                            if ui.small_button(label).clicked() {
+                                apply_lpi(&mut st.spec, doc_dpi, *chip, st.link_spacing_xy);
+                            }
+                        }
+                    });
+                    ui.end_row();
+                    row(ui, t, "");
                 }
-            });
+            } else {
+                ui.horizontal(|ui| {
+                    for chip in chips {
+                        let label = if chip.fract() == 0.0 { format!("{chip:.0}") } else { format!("{chip}") };
+                        if ui.small_button(label).clicked() {
+                            apply_lpi(&mut st.spec, doc_dpi, chip, st.link_spacing_xy);
+                        }
+                    }
+                });
+            }
             ui.end_row();
         }
 
@@ -494,7 +552,7 @@ fn draw_core_grid(ui: &mut egui::Ui, st: &mut ScreentoneUi, t: Tokens) {
         crate::widgets::value_field(ui, &mut st.spec.cross_angle, -180.0..=180.0, "°", 76.0);
         ui.end_row();
 
-        draw_block_b_line_rows(ui, st, t);
+        draw_block_b_line_rows(ui, st, t, grid_avail);
 
         row(ui, t, &crate::i18n::param_label("roundness"));
         crate::widgets::value_field(ui, &mut st.spec.roundness, 0.0..=1.0, "", 76.0);
@@ -507,7 +565,10 @@ fn draw_core_grid(ui: &mut egui::Ui, st: &mut ScreentoneUi, t: Tokens) {
         row(ui, t, &crate::i18n::param_label("seed"));
         ui.horizontal(|ui| {
             let mut seed = st.spec.seed as f32;
-            if crate::widgets::value_field(ui, &mut seed, 0.0..=30_000.0, "", 76.0).changed() {
+            // ТЗ-2 Задача 2: shrink the field on a narrow grid so field + Random stay within
+            // the control column.
+            let field_w = if narrow_grid { 56.0 } else { 76.0 };
+            if crate::widgets::value_field(ui, &mut seed, 0.0..=30_000.0, "", field_w).changed() {
                 st.spec.seed = seed.round().max(0.0) as u32;
             }
             if ui.button(tl!("Random")).clicked() {
@@ -529,14 +590,24 @@ fn draw_core_grid(ui: &mut egui::Ui, st: &mut ScreentoneUi, t: Tokens) {
             if ui.color_edit_button_srgba(&mut c).changed() {
                 st.spec.foreground = [f32::from(c.r()) / 255.0, f32::from(c.g()) / 255.0, f32::from(c.b()) / 255.0, f32::from(c.a()) / 255.0];
             }
+            // ТЗ-2 Задача 2: colour swatch + `Black` + `White` exceed the control column on a
+            // narrow grid — `Black`/`White` move onto their own grid row (a Grid measures its
+            // cells with unbounded width, so wrapping inside a cell cannot do this).
             if ui.small_button(tl!("Black")).clicked() {
                 st.spec.foreground = [0.0, 0.0, 0.0, 1.0];
             }
-            if ui.small_button(tl!("White")).clicked() {
+            if !narrow_grid && ui.small_button(tl!("White")).clicked() {
                 st.spec.foreground = [1.0, 1.0, 1.0, 1.0];
             }
         });
         ui.end_row();
+        if narrow_grid {
+            row(ui, t, "");
+            if ui.small_button(tl!("White")).clicked() {
+                st.spec.foreground = [1.0, 1.0, 1.0, 1.0];
+            }
+            ui.end_row();
+        }
 
         row(ui, t, "");
         let mut opaque_paper = st.spec.background[3] >= 0.5;
@@ -556,7 +627,7 @@ fn draw_core_grid(ui: &mut egui::Ui, st: &mut ScreentoneUi, t: Tokens) {
     });
 }
 
-fn draw_block_b_line_rows(ui: &mut egui::Ui, st: &mut ScreentoneUi, t: Tokens) {
+fn draw_block_b_line_rows(ui: &mut egui::Ui, st: &mut ScreentoneUi, t: Tokens, grid_avail: f32) {
     if matches!(st.spec.pattern_type, PatternType::Lines | PatternType::Crosshatch | PatternType::FocusLines) {
         row(ui, t, tl!("Line Wobble:"));
         crate::widgets::value_field(ui, &mut st.spec.line_wobble, 0.0..=1.0, "", 76.0);
@@ -598,7 +669,7 @@ fn draw_block_b_line_rows(ui: &mut egui::Ui, st: &mut ScreentoneUi, t: Tokens) {
         let mut cur = st.spec.custom_pattern_id.clone().unwrap_or_default();
         let mut opts: Vec<(String, &str)> = std::iter::once((String::new(), tl!("None"))).collect();
         opts.extend(st.available_patterns.iter().map(|(id, label)| (id.clone(), label.as_str())));
-        if crate::widgets::dropdown_literal(ui, "screentone-custom-pat", &mut cur, &opts, 176.0) {
+        if crate::widgets::dropdown_literal(ui, "screentone-custom-pat", &mut cur, &opts, combo_w(ui, grid_avail, 176.0)) {
             st.spec.custom_pattern_id = if cur.is_empty() { None } else { Some(cur) };
         }
         ui.end_row();
@@ -647,6 +718,7 @@ fn draw_shading_rows(ui: &mut egui::Ui, st: &mut ScreentoneUi, t: Tokens) {
 
 fn draw_satellites(ui: &mut egui::Ui, st: &mut ScreentoneUi, t: Tokens) {
     egui::CollapsingHeader::new(tl!("Satellites")).id_salt("screentone-satellites").default_open(st.spec.satellite_enabled).show(ui, |ui| {
+        let grid_avail = ui.available_width();
         egui::Grid::new("screentone-satellites-grid").num_columns(2).spacing(egui::vec2(8.0, 4.0)).show(ui, |ui| {
             row(ui, t, "");
             crate::widgets::checkbox(ui, &mut st.spec.satellite_enabled, tl!("Enable"));
@@ -688,7 +760,7 @@ fn draw_satellites(ui: &mut egui::Ui, st: &mut ScreentoneUi, t: Tokens) {
             let mut cur = id_of(&st.spec.satellite_dot_shape);
             let labels: Vec<String> = SAT_SHAPES.iter().map(|s| crate::i18n::source_label(s)).collect();
             let opts: Vec<(String, &str)> = SAT_SHAPES.iter().map(|s| s.to_string()).zip(labels.iter().map(String::as_str)).collect();
-            if crate::widgets::dropdown(ui, "screentone-sat-shape", &mut cur, &opts, 176.0)
+            if crate::widgets::dropdown(ui, "screentone-sat-shape", &mut cur, &opts, combo_w(ui, grid_avail, 176.0))
                 && let Some(s) = from_id(&cur)
             {
                 st.spec.satellite_dot_shape = s;
@@ -733,12 +805,13 @@ fn draw_gradient(ui: &mut egui::Ui, st: &mut ScreentoneUi, t: Tokens) {
         .id_salt("screentone-gradient")
         .default_open(st.spec.grad_type != photocraft_algo::ScreentoneGradientType::None)
         .show(ui, |ui| {
+            let grid_avail = ui.available_width();
             egui::Grid::new("screentone-gradient-grid").num_columns(2).spacing(egui::vec2(8.0, 4.0)).show(ui, |ui| {
                 row(ui, t, tl!("Type:"));
                 let mut cur = id_of(&st.spec.grad_type);
                 let labels: Vec<String> = GRADIENTS.iter().map(|g| crate::i18n::source_label(g)).collect();
                 let opts: Vec<(String, &str)> = GRADIENTS.iter().map(|g| g.to_string()).zip(labels.iter().map(String::as_str)).collect();
-                if crate::widgets::dropdown(ui, "screentone-grad-type", &mut cur, &opts, 176.0)
+                if crate::widgets::dropdown(ui, "screentone-grad-type", &mut cur, &opts, combo_w(ui, grid_avail, 176.0))
                     && let Some(g) = from_id(&cur)
                 {
                     st.spec.grad_type = g;
@@ -780,7 +853,9 @@ fn draw_action_buttons(ui: &mut egui::Ui, st: &mut ScreentoneUi, can_freeze: boo
     ui.add_space(4.0);
     let mut action = None;
     let mut freeze_clicked = false;
-    ui.horizontal(|ui| {
+    // ТЗ-2 Задача 2: `New Layer / Apply / Freeze Layer` and `Save as Pattern + name` wrap on
+    // narrow docks (~250 px) instead of clipping on the right edge.
+    ui.horizontal_wrapped(|ui| {
         if ui.button(tl!("New Layer")).clicked() {
             action = Some(CMD_LAYER);
         }
@@ -796,7 +871,7 @@ fn draw_action_buttons(ui: &mut egui::Ui, st: &mut ScreentoneUi, can_freeze: boo
         }
     });
     ui.add_space(2.0);
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         if ui.button(tl!("Save as Pattern")).clicked() {
             action = Some(CMD_PATTERN);
         }
@@ -826,12 +901,13 @@ fn draw_sfx_grid(ui: &mut egui::Ui, st: &mut ScreentoneUi, t: Tokens) {
     if st.spec.dot_shape == photocraft_algo::DotShape::Euclidean {
         st.spec.dot_shape = photocraft_algo::DotShape::Circle;
     }
+    let grid_avail = ui.available_width();
     egui::Grid::new("comic_screentone_sfx_grid").num_columns(2).spacing([8.0, 5.0]).show(ui, |ui| {
         row(ui, t, &crate::i18n::param_label("patternType"));
         let mut cur = id_of(&st.spec.pattern_type);
         let labels: Vec<String> = SFX_PATTERNS.iter().map(|p| crate::i18n::source_label(p)).collect();
         let opts: Vec<(String, &str)> = SFX_PATTERNS.iter().map(|p| p.to_string()).zip(labels.iter().map(String::as_str)).collect();
-        if crate::widgets::dropdown(ui, "comic_screentone_sfx_pattern", &mut cur, &opts, 176.0)
+        if crate::widgets::dropdown(ui, "comic_screentone_sfx_pattern", &mut cur, &opts, combo_w(ui, grid_avail, 176.0))
             && let Some(p) = from_id(&cur)
         {
             st.spec.pattern_type = p;
@@ -843,7 +919,7 @@ fn draw_sfx_grid(ui: &mut egui::Ui, st: &mut ScreentoneUi, t: Tokens) {
             let mut cur = id_of(&st.spec.dot_shape);
             let labels: Vec<String> = SAT_SHAPES.iter().map(|s| crate::i18n::source_label(s)).collect();
             let opts: Vec<(String, &str)> = SAT_SHAPES.iter().map(|s| s.to_string()).zip(labels.iter().map(String::as_str)).collect();
-            if crate::widgets::dropdown(ui, "comic_screentone_sfx_shape", &mut cur, &opts, 176.0)
+            if crate::widgets::dropdown(ui, "comic_screentone_sfx_shape", &mut cur, &opts, combo_w(ui, grid_avail, 176.0))
                 && let Some(s) = from_id(&cur)
             {
                 st.spec.dot_shape = s;
@@ -1111,6 +1187,34 @@ mod tests {
         assert_eq!(st.spec.mode, photocraft_algo::ScreentoneMode::Sheet);
         assert!(!st.spec.use_source_luminance);
         let _ = changed;
+    }
+
+    /// ТЗ-2 Задача 2: at a 250 px dock the tone panel must not overflow — the two-column grid
+    /// dropdowns clamp to the cell width and the action button rows wrap.
+    #[test]
+    fn panel_at_250_px_keeps_every_widget_inside_the_dock() {
+        let mut st = ScreentoneUi::default();
+        let active = ScreentoneTargetInfo {
+            doc_id: crate::BridgeDocId(1),
+            layer_id: photocraft_doc::LayerId(5),
+            spec: ScreentoneSpec::default(),
+        };
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(250.0, 900.0));
+        let input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+        let mut out = ctx.run_ui(input, |ui| {
+            let _ = egui::CentralPanel::default().show(ui, |ui| panel(ui, &mut st, Some(&active)));
+        });
+        out.textures_delta.clear();
+        let max_right = out.shapes.iter().map(|cs| cs.shape.visual_bounding_rect().right()).fold(0.0_f32, f32::max);
+        let offenders: Vec<String> = out
+            .shapes
+            .iter()
+            .filter(|cs| cs.shape.visual_bounding_rect().right() > 251.5)
+            .take(4)
+            .map(|cs| format!("clip={:?} shape={:?}", cs.clip_rect, cs.shape))
+            .collect();
+        assert!(max_right <= 251.5, "screentone panel overflowed the 250 px dock (right edge {max_right}); offenders: {offenders:?}");
     }
 
     #[test]

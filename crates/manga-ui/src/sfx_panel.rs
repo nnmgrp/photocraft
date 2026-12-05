@@ -595,7 +595,10 @@ fn draw_header_and_tabs(ui: &mut Ui, st: &mut SfxPanelState, t: Tokens, target: 
             st.draft.vertical = !st.draft.vertical;
         }
     });
-    ui.horizontal(|ui| {
+    // ТЗ-2 Задача 2: the halo/line strip is ~300 px unwrapped (two `color_edit_button_srgba`
+    // swatches alone are ~48 px each), so it must wrap on a ~250 px dock instead of ripping the
+    // panel wider than the dock.
+    ui.horizontal_wrapped(|ui| {
         dim_label(ui, t, "Ореол:");
         color_swatch_compact(ui, &mut st.draft.line_effect.halo_color);
         crate::widgets::value_field(ui, &mut st.draft.line_effect.halo_width_px, 0.0..=64.0 * scale, "px", 46.0);
@@ -2574,6 +2577,7 @@ fn draw_actions_section(ui: &mut Ui, st: &mut SfxPanelState, target: &SfxTargetI
     });
 }
 
+
 #[cfg(test)]
 mod tests {
     use photocraft_doc::LayerId;
@@ -2603,6 +2607,43 @@ mod tests {
         });
         out.textures_delta.clear();
         assert!(captured.is_some());
+    }
+
+    /// ТЗ-2 Задача 2 (narrow audit): the whole SFX dock draws inside a 250 px right panel — no
+    /// row, number or bottom action button may overflow the dock edge (`draw_presets_card`,
+    /// `slider_row_f32`, `draw_distress_section`, `draw_actions_section` were audited against
+    /// this; the test keeps it true).
+    #[test]
+    fn panel_at_250_px_keeps_every_widget_inside_the_dock() {
+        let mut st = SfxPanelState::default();
+        let mut gizmo = SfxGizmoState::default();
+        let presets = vec![SfxPreset::default()];
+        let target = SfxTargetInfo {
+            doc_id: Some(BridgeDocId(1)),
+            layer_id: Some(LayerId(9)),
+            data: Some(SfxData::default()),
+            active_is_text: false,
+            active_is_smart: false,
+            doc_dpi: 72.0,
+            gpu_active: false,
+            presets: &presets,
+        };
+        let ctx = egui::Context::default();
+        let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(250.0, 900.0))), ..Default::default() };
+        let mut out = ctx.run_ui(input, |ui| {
+            let _ = egui::CentralPanel::default().show(ui, |ui| panel(ui, &mut st, &mut gizmo, &target));
+        });
+        out.textures_delta.clear();
+        let max_right = out.shapes.iter().map(|cs| cs.shape.visual_bounding_rect().right()).fold(0.0_f32, f32::max);
+        let mut offenders: Vec<(f32, String)> = out
+            .shapes
+            .iter()
+            .filter(|cs| cs.shape.visual_bounding_rect().right() > 251.5)
+            .map(|cs| (cs.shape.visual_bounding_rect().right(), format!("clip={:?} shape={:?}", cs.clip_rect, cs.shape)))
+            .collect();
+        offenders.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let offenders: Vec<String> = offenders.into_iter().take(10).map(|(r, s)| format!("{r:.1}: {s}")).collect();
+        assert!(max_right <= 251.5, "SFX panel overflowed the 250 px dock (right edge {max_right}); offenders: {offenders:#?}", );
     }
 
     #[test]

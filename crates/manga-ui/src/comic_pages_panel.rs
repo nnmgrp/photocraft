@@ -125,6 +125,16 @@ pub struct PagesViewInfo {
     pub is_left_dock_split: bool,
 }
 
+/// ТЗ-2 Задача 2: the auto-sync chip collapses to `🔗 TR` on narrow docks (`< 235 px`) so the
+/// label never clips to "Type..."; the tooltip keeps the full description.
+fn compact_typer_label(avail_w: f32) -> &'static str {
+    if avail_w < 235.0 {
+        "🔗 TR"
+    } else {
+        "🔗 TypeR"
+    }
+}
+
 /// Действия пользователя в панели страниц, возвращаемые принимающей стороне (Action Pattern).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PagesPanelAction {
@@ -591,7 +601,12 @@ impl PagesPanelState {
 
             let mut sync_flag = self.auto_sync_typer;
             let sync_tip = "Автоматически переключать таблицу реплик TypeR при выборе страницы";
-            if ui.checkbox(&mut sync_flag, RichText::new("🔗 TypeR").size(12.0)).on_hover_text(sync_tip).changed() {
+            // ТЗ-2 Задача 2: on narrow docks (~190-230 px) the full "🔗 TypeR" chip clipped to
+            // "Type..." — show the compact "🔗 TR" chip (tooltip keeps the full description).
+            if ui.checkbox(&mut sync_flag, RichText::new(compact_typer_label(ui.available_width())).size(12.0))
+                .on_hover_text(sync_tip)
+                .changed()
+            {
                 self.auto_sync_typer = sync_flag;
                 action = Some(PagesPanelAction::ToggleAutoSync(sync_flag));
             }
@@ -1375,8 +1390,8 @@ mod tests {
     use std::path::PathBuf;
 
     use super::{
-        PageItemInfo, PageStatusFilter, PagesPanelState, PagesViewInfo, PagesViewMode, completion_ratio, matches_filter, natural_cmp_str, natural_sort_paths,
-        parse_page_number_from_name, truncate_middle,
+        PageItemInfo, PageStatusFilter, PagesPanelState, PagesViewInfo, PagesViewMode, compact_typer_label, completion_ratio, matches_filter,
+        natural_cmp_str, natural_sort_paths, parse_page_number_from_name, truncate_middle,
     };
     use crate::BridgeDocId;
 
@@ -1387,6 +1402,32 @@ mod tests {
         item.applied_lines = applied_lines;
         item.is_dirty = is_dirty;
         item
+    }
+
+    /// ТЗ-2 Задача 2: on a 190 px dock the auto-sync chip collapses to "🔗 TR" (no "Type..."
+    /// clip) and the whole controls row stays inside the dock width.
+    #[test]
+    fn view_controls_use_compact_typer_chip_and_stay_inside_190px_dock() {
+        assert_eq!(compact_typer_label(236.0), "🔗 TypeR");
+        assert_eq!(compact_typer_label(234.0), "🔗 TR");
+        assert_eq!(compact_typer_label(190.0), "🔗 TR");
+        assert_eq!(compact_typer_label(235.0), "🔗 TypeR");
+
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(190.0, 400.0));
+        let mut state = PagesPanelState::default();
+        let view_info = PagesViewInfo::default();
+        let mut action = None;
+        let input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+        let mut full = ctx.run_ui(input, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                action = state.render_view_controls(ui, &view_info);
+            });
+        });
+        full.textures_delta.clear();
+        assert!(action.is_none(), "an idle render must not emit actions");
+        let max_right = full.shapes.iter().map(|cs| cs.shape.visual_bounding_rect().right()).fold(0.0_f32, f32::max);
+        assert!(max_right <= 191.5, "view controls overflowed the 190 px dock (right edge {max_right})");
     }
 
     #[test]

@@ -1453,7 +1453,12 @@ fn draw_line_style_params(ui: &mut Ui, state: &mut BalloonPanelUi) {
         }
         BalloonLineStyle::Pixel1Bit => {
             // Whole document pixels only: fractional cells are what produced the grey AA fringe.
+            // ТЗ-2 Задача 2: clamp the slider to the dock width so the label + readout never
+            // overflow a ~250 px dock (every other balloon slider is already adaptive).
+            let prev_w = ui.spacing().slider_width;
+            ui.spacing_mut().slider_width = (ui.available_width() - 72.0).max(56.0);
             ui.add(egui::Slider::new(&mut state.pixel_size_px, 1.0..=16.0).step_by(1.0).text(tl!("Pixel size:")));
+            ui.spacing_mut().slider_width = prev_w;
         }
         BalloonLineStyle::UkiyoBrush => {
             adaptive_slider(ui, tl!("Brush contrast:"), &mut state.ukiyo_contrast, 0.0..=1.0, "", false);

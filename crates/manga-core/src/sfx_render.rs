@@ -5195,57 +5195,8 @@ pub fn extract_sfx_vector_scene(data: &SfxData, engine: &mut TextEngine, dpi: f3
         face_contours = geom.polylines.iter().map(|pl| pl.pts.clone()).collect();
     }
 
-    let mut shibufude_splatter_polygons = Vec::new();
-    let mut sugomi_hole_polygons = Vec::new();
-    let mut sugomi_inner_teeth_polygons = Vec::new();
-    let mut sugomi_band_w_px = 0.0_f32;
-    let mut sugomi_hw_in_px = 0.0_f32;
-    let mut v3_body_ribbons = Vec::new();
-    let mut heavy_bite_polygons = Vec::new();
-    let mut heavy_tail_ribbons = Vec::new();
-    let mut heavy_slit_ribbons = Vec::new();
-    let mut v3_stroke_w_px = 0.0_f32;
-    let mut kakeami_w_scale = 1.0_f32;
-    let mut kakeami_grad_axis = [0.0_f32, 1.0];
-    let mut kakeami_grad_range = [0.0_f32, 32.0];
-    let mut kakeami_perp_range = [0.0_f32, 32.0];
-    let line_polygons = match data.line_effect.style {
-        SfxLineStyle::ShibufudeV3 => {
-            let (band_polys, splat_polys) = build_shibufude_v3_vector(&geom, &data.line_effect);
-            shibufude_splatter_polygons = splat_polys;
-            band_polys
-        }
-        SfxLineStyle::SugomiV3 => {
-            let mut sg = build_sugomi_v3_vector(&geom, glyph_em_px, &data.line_effect);
-            normalize_positive_winding(&mut sg.outer_spiky_polys);
-            normalize_positive_winding(&mut sg.hole_jagged_polys);
-            sugomi_hole_polygons = sg.hole_jagged_polys;
-            sugomi_inner_teeth_polygons = sg.inner_teeth_polys;
-            sugomi_band_w_px = sg.band_w;
-            sugomi_hw_in_px = sg.hw_in;
-            sg.outer_spiky_polys
-        }
-        SfxLineStyle::HeavyStackV3 => {
-            let hg = build_heavy_stack_v3_vector(&geom, &data.line_effect);
-            v3_body_ribbons = hg.body_ribbons;
-            heavy_bite_polygons = hg.bite_polys;
-            heavy_tail_ribbons = hg.tail_ribbons;
-            heavy_slit_ribbons = hg.slit_ribbons;
-            v3_stroke_w_px = hg.stroke_w;
-            Vec::new()
-        }
-        SfxLineStyle::KakeamiV4 => {
-            let kg = build_kakeami_v4_vector(&geom, &data.line_effect);
-            v3_body_ribbons = kg.hatch_ribbons;
-            v3_stroke_w_px = kg.stroke_w;
-            kakeami_w_scale = kg.w_scale;
-            kakeami_grad_axis = kg.grad_axis;
-            kakeami_grad_range = kg.grad_range;
-            kakeami_perp_range = kg.perp_range;
-            Vec::new()
-        }
-        _ => build_line_effect_polygons(&geom, &data.line_effect),
-    };
+    // Line-effect geometry (band polygons, splatter, sugomi/heavy/kakeami fields) is populated
+    // at the end via `populate_line_effect_scene`, shared with `SfxVectorCache::get_or_update`.
     let primary_shtack_polygons = match &data.fill {
         SfxFillSource::ShtackHatch { spec } => build_shtack_fill_polygons(&geom, spec),
         _ => Vec::new(),
@@ -5298,32 +5249,102 @@ pub fn extract_sfx_vector_scene(data: &SfxData, engine: &mut TextEngine, dpi: f3
         Vec::new()
     };
 
-    SfxVectorScene {
+    let mut sc = SfxVectorScene {
         full_bounds,
         glyph_em_px,
         geom,
         face_contours,
-        line_polygons,
+        line_polygons: Vec::new(),
         primary_shtack_polygons,
         secondary_shtack_polygons,
         effect_shtack_polygons,
         seg_contours,
         primary_dry_vector_cuts,
         effect_dry_vector_cuts,
-        shibufude_splatter_polygons,
-        sugomi_hole_polygons,
-        sugomi_inner_teeth_polygons,
-        sugomi_band_w_px,
-        sugomi_hw_in_px,
-        v3_body_ribbons,
-        heavy_bite_polygons,
-        heavy_tail_ribbons,
-        heavy_slit_ribbons,
-        v3_stroke_w_px,
-        kakeami_w_scale,
-        kakeami_grad_axis,
-        kakeami_grad_range,
-        kakeami_perp_range,
+        shibufude_splatter_polygons: Vec::new(),
+        sugomi_hole_polygons: Vec::new(),
+        sugomi_inner_teeth_polygons: Vec::new(),
+        sugomi_band_w_px: 0.0,
+        sugomi_hw_in_px: 0.0,
+        v3_body_ribbons: Vec::new(),
+        heavy_bite_polygons: Vec::new(),
+        heavy_tail_ribbons: Vec::new(),
+        heavy_slit_ribbons: Vec::new(),
+        v3_stroke_w_px: 0.0,
+        kakeami_w_scale: 1.0,
+        kakeami_grad_axis: [0.0, 1.0],
+        kakeami_grad_range: [0.0, 32.0],
+        kakeami_perp_range: [0.0, 32.0],
+    };
+    populate_line_effect_scene(&data.line_effect, &mut sc);
+    sc
+}
+
+/// Populates `sc` with the vector geometry of the current line effect (`le.style`).
+///
+/// Single source of truth shared by [`extract_sfx_vector_scene`] (full rebuild) and
+/// [`SfxVectorCache::get_or_update`] (incremental `line_sig` change): every style-specific
+/// field (`line_polygons`, `shibufude_splatter_polygons`, `sugomi_*`, `v3_body_ribbons`,
+/// `heavy_*`, `kakeami_*`) is reset first and then rebuilt for the active style, so dragging
+/// any line-effect slider updates the whole GPU overlay and a style switch can never leak
+/// polygons from the previous style. Note that `HeavyStackV3` / `KakeamiV4` intentionally
+/// keep `line_polygons` empty — their ink lives in the ribbon strips.
+///
+/// Note: `geom` and `glyph_em_px` are read from `sc` itself. A separate `geom: &PreparedSfx`
+/// parameter would force `&sc.geom` and `&mut sc` to coexist at both call sites (E0502).
+fn populate_line_effect_scene(le: &SfxLineEffect, sc: &mut SfxVectorScene) {
+    // Reset every line-effect geometry field first (v3/v4 styles only fill their own).
+    sc.line_polygons = Vec::new();
+    sc.shibufude_splatter_polygons = Vec::new();
+    sc.sugomi_hole_polygons = Vec::new();
+    sc.sugomi_inner_teeth_polygons = Vec::new();
+    sc.sugomi_band_w_px = 0.0;
+    sc.sugomi_hw_in_px = 0.0;
+    sc.v3_body_ribbons = Vec::new();
+    sc.heavy_bite_polygons = Vec::new();
+    sc.heavy_tail_ribbons = Vec::new();
+    sc.heavy_slit_ribbons = Vec::new();
+    sc.v3_stroke_w_px = 0.0;
+    sc.kakeami_w_scale = 1.0;
+    sc.kakeami_grad_axis = [0.0, 1.0];
+    sc.kakeami_grad_range = [0.0, 32.0];
+    sc.kakeami_perp_range = [0.0, 32.0];
+    let glyph_em_px = sc.glyph_em_px;
+    let geom = &sc.geom;
+    match le.style {
+        SfxLineStyle::ShibufudeV3 => {
+            let (band_polys, splat_polys) = build_shibufude_v3_vector(geom, le);
+            sc.shibufude_splatter_polygons = splat_polys;
+            sc.line_polygons = band_polys;
+        }
+        SfxLineStyle::SugomiV3 => {
+            let mut sg = build_sugomi_v3_vector(geom, glyph_em_px, le);
+            normalize_positive_winding(&mut sg.outer_spiky_polys);
+            normalize_positive_winding(&mut sg.hole_jagged_polys);
+            sc.sugomi_hole_polygons = sg.hole_jagged_polys;
+            sc.sugomi_inner_teeth_polygons = sg.inner_teeth_polys;
+            sc.sugomi_band_w_px = sg.band_w;
+            sc.sugomi_hw_in_px = sg.hw_in;
+            sc.line_polygons = sg.outer_spiky_polys;
+        }
+        SfxLineStyle::HeavyStackV3 => {
+            let hg = build_heavy_stack_v3_vector(geom, le);
+            sc.v3_body_ribbons = hg.body_ribbons;
+            sc.heavy_bite_polygons = hg.bite_polys;
+            sc.heavy_tail_ribbons = hg.tail_ribbons;
+            sc.heavy_slit_ribbons = hg.slit_ribbons;
+            sc.v3_stroke_w_px = hg.stroke_w;
+        }
+        SfxLineStyle::KakeamiV4 => {
+            let kg = build_kakeami_v4_vector(geom, le);
+            sc.v3_body_ribbons = kg.hatch_ribbons;
+            sc.v3_stroke_w_px = kg.stroke_w;
+            sc.kakeami_w_scale = kg.w_scale;
+            sc.kakeami_grad_axis = kg.grad_axis;
+            sc.kakeami_grad_range = kg.grad_range;
+            sc.kakeami_perp_range = kg.perp_range;
+        }
+        _ => sc.line_polygons = build_line_effect_polygons(geom, le),
     }
 }
 
@@ -5537,7 +5558,12 @@ impl SfxVectorCache {
             return sc;
         }
         if self.line_sig != l_sig {
-            sc.line_polygons = build_line_effect_polygons(&sc.geom, &data.line_effect);
+            // Rebuild ALL style-specific line geometry, not just `line_polygons`: for
+            // ShibufudeV3 / SugomiV3 / HeavyStackV3 / KakeamiV4 `build_line_effect_polygons`
+            // returns an empty `Vec` by design, so the old code froze the v3/v4 overlay during
+            // slider drags — and even WIPED the Shibufude/Sugomi band that lives in
+            // `line_polygons` (the "smooth outline" flicker).
+            populate_line_effect_scene(&data.line_effect, sc);
             self.line_sig = l_sig;
         }
         if self.fill_vec_sig != f_sig {
@@ -5836,6 +5862,170 @@ mod tests {
     use photocraft_color::Color;
     use photocraft_doc::sfx::SfxDistress;
     use photocraft_tone::{PatternType, ScreentoneSpec};
+
+    // --- ТЗ-1 Задача 1: `SfxVectorCache::get_or_update` must rebuild ALL v3/v4 line geometry ---
+
+    fn cache_test_data(style: SfxLineStyle) -> SfxData {
+        let mut data = SfxData {
+            text: "BAM".to_owned(),
+            size_pt: 200.0,
+            origin: [40.0, 40.0],
+            fill: SfxFillSource::None,
+            ..SfxData::default()
+        };
+        data.line_effect.style = style;
+        data.line_effect.halo_width_px = 0.0;
+        data
+    }
+
+    /// Deterministic position checksum of every line-effect geometry field.
+    fn scene_checksum(sc: &SfxVectorScene) -> f64 {
+        let mut sum = 0.0f64;
+        for ring in sc
+            .line_polygons
+            .iter()
+            .chain(&sc.shibufude_splatter_polygons)
+            .chain(&sc.sugomi_hole_polygons)
+            .chain(&sc.sugomi_inner_teeth_polygons)
+            .chain(&sc.heavy_bite_polygons)
+        {
+            for p in ring {
+                sum += p.0 + p.1;
+            }
+        }
+        for strip in sc.v3_body_ribbons.iter().chain(&sc.heavy_tail_ribbons).chain(&sc.heavy_slit_ribbons) {
+            for p in strip.left.iter().chain(&strip.right) {
+                sum += f64::from(p[0]) + f64::from(p[1]);
+            }
+        }
+        sum
+    }
+
+    #[test]
+    fn sfx_cache_get_or_update_rebuilds_shibufude_v3_band_and_splatter() {
+        let mut engine = TextEngine::new();
+        let mut data = cache_test_data(SfxLineStyle::ShibufudeV3);
+        data.line_effect.shibufude_profile = photocraft_doc::sfx::SfxShibufudeProfile::Kado;
+        data.line_effect.shibufude_splatter_pct = 0.0;
+        let mut cache = SfxVectorCache::default();
+        let sc0 = cache.get_or_update(&data, &mut engine, 72.0).clone();
+        assert!(!sc0.line_polygons.is_empty(), "Kado band must land in line_polygons on the first full extract");
+        assert!(sc0.shibufude_splatter_polygons.is_empty(), "0% splatter must produce no droplets");
+
+        // Slider drag: `Брызги (しぶき)` is a vector-geometry slider — both fields must be
+        // rebuilt in place (before ТЗ-1 the band was wiped and the splatter stayed frozen).
+        data.line_effect.shibufude_splatter_pct = 80.0;
+        let sc1 = cache.get_or_update(&data, &mut engine, 72.0).clone();
+        assert!(!sc1.line_polygons.is_empty(), "band must survive the incremental line_sig rebuild");
+        assert!(!sc1.shibufude_splatter_polygons.is_empty(), "splatter polygons must be rebuilt incrementally");
+        assert!(scene_checksum(&sc1) > scene_checksum(&sc0), "splatter must add geometry");
+
+        // Thickness drag: `line_width_px` is in `sfx_line_vec_sig` -> band rebuilt, not wiped
+        // to the smooth glyph contour ("Толщина рисует гладкий контур").
+        data.line_effect.line_width_px += 6.0;
+        let sc2 = cache.get_or_update(&data, &mut engine, 72.0).clone();
+        assert!(!sc2.line_polygons.is_empty(), "band must survive a line_width_px drag");
+        assert!(!sc2.shibufude_splatter_polygons.is_empty(), "splatter must survive a line_width_px drag");
+        assert!(
+            (scene_checksum(&sc2) - scene_checksum(&sc1)).abs() > 1e-6,
+            "a thicker band must change the geometry"
+        );
+    }
+
+    #[test]
+    fn sfx_cache_get_or_update_rebuilds_sugomi_v3_spiky_holes_and_teeth() {
+        let mut engine = TextEngine::new();
+        let mut data = cache_test_data(SfxLineStyle::SugomiV3);
+        data.line_effect.sugomi_hollow = true;
+        let mut cache = SfxVectorCache::default();
+        let sc0 = cache.get_or_update(&data, &mut engine, 72.0).clone();
+        assert!(!sc0.line_polygons.is_empty(), "outer spiky ring must land in line_polygons");
+        assert!(sc0.sugomi_band_w_px > 0.0, "hollow band width must be extracted");
+        let sum0 = scene_checksum(&sc0);
+
+        // `sugomi_lean_pct` / `sugomi_spike_amp_pct` are vector-geometry sliders.
+        data.line_effect.sugomi_lean_pct = 90.0;
+        data.line_effect.sugomi_spike_amp_pct = (data.line_effect.sugomi_spike_amp_pct + 40.0).min(100.0);
+        let sc1 = cache.get_or_update(&data, &mut engine, 72.0).clone();
+        assert!(!sc1.line_polygons.is_empty(), "spiky ring must be rebuilt incrementally");
+        assert!((scene_checksum(&sc1) - sum0).abs() > 1e-6, "lean/spike-amp drag must change the spiky geometry");
+        assert!(!sc1.sugomi_inner_teeth_polygons.is_empty(), "hollow inner teeth must be extracted");
+        assert!(
+            (sc1.sugomi_band_w_px - sc0.sugomi_band_w_px).abs() < 1e-4,
+            "band width only depends on band_scale/stroke width, not on lean/spike-amp"
+        );
+    }
+
+    #[test]
+    fn sfx_cache_get_or_update_rebuilds_heavy_stack_v3_ribbons() {
+        let mut engine = TextEngine::new();
+        let mut data = cache_test_data(SfxLineStyle::HeavyStackV3);
+        // `FgsfdsStack` builds real `body_ribbons` (the `Fude` body is drawn from the glyph
+        // contours + shader and keeps `v3_body_ribbons` empty by design).
+        data.line_effect.heavy_stack_mode = SfxHeavyStackMode::FgsfdsStack;
+        data.line_effect.heavy_stack_tail_pct = 0.0;
+        let mut cache = SfxVectorCache::default();
+        let sc0 = cache.get_or_update(&data, &mut engine, 72.0).clone();
+        assert!(!sc0.v3_body_ribbons.is_empty(), "body ribbons must be extracted");
+        assert!(sc0.line_polygons.is_empty(), "v3 styles keep line_polygons empty by design");
+        assert!(sc0.heavy_tail_ribbons.is_empty(), "0% tails -> no tail ribbons");
+        let sum0 = scene_checksum(&sc0);
+
+        // `heavy_stack_tail_pct` drag -> tail ribbons rebuilt incrementally (frozen before ТЗ-1).
+        data.line_effect.heavy_stack_tail_pct = 200.0;
+        let sc1 = cache.get_or_update(&data, &mut engine, 72.0).clone();
+        assert!(!sc1.heavy_tail_ribbons.is_empty(), "tail ribbons must be rebuilt incrementally");
+        assert!(!sc1.v3_body_ribbons.is_empty(), "body ribbons must survive the incremental rebuild");
+        assert!(sc1.line_polygons.is_empty(), "line_polygons must stay empty by design");
+        assert!(sc1.v3_stroke_w_px > 0.0, "stroke width must be re-extracted");
+        assert!((scene_checksum(&sc1) - sum0).abs() > 1e-6, "tails must add geometry");
+
+        // `heavy_stack_intensity_pct` is a vector-geometry slider.
+        data.line_effect.heavy_stack_intensity_pct = (data.line_effect.heavy_stack_intensity_pct + 25.0).min(100.0);
+        let sc2 = cache.get_or_update(&data, &mut engine, 72.0).clone();
+        assert!(!sc2.v3_body_ribbons.is_empty(), "body ribbons must survive the intensity drag");
+        assert!(
+            (scene_checksum(&sc2) - scene_checksum(&sc1)).abs() > 1e-6,
+            "intensity drag must change the geometry"
+        );
+    }
+
+    #[test]
+    fn sfx_cache_get_or_update_rebuilds_kakeami_v4_lanes() {
+        let mut engine = TextEngine::new();
+        let mut data = cache_test_data(SfxLineStyle::KakeamiV4);
+        let mut cache = SfxVectorCache::default();
+        let sc0 = cache.get_or_update(&data, &mut engine, 72.0).clone();
+        assert!(!sc0.v3_body_ribbons.is_empty(), "hatch lanes must be extracted");
+        assert!(sc0.line_polygons.is_empty(), "v3 styles keep line_polygons empty by design");
+        let sum0 = scene_checksum(&sc0);
+
+        // `kakeami_angle_offset_deg` / `kakeami_feather_pct` are vector-geometry sliders.
+        data.line_effect.kakeami_angle_offset_deg += 17.0;
+        let sc1 = cache.get_or_update(&data, &mut engine, 72.0).clone();
+        assert!(!sc1.v3_body_ribbons.is_empty(), "lanes must be rebuilt incrementally");
+        assert!((scene_checksum(&sc1) - sum0).abs() > 1.0, "angle offset must rotate the lanes");
+        assert!(sc1.v3_stroke_w_px > 0.0 && sc1.kakeami_w_scale > 0.0, "kakeami numerics must be re-extracted");
+    }
+
+    #[test]
+    fn sfx_cache_line_style_switch_resets_stale_style_fields() {
+        let mut engine = TextEngine::new();
+        let mut data = cache_test_data(SfxLineStyle::ShibufudeV3);
+        data.line_effect.shibufude_profile = photocraft_doc::sfx::SfxShibufudeProfile::Kado;
+        data.line_effect.shibufude_splatter_pct = 80.0;
+        let mut cache = SfxVectorCache::default();
+        let sc0 = cache.get_or_update(&data, &mut engine, 72.0).clone();
+        assert!(!sc0.shibufude_splatter_polygons.is_empty());
+
+        // Style switch ShibufudeV3 -> KakeamiV4 through the SAME cache instance: the reset in
+        // `populate_line_effect_scene` must not leak the Shibufude band/splatter into v4.
+        data.line_effect.style = SfxLineStyle::KakeamiV4;
+        let sc1 = cache.get_or_update(&data, &mut engine, 72.0).clone();
+        assert!(sc1.shibufude_splatter_polygons.is_empty(), "stale Shibufude splatter must not leak into KakeamiV4");
+        assert!(sc1.line_polygons.is_empty(), "KakeamiV4 keeps line_polygons empty");
+        assert!(!sc1.v3_body_ribbons.is_empty(), "KakeamiV4 lanes must appear after the switch");
+    }
 
     #[test]
     fn render_sfx_solid_strokes_and_screentone_produce_opaque_surface() {

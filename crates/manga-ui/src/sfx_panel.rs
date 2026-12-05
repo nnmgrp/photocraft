@@ -487,6 +487,15 @@ fn preset_title_color(preset: &SfxPreset, t: Tokens) -> Color32 {
     }
 }
 
+/// True while the SFX edit is still interactive: the pointer is held, or any popup is open
+/// (e.g. `color_edit_button_srgba`'s picker). While true, draft changes stream as
+/// `preview: true` and the final full-resolution render stays deferred
+/// (`pending_full_render`); an intermediate click inside an open colour popup must never
+/// commit early (`preview: false` / async bake) — ТЗ-1 Задача 2.
+fn sfx_edit_is_interactive(ctx: &egui::Context) -> bool {
+    ctx.input(|i| i.pointer.primary_down()) || egui::Popup::is_any_open(ctx)
+}
+
 /// Renders the SFX authoring dock panel and emits deferred engine commands.
 pub fn panel(ui: &mut Ui, st: &mut SfxPanelState, gizmo: &mut SfxGizmoState, target: &SfxTargetInfo<'_>) -> SfxPanelOutput {
     let mut out = SfxPanelOutput::default();
@@ -510,16 +519,18 @@ pub fn panel(ui: &mut Ui, st: &mut SfxPanelState, gizmo: &mut SfxGizmoState, tar
     });
 
     // Interactive drags render through the fast proxy preview; the final full-resolution render
-    // is committed as soon as the mouse button is released.
-    let pointer_down = ui.ctx().input(|i| i.pointer.primary_down());
+    // is committed once the pointer is released AND no popup (e.g. the colour picker) is open:
+    // intermediate clicks inside an open colour popup must never trigger `preview: false` /
+    // async bake (ТЗ-1 Задача 2).
+    let interactive_edit = sfx_edit_is_interactive(ui.ctx());
     let has_target = target.doc_id.is_some() && target.layer_id.is_some() && target.data.is_some();
     if has_target && let (Some(doc_id), Some(layer_id)) = (target.doc_id, target.layer_id) {
         if st.draft != before {
             st.draft.validate();
             let coalesce = format!("sfx-panel:{}:{}", doc_id.0, layer_id.0);
-            let preview = pointer_down;
-            st.pending_full_render = pointer_down;
-            st.pending_full_target = pointer_down.then_some((doc_id, layer_id));
+            let preview = interactive_edit;
+            st.pending_full_render = interactive_edit;
+            st.pending_full_target = interactive_edit.then_some((doc_id, layer_id));
             out.commands.push(OutCommand::new(
                 "sfx.update",
                 json!({
@@ -530,7 +541,7 @@ pub fn panel(ui: &mut Ui, st: &mut SfxPanelState, gizmo: &mut SfxGizmoState, tar
                 }),
             ));
             st.synced_data = Some(st.draft.clone());
-        } else if st.pending_full_render && !pointer_down {
+        } else if st.pending_full_render && !interactive_edit {
             // The user just released the mouse after dragging a slider / colour picker.
             st.pending_full_render = false;
             st.pending_full_target = None;
@@ -2718,5 +2729,118 @@ mod tests {
                 "glyph {i} jumped/squished when adding spline point: before={a:?}, after={b:?}"
             );
         }
+    }
+
+    /// ТЗ-1 Задача 2: the commit gate. While the pointer is held (or a popup is open — the same
+    /// `sfx_edit_is_interactive` branch), a pending full render must NOT commit; exactly ONE
+    /// `preview: false` fires once the pointer is released, and none again afterwards.
+    #[test]
+    fn panel_commits_pending_render_exactly_once_after_release() {
+        use egui::{Modifiers, PointerButton};
+        let mut st = SfxPanelState::default();
+        let mut gizmo = SfxGizmoState::default();
+        let presets = vec![SfxPreset::default()];
+        let target = SfxTargetInfo {
+            doc_id: Some(BridgeDocId(1)),
+            layer_id: Some(LayerId(9)),
+            data: Some(SfxData::default()),
+            active_is_text: false,
+            active_is_smart: false,
+            doc_dpi: 72.0,
+            gpu_active: false,
+            presets: &presets,
+        };
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(320.0, 900.0));
+        let press = egui::Event::PointerButton {
+            pos: egui::pos2(60.0, 60.0),
+            button: PointerButton::Primary,
+            pressed: true,
+            modifiers: Modifiers::NONE,
+        };
+        let release = egui::Event::PointerButton {
+            pos: egui::pos2(60.0, 60.0),
+            button: PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::NONE,
+        };
+        let sfx_previews = |out: &SfxPanelOutput| -> Vec<bool> {
+            out.commands
+                .iter()
+                .filter(|c| c.id == "sfx.update")
+                .map(|c| c.params.get("preview").and_then(|v| v.as_bool()).unwrap_or(false))
+                .collect()
+        };
+
+        // Frame 1: pointer held + a pending full render (as left by any interactive drag) —
+        // the commit must be deferred while the edit is still interactive.
+        let mut out1 = None;
+        let mut o = ctx.run_ui(
+            egui::RawInput { screen_rect: Some(screen), events: vec![press], ..Default::default() },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    st.pending_full_render = true;
+                    st.pending_full_target = Some((BridgeDocId(1), LayerId(9)));
+                    out1 = Some(panel(ui, &mut st, &mut gizmo, &target));
+                });
+            },
+        );
+        o.textures_delta.clear();
+        assert!(sfx_previews(out1.as_ref().unwrap()).is_empty(), "no commit while the pointer is held");
+        assert!(st.pending_full_render);
+
+        // Frame 2: release (popup closed) -> exactly one final preview:false.
+        let mut out2 = None;
+        let mut o = ctx.run_ui(
+            egui::RawInput { screen_rect: Some(screen), events: vec![release], ..Default::default() },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    out2 = Some(panel(ui, &mut st, &mut gizmo, &target));
+                });
+            },
+        );
+        o.textures_delta.clear();
+        assert_eq!(sfx_previews(out2.as_ref().unwrap()), vec![false], "release must commit exactly one full render");
+        assert!(!st.pending_full_render, "pending flag must reset after the commit");
+
+        // Frame 3: idle -> no double commit.
+        let mut out3 = None;
+        let mut o = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                out3 = Some(panel(ui, &mut st, &mut gizmo, &target));
+            });
+        });
+        o.textures_delta.clear();
+        assert!(sfx_previews(out3.as_ref().unwrap()).is_empty(), "no double commit on idle frames");
+    }
+
+    /// ТЗ-1 Задача 2: `sfx_edit_is_interactive` follows the pointer state. The popup half
+    /// (`egui::Popup::is_any_open`) is exercised by the layer-tree colour-menu tests in ui-egui.
+    #[test]
+    fn sfx_edit_is_interactive_tracks_pointer() {
+        use egui::{Modifiers, PointerButton};
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(320.0, 240.0));
+        let frame = |events: Vec<egui::Event>| {
+            let mut o = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {});
+            });
+            o.textures_delta.clear();
+        };
+        assert!(!sfx_edit_is_interactive(&ctx), "idle pointer must not be interactive");
+        frame(vec![egui::Event::PointerButton {
+            pos: egui::pos2(10.0, 10.0),
+            button: PointerButton::Primary,
+            pressed: true,
+            modifiers: Modifiers::NONE,
+        }]);
+        assert!(sfx_edit_is_interactive(&ctx), "held pointer must be interactive");
+        frame(vec![egui::Event::PointerButton {
+            pos: egui::pos2(10.0, 10.0),
+            button: PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::NONE,
+        }]);
+        assert!(!sfx_edit_is_interactive(&ctx), "released pointer must not be interactive");
     }
 }

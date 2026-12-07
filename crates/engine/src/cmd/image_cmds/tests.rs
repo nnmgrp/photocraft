@@ -1262,7 +1262,7 @@ fn hidden_resample_budget_counts_the_image_between_bicubic_passes() {
 }
 
 #[test]
-fn trim_and_duplicate_merged_on_too_large_document_fail_gracefully_without_panic() {
+fn trim_and_duplicate_merged_on_document_over_render_cap_use_banded_streaming() {
     let mut s = Session::new();
     s.execute("file.new", json!({"width": 40000, "height": 30000, "background": "transparent"})).unwrap();
     let initial_layers = doc(&s).layers.len();
@@ -1271,19 +1271,20 @@ fn trim_and_duplicate_merged_on_too_large_document_fail_gracefully_without_panic
     let initial_docs = s.documents().len();
 
     let trim_res = s.execute("image.trim", json!({"basedOn": "topLeft"}));
-    assert!(trim_res.is_err(), "trim on too-large document must return error");
+    assert!(trim_res.is_err(), "trim on all-transparent huge document reports nothing to trim");
     let err = trim_res.unwrap_err().to_string();
-    assert!(err.contains("too large to trim"), "error should explain document is too large: {err}");
-    assert_eq!(doc(&s).layers.len(), initial_layers, "layer count unchanged after failed trim");
-    assert_eq!(doc(&s).bounds(), initial_bounds, "canvas size unchanged after failed trim");
-    assert_eq!(s.active().unwrap().revision, initial_rev, "revision unchanged after failed trim");
+    assert!(err.contains("nothing to trim to"), "error should explain empty trim result: {err}");
+    assert_eq!(doc(&s).layers.len(), initial_layers, "layer count unchanged after empty trim");
+    assert_eq!(doc(&s).bounds(), initial_bounds, "canvas size unchanged after empty trim");
+    assert_eq!(s.active().unwrap().revision, initial_rev, "revision unchanged after empty trim");
 
-    let dup_res = s.execute("image.duplicate", json!({"mergedOnly": true}));
-    assert!(dup_res.is_err(), "duplicate merged on too-large document must return error");
-    let dup_err = dup_res.unwrap_err().to_string();
-    assert!(dup_err.contains("too large to duplicate merged"), "error should explain document is too large: {dup_err}");
-    assert_eq!(s.documents().len(), initial_docs, "document count unchanged after failed duplicate");
-    assert_eq!(doc(&s).layers.len(), initial_layers, "layer count unchanged after failed duplicate");
-    assert_eq!(doc(&s).bounds(), initial_bounds, "canvas size unchanged after failed duplicate");
-    assert_eq!(s.active().unwrap().revision, initial_rev, "revision unchanged after failed duplicate");
+    let dup_res = s.execute("image.duplicate", json!({"mergedOnly": true})).unwrap();
+    assert_eq!(s.documents().len(), initial_docs + 1, "merged duplicate opens copy document");
+    let dup_idx = dup_res["document"].as_u64().unwrap() as usize;
+    let dup_doc = &s.documents()[dup_idx].doc;
+    assert_eq!(dup_doc.bounds(), initial_bounds, "merged copy preserves canvas bounds");
+    assert_eq!(dup_doc.layers.len(), 1, "merged copy flattens to a single layer");
+    assert_eq!(s.documents()[0].doc.layers.len(), initial_layers, "source layer count unchanged");
+    assert_eq!(s.documents()[0].doc.bounds(), initial_bounds, "source canvas size unchanged");
+    assert_eq!(s.documents()[0].revision, initial_rev, "source revision unchanged");
 }

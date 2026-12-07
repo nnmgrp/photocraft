@@ -437,7 +437,28 @@ fn strip_self_intersections(poly: &[P]) -> Vec<P> {
         // No extra cuts: the input is already simple.
         return poly;
     }
-    stitch(&pieces).into_iter().max_by(|a, b| signed_area(a).abs().total_cmp(&signed_area(b).abs())).unwrap_or(poly)
+    // Walk pieces in perimeter order and peel closed sub-cycles whenever a crossing vertex is
+    // revisited. Calling `stitch(&pieces)` blindly walked into bowties and returned one giant
+    // self-crossing loop.
+    let mut stack: Vec<P> = Vec::with_capacity(pieces.len());
+    let mut loops: Vec<Vec<P>> = Vec::new();
+    for seg in &pieces {
+        let v = seg[0];
+        if let Some(pos) = stack.iter().rposition(|&p| near(p, v)) {
+            let sub = clean(&stack[pos..]);
+            if sub.len() >= 3 && signed_area(&sub).abs() > JOIN_EPS {
+                loops.push(sub);
+            }
+            stack.truncate(pos + 1);
+        } else {
+            stack.push(v);
+        }
+    }
+    let tail = clean(&stack);
+    if tail.len() >= 3 && signed_area(&tail).abs() > JOIN_EPS {
+        loops.push(tail);
+    }
+    loops.into_iter().max_by(|a, b| signed_area(a).abs().total_cmp(&signed_area(b).abs())).unwrap_or(poly)
 }
 
 /// Union of two simple closed polygons. Returns the boundary contours of the union (two contours
@@ -2463,12 +2484,11 @@ fn rebuild_double_outline(balloon: &LiveBalloon, rect: [f64; 4], squircle: f64, 
     Path::new(subpaths)
 }
 
-/// Offsets a closed polygon inward (negative `distance` is outward) with a true edge/edge
-/// intersection at each vertex. Unlike a normal-miter pass, the offset boundary between the two
-/// neighbouring edges is exactly where those two *offset* edges cross, so a concave corner (tail
-/// seam) bevels naturally instead of growing a spike, and a convex corner keeps its miter without
-/// a hard `.min(1.8)` clip. The result can still self-intersect when the inset is deeper than the
-/// local width; callers clean with [`strip_self_intersections`].
+/// Offsets a closed polygon ring inward (negative `distance` is outward) using the exact
+/// intersection of the adjacent shifted infinite edges. Concave corners (tail seam) bevel cleanly
+/// where their shifted edges cross, while acute convex tips cap at `8 * distance` along the
+/// bisector. Callers clean collapsed/folded tips with [`prune_inverted_offset_vertices`] and
+/// [`strip_self_intersections`].
 fn offset_polygon_inward(pts: &[P], distance: f64) -> Vec<P> {
     let n = pts.len();
     if n < 3 || distance.abs() < 1e-6 {
@@ -2476,6 +2496,7 @@ fn offset_polygon_inward(pts: &[P], distance: f64) -> Vec<P> {
     }
     let ccw = signed_area(pts) >= 0.0;
     let sign = if ccw { 1.0 } else { -1.0 };
+    let max_d = 8.0 * distance.abs();
     let mut out = Vec::with_capacity(n);
     for i in 0..n {
         let prev = pts[(i + n - 1) % n];
@@ -2488,36 +2509,57 @@ fn offset_polygon_inward(pts: &[P], distance: f64) -> Vec<P> {
         let bis = norm(add(n1, n2));
         let normal = if bis == (0.0, 0.0) { n1 } else { bis };
         let dot = (n1.0 * normal.0 + n1.1 * normal.1).clamp(-1.0, 1.0);
-        let cos_half = (0.5 * (1.0 + dot)).sqrt().max(1e-6);
-        let miter = (1.0 / cos_half).min(8.0);
+        let miter = (1.0 / dot.max(1e-6)).min(8.0);
         // Inward means opposite to the outward normal: a positive `distance` shrinks the ring.
-        let d = -distance * miter;
-        let a0 = add(curr, mul(n1, d));
-        let a1 = add(curr, mul(n2, d));
-        let b0 = add(next, mul(n2, d));
-        let b1 = add(prev, mul(n1, d));
-        let fallback = add(curr, mul(normal, d));
-        out.push(seg_intersection(a0, a1, b0, b1).unwrap_or(fallback));
+        let shift = -distance;
+        let e1_a = add(prev, mul(n1, shift));
+        let e1_b = add(curr, mul(n1, shift));
+        let e2_a = add(curr, mul(n2, shift));
+        let e2_b = add(next, mul(n2, shift));
+        let fallback = add(curr, mul(normal, shift * miter));
+        let r = sub(e1_b, e1_a);
+        let s = sub(e2_b, e2_a);
+        let denom = cross(r, s);
+        let pt = if denom.abs() >= 1e-12 {
+            let ta = cross(sub(e2_a, e1_a), s) / denom;
+            let ix = add(e1_a, mul(r, ta));
+            let delta = sub(ix, curr);
+            if delta.0.is_finite() && delta.1.is_finite() && delta.0.hypot(delta.1) <= max_d + 1e-9 {
+                ix
+            } else {
+                fallback
+            }
+        } else {
+            fallback
+        };
+        out.push(pt);
     }
     out
 }
 
-/// True crossing of two finite segments `a0-a1` and `b0-b1`, ignoring collinear overlaps.
-fn seg_intersection(a0: P, a1: P, b0: P, b1: P) -> Option<P> {
-    let r = sub(a1, a0);
-    let s = sub(b1, b0);
-    let denom = cross(r, s);
-    if denom.abs() < 1e-12 {
-        return None;
+/// Drops inward-offset vertices whose incident edges both reversed relative to `src` (a sharp tip
+/// whose miter intersection shot past adjacent wall offsets, which otherwise creates nested
+/// crossover loops behind the pinched bowtie).
+fn prune_inverted_offset_vertices(src: &[P], off: Vec<P>) -> Vec<P> {
+    let n = src.len();
+    if n < 3 || off.len() != n {
+        return off;
     }
-    let qp = sub(b0, a0);
-    let ta = cross(qp, s) / denom;
-    let tb = cross(qp, r) / denom;
-    if ta >= -1e-9 && ta <= 1.0 + 1e-9 && tb >= -1e-9 && tb <= 1.0 + 1e-9 {
-        Some(add(a0, mul(r, ta)))
-    } else {
-        None
+    let mut kept = Vec::with_capacity(n);
+    for i in 0..n {
+        let prev = (i + n - 1) % n;
+        let next = (i + 1) % n;
+        let s1 = sub(src[i], src[prev]);
+        let s2 = sub(src[next], src[i]);
+        let o1 = sub(off[i], off[prev]);
+        let o2 = sub(off[next], off[i]);
+        let rev1 = s1.0 * o1.0 + s1.1 * o1.1 < 0.0;
+        let rev2 = s2.0 * o2.0 + s2.1 * o2.1 < 0.0;
+        if !(rev1 && rev2) {
+            kept.push(off[i]);
+        }
     }
+    kept
 }
 
 /// `BalloonLineStyle::Double`: welds tails to the base contour and carves a concentric inner
@@ -2536,6 +2578,7 @@ fn apply_double_line_style(balloon: &LiveBalloon, mut welded_base: Path, detache
             let poly = clean(&flat.pts);
             if poly.len() >= 3 {
                 let mut inset = offset_polygon_inward(&poly, gap);
+                inset = prune_inverted_offset_vertices(&poly, inset);
                 inset = clean(&strip_self_intersections(&inset));
                 if inset.len() >= 3 {
                     let mut inner = Subpath::polygon(&inset);
@@ -3677,7 +3720,9 @@ impl LiveBalloonGeom for LiveBalloon {
         // uneven on concave / asymmetric bodies). Then remove the self-intersections a deep
         // inset on a wavy contour leaves behind.
         if inset > 0.0 {
-            ring = offset_polygon_inward(&ring, inset);
+            let src = clean(&ring);
+            ring = offset_polygon_inward(&src, inset);
+            ring = prune_inverted_offset_vertices(&src, ring);
             ring = strip_self_intersections(&ring);
             ring = clean(&ring);
         }
@@ -6019,6 +6064,37 @@ mod tests {
         assert!(inner[2] <= outer[2] + pad && inner[3] <= outer[3] + pad, "inner must not jump outside right/bottom: {inner:?} vs {outer:?}");
         // And the inset is actually visible: the inner contour is smaller by roughly the gap.
         assert!(inner[2] - inner[0] < outer[2] - outer[0] - 4.0, "the echo is a real inset: {inner:?} vs {outer:?}");
+    }
+
+    #[test]
+    fn offset_polygon_inward_matches_exact_edge_intersections() {
+        let ccw_rect = vec![(0.0, 0.0), (200.0, 0.0), (200.0, 100.0), (0.0, 100.0)];
+        let inset_ccw = offset_polygon_inward(&ccw_rect, 10.0);
+        let expected = [(10.0, 10.0), (190.0, 10.0), (190.0, 90.0), (10.0, 90.0)];
+        for (got, exp) in inset_ccw.iter().zip(expected.iter()) {
+            assert!((got.0 - exp.0).abs() < 1e-6 && (got.1 - exp.1).abs() < 1e-6, "ccw inset {got:?} != {exp:?}");
+        }
+
+        let mut cw_rect = ccw_rect;
+        cw_rect.reverse();
+        let inset_cw = offset_polygon_inward(&cw_rect, 10.0);
+        assert_eq!(inset_cw.len(), 4);
+        for got in &inset_cw {
+            assert!(
+                (got.0 - 10.0).abs() < 1e-6 || (got.0 - 190.0).abs() < 1e-6,
+                "cw inset x should lie exactly 10px inside: {got:?}"
+            );
+            assert!(
+                (got.1 - 10.0).abs() < 1e-6 || (got.1 - 90.0).abs() < 1e-6,
+                "cw inset y should lie exactly 10px inside: {got:?}"
+            );
+        }
+
+        // Ultra-sharp tip (half-angle ~ 1.4°, sin ~ 0.025 -> miter > 8) caps at 8x distance.
+        let needle = vec![(0.0, -2.0), (80.0, 0.0), (0.0, 2.0)];
+        let inset_needle = offset_polygon_inward(&needle, 4.0);
+        let tip_dist = (inset_needle[1].0 - needle[1].0).hypot(inset_needle[1].1 - needle[1].1);
+        assert!(tip_dist <= 8.0 * 4.0 + 1e-6, "miter limit must bound acute tip inset: {tip_dist}");
     }
 
     #[test]

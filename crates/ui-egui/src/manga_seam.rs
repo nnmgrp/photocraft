@@ -119,10 +119,14 @@ mod native {
         pub typesetter_paste_on_click_was_enabled: bool,
         /// The Nakama Dock config has been read from `prefs.panel_layout` once this session.
         pub nakama_dock_loaded: bool,
+        /// `true` once `show_nakama_dock` actually rendered the dock on a non-trivial canvas.
+        pub nakama_dock_rendered: bool,
         /// The Manga Rooms state has been read from `prefs.panel_layout` once this session.
         pub manga_rooms_loaded: bool,
         /// The layout saved on the first preset-room entry (`None` while `Free`).
         pub room_snapshot: Option<RoomHostSnapshot>,
+        /// Host layout recorded immediately after applying a preset room, to detect edits made inside it.
+        pub room_baseline: Option<(MangaRoom, Value)>,
         /// Active `Tool::Sfx` drag-to-create box (document coordinates).
         pub sfx_create_drag: Option<SfxCreateDrag>,
         /// Isolated Gentonik (Screentone) panel state used ONLY when live-editing an SFX layer's
@@ -965,7 +969,7 @@ mod native {
             PagesPanelAction::RevealInExplorer(path) => reveal_in_os(&path),
             PagesPanelAction::SortPagesNaturally => sort_pages_naturally(app),
             PagesPanelAction::ToggleSplitDock => {
-                let _ = app.run("window.panel.group", json!({ "panel": "pages", "target": "typesetter" }));
+                crate::panels::panel_docking::toggle_pages_typesetter_left_split(app);
             }
         }
     }
@@ -2535,16 +2539,131 @@ mod native {
         });
     }
 
+    fn snapshot_room_host_json(app: &PhotocraftApp) -> Value {
+        let mut v = json!({
+            "panels": app.ui.panels,
+            "dockTabs": app.ui.dock_tabs,
+            "dock": app.ui.dock,
+            "timelineOpen": app.ui.timeline.open,
+            "docking": app.ui.docking,
+            "dockingReturns": app.ui.docking_returns,
+            "dockingCollapsed": app.ui.docking_collapsed,
+        });
+        if let Some(panels) = v.get_mut("panels").and_then(Value::as_object_mut) {
+            panels.remove("rail");
+            panels.remove("menu_bar");
+        }
+        v
+    }
+
+    fn apply_room_host_json(app: &mut PhotocraftApp, v: &Value) {
+        app.ui.docking_reveal = None;
+        app.ui.docking_generation = app.ui.docking_generation.wrapping_add(1);
+        (app.ui.docking, app.ui.docking_returns) = crate::panel_docking::load(v).map_or((None, Default::default()), |(w, r)| (Some(w), r));
+        app.ui.docking_collapsed = match app.ui.docking {
+            Some(_) => v.get("dockingCollapsed").and_then(|c| serde_json::from_value(c.clone()).ok()).unwrap_or_default(),
+            None => Vec::new(),
+        };
+        if let Some(saved) = v.get("panels")
+            && let Ok(mut p) = serde_json::from_value::<Panels>(saved.clone())
+        {
+            p.menu_bar = app.ui.panels.menu_bar;
+            p.rail = app.ui.panels.rail;
+            p.toolbar_side = saved.get("toolbar_side").and_then(|side| serde_json::from_value(side.clone()).ok()).unwrap_or(app.ui.panels.toolbar_side);
+            app.ui.panels = p;
+        }
+        if let Some(t) = v.get("dockTabs").and_then(|t| serde_json::from_value(t.clone()).ok()) {
+            app.ui.dock_tabs = t;
+        }
+        if let Some(d) = v.get("dock").and_then(|d| serde_json::from_value(d.clone()).ok()) {
+            app.ui.dock = d;
+        }
+        app.ui.timeline.open = v.get("timelineOpen").and_then(Value::as_bool).unwrap_or(false);
+        if !app.ui.timeline.open {
+            app.ui.timeline.playing = false;
+        }
+        crate::panels::panel_docking::sync_visibility(app);
+    }
+
+    fn effective_manga_room_state(app: &PhotocraftApp) -> MangaRoomState {
+        let mut state = app.manga.ui.manga_room.clone();
+        if state.active.is_preset() {
+            let cur = snapshot_room_host_json(app);
+            if app.manga.room_baseline.as_ref().is_none_or(|(room, base)| *room != state.active || *base != cur) {
+                state.custom_layouts.insert(state.active.key().to_owned(), cur);
+            }
+        }
+        state
+    }
+
+    fn sync_modified_active_room(app: &mut PhotocraftApp) {
+        let active = app.manga.ui.manga_room.active;
+        if !active.is_preset() {
+            return;
+        }
+        let cur = snapshot_room_host_json(app);
+        if app.manga.room_baseline.as_ref().is_none_or(|(room, base)| *room != active || *base != cur) {
+            app.manga.ui.manga_room.custom_layouts.insert(active.key().to_owned(), cur.clone());
+            app.manga.room_baseline = Some((active, cur));
+        }
+    }
+
+    /// Writes `mangaRooms` (and non-default `nakamaDock`) into Workspace JSON / `panelLayout` snapshots.
+    pub(crate) fn snapshot_manga_workspace(app: &PhotocraftApp, out: &mut Value) {
+        let Some(obj) = out.as_object_mut() else { return };
+        let state = effective_manga_room_state(app);
+        if (!state.custom_layouts.is_empty() || state.active != MangaRoom::Free)
+            && let Ok(value) = serde_json::to_value(&state)
+        {
+            obj.insert("mangaRooms".into(), value);
+        }
+        if app.manga.ui.nakama_dock != NakamaDockConfig::default()
+            && let Ok(value) = serde_json::to_value(&app.manga.ui.nakama_dock)
+        {
+            obj.insert(nakama_dock::CONFIG_KEY.into(), value);
+        }
+    }
+
+    /// Restores per-room custom Workspace layouts (with `#[serde(default)]` fallback for legacy files).
+    pub(crate) fn apply_manga_workspace(app: &mut PhotocraftApp, v: &Value) {
+        if let Some(raw) = v.get("mangaRooms").or_else(|| v.get(manga_rooms::ROOM_KEY))
+            && let Ok(mut state) = serde_json::from_value::<MangaRoomState>(raw.clone())
+        {
+            state.saved_before_room = None;
+            app.manga.room_snapshot = None;
+            app.manga.room_baseline = state.active.is_preset().then(|| (state.active, snapshot_room_host_json(app)));
+            app.manga.ui.manga_room = state;
+            app.manga.manga_rooms_loaded = true;
+        } else {
+            reset_manga_workspace(app);
+        }
+        if let Some(raw_dock) = v.get(nakama_dock::CONFIG_KEY)
+            && let Ok(config) = serde_json::from_value::<NakamaDockConfig>(raw_dock.clone())
+        {
+            app.manga.ui.nakama_dock = config.sanitized();
+            app.manga.nakama_dock_loaded = true;
+        }
+    }
+
+    /// Resets per-room workspace customizations back to clean defaults (used on built-in presets / Reset Workspace).
+    pub(crate) fn reset_manga_workspace(app: &mut PhotocraftApp) {
+        app.manga.ui.manga_room = MangaRoomState::default();
+        app.manga.room_snapshot = None;
+        app.manga.room_baseline = None;
+        app.manga.manga_rooms_loaded = true;
+        save_manga_room(app);
+    }
+
     fn ensure_manga_rooms_loaded(app: &mut PhotocraftApp) {
         if app.manga.manga_rooms_loaded {
             return;
         }
-        if let Some(value) = app.session.prefs().panel_layout.get(manga_rooms::ROOM_KEY).cloned()
+        if let Some(value) = app.session.prefs().panel_layout.get("mangaRooms").or_else(|| app.session.prefs().panel_layout.get(manga_rooms::ROOM_KEY)).cloned()
             && let Ok(mut state) = serde_json::from_value::<MangaRoomState>(value)
         {
             // The snapshot is session-only: a preset restored from preferences cannot restore a
-            // layout it never captured, so it starts from Free with the layout untouched.
-            if state.active.is_preset() && state.saved_before_room.is_none() {
+            // layout it never captured, so it starts from Free unless a custom room snapshot exists.
+            if state.active.is_preset() && state.saved_before_room.is_none() && !state.custom_layouts.contains_key(state.active.key()) {
                 state.active = MangaRoom::Free;
             }
             app.manga.ui.manga_room = state;
@@ -2597,15 +2716,18 @@ mod native {
     fn set_docking_group(app: &mut PhotocraftApp, group: Group, wanted: bool, pro: bool) {
         let members = group_panel_ids(group, pro);
         let Some(first) = members.first() else { return };
-        let shown = app.ui.docking.as_ref().is_some_and(|workspace| members.iter().any(|id| workspace.layout.contains(id)));
-        if wanted && !shown {
+        let open_id = app.ui.docking.as_ref().and_then(|workspace| members.iter().find(|id| workspace.layout.contains(id)).cloned());
+        if wanted && open_id.is_none() {
             let _ = app.run("window.panel.activate", json!({ "panel": first }));
-        } else if !wanted && shown {
-            let _ = app.run("window.panel.group", json!({ "panel": first, "operation": "close" }));
+        } else if !wanted && let Some(open_id) = open_id {
+            let _ = app.run("window.panel.group", json!({ "panel": open_id, "operation": "close" }));
         }
     }
 
-    fn apply_room_docking(app: &mut PhotocraftApp, target: &MangaRoomLayout) {
+    fn apply_room_docking(app: &mut PhotocraftApp, room: MangaRoom, target: &MangaRoomLayout) {
+        if room != MangaRoom::Typeset {
+            crate::panels::panel_docking::close_start_dock_panels(app, &["pages", "typesetter"]);
+        }
         let pro = app.ui.theme.is_pro();
         for (group, wanted) in [
             (Group::Color, target.panels.color),
@@ -2617,9 +2739,14 @@ mod native {
         ] {
             set_docking_group(app, group, wanted, pro);
         }
-        // Layers stays visible in every room.
+        // Layers stays visible on the right dock in every room.
         set_docking_group(app, Group::Layers, true, pro);
-        if target.panels.manga {
+        if room == MangaRoom::Typeset {
+            set_docking_group(app, Group::Manga, false, pro);
+            if crate::panels::panel_docking::dock_split_pair_left(app, "pages", "typesetter").is_err() {
+                apply_room_legacy(app, target);
+            }
+        } else if target.panels.manga {
             let tab = target.manga_tab.as_deref().unwrap_or("balloon");
             let id = if crate::panels::panel_docking::normalize(tab).is_some() { tab } else { "balloon" };
             let _ = app.run("window.panel.activate", json!({ "panel": id }));
@@ -2653,7 +2780,7 @@ mod native {
         app.ui.panels = snapshot.panels;
         app.ui.dock = snapshot.dock;
         app.ui.dock_tabs = snapshot.dock_tabs;
-        if app.ui.docking.is_some() {
+        if app.ui.docking.is_some() || snapshot.docking.is_some() {
             app.ui.docking = snapshot.docking.and_then(|value| serde_json::from_value(value).ok());
             app.ui.docking_returns = serde_json::from_value(snapshot.docking_returns).unwrap_or_default();
             app.ui.docking_collapsed = snapshot.docking_collapsed;
@@ -2661,39 +2788,58 @@ mod native {
         }
     }
 
-    /// Switches the active Manga Room: the presets keep the first user snapshot and `Free`
-    /// restores it, in both the legacy panel dock and craft-ui's docking.
+    /// Switches the active Manga Room: applies saved per-room workspace overrides when present,
+    /// places `Typeset` (`pages` top + `typesetter` bottom) in the left split while keeping
+    /// `Layers` on the right, and restores `Free` back to the pre-room snapshot.
     fn apply_manga_room(app: &mut PhotocraftApp, room: MangaRoom) {
         if app.manga.ui.manga_room.active == room {
             return;
         }
+        sync_modified_active_room(app);
         let current = room_layout_of(app);
         if room.is_preset() && app.manga.ui.manga_room.saved_before_room.is_none() {
             app.manga.room_snapshot = Some(capture_room_snapshot(app));
         }
+        let custom = app.manga.ui.manga_room.custom_layouts.get(room.key()).cloned();
         let target = app.manga.ui.manga_room.switch(room, &current);
-        if app.ui.docking.is_some() {
+        if let Some(saved) = custom {
             if room == MangaRoom::Free {
-                if let Some(snapshot) = app.manga.room_snapshot.take() {
-                    restore_room_snapshot(app, snapshot);
-                }
+                app.manga.room_snapshot = None;
+            }
+            apply_room_host_json(app, &saved);
+            app.manga.room_baseline = room.is_preset().then(|| (room, snapshot_room_host_json(app)));
+        } else if room == MangaRoom::Free {
+            app.manga.room_baseline = None;
+            if let Some(snapshot) = app.manga.room_snapshot.take() {
+                restore_room_snapshot(app, snapshot);
             } else {
-                apply_room_docking(app, &target);
+                apply_room_legacy(app, &target);
             }
         } else {
-            apply_room_legacy(app, &target);
-            if room == MangaRoom::Free {
-                if let Some(snapshot) = app.manga.room_snapshot.take() {
-                    restore_room_snapshot(app, snapshot);
-                }
+            if app.ui.docking.is_some() || room == MangaRoom::Typeset {
+                apply_room_docking(app, room, &target);
+            } else {
+                apply_room_legacy(app, &target);
             }
+            app.manga.room_baseline = Some((room, snapshot_room_host_json(app)));
         }
         save_manga_room(app);
     }
 
-    /// `Window в†’ Nakama Dock`: flip the dock's visibility (and unfold it when it comes back).
+    /// `Window → Nakama Dock`: flip the dock's visibility (and unfold it when it comes back).
     pub(crate) fn nakama_dock_visible(app: &PhotocraftApp) -> bool {
         app.manga.ui.nakama_dock.visible
+    }
+
+    /// True when `Nakama Dock` actually renders on the canvas (`visible`, chrome active, document open,
+    /// and canvas size exceeds the small-viewport guard), so toolbar duplicates hide only alongside it.
+    pub(crate) fn nakama_dock_shown_on_canvas(app: &PhotocraftApp) -> bool {
+        app.manga.nakama_dock_rendered
+            && app.manga.ui.nakama_dock.visible
+            && !app.ui.view.hides_chrome()
+            && app.session.active().is_some()
+            && app.last_canvas_rect.width() > 240.0
+            && app.last_canvas_rect.height() > 160.0
     }
 
     pub(crate) fn toggle_nakama_dock(app: &mut PhotocraftApp) {
@@ -2702,6 +2848,8 @@ mod native {
         dock.visible = !dock.visible;
         if dock.visible {
             dock.collapsed = false;
+        } else {
+            app.manga.nakama_dock_rendered = false;
         }
         save_nakama_dock(app);
     }
@@ -2796,25 +2944,18 @@ mod native {
     fn show_nakama_dock(app: &mut PhotocraftApp, ctx: &egui::Context) {
         ensure_nakama_dock_loaded(app);
         let dock = app.manga.ui.nakama_dock.clone();
-        if !dock.visible
-            || app.ui.view.hides_chrome()
-            || !app.ui.dialogs.is_empty()
-            || app.ui.canvas_tool_menu.is_some()
-            || app.ui.layer_menu.is_some()
-            || app.ui.brush_picker.is_some()
-            || app.session.active().is_none()
-        {
-            return;
-        }
         let canvas_rect = app.last_canvas_rect;
-        if canvas_rect.width() <= 64.0 || canvas_rect.height() <= 64.0 {
+        if !dock.visible || app.ui.view.hides_chrome() || app.session.active().is_none() || canvas_rect.width() <= 240.0 || canvas_rect.height() <= 160.0 {
+            app.manga.nakama_dock_rendered = false;
             return;
         }
-        // Small test viewports keep the canvas free: the dock would cover the whole document.
-        // ТЗ-2 Задача 3: softened from 320×240 so a narrow (~250 px) right panel resizing the
-        // canvas below the old threshold can never accidentally hide the Nakama Dock.
-        if canvas_rect.width() <= 240.0 || canvas_rect.height() <= 160.0 {
+        if !app.ui.dialogs.is_empty() || app.ui.canvas_tool_menu.is_some() || app.ui.layer_menu.is_some() || app.ui.brush_picker.is_some() {
             return;
+        }
+        let was_rendered = app.manga.nakama_dock_rendered;
+        app.manga.nakama_dock_rendered = true;
+        if !was_rendered {
+            ctx.request_repaint();
         }
         // `app.drag` / `app.live_stroke` / `press_stroke` are canvas-only strokes (set by
         // `canvas/tool_input.rs`), so dragging sliders in the right panel never dims the dock —
@@ -2865,6 +3006,7 @@ mod native {
             app.ui.panels.canvas_capsule = true;
         }
         app.manga.ui.nakama_dock = config;
+        app.manga.nakama_dock_rendered &= app.manga.ui.nakama_dock.visible;
         app.manga.ui.canvas_capsule = capsule_state;
         app.manga.ui.screentone_ui = tone;
         if let Some(capsule_out) = out.capsule {
@@ -5961,6 +6103,106 @@ mod native {
                 panic!("expected active Kakeami layer");
             };
             assert!((k.origin.0 - 35.0).abs() < 0.5 && (k.origin.1 - 25.0).abs() < 0.5, "got {:?}", k.origin);
+        }
+
+        #[test]
+        fn typeset_room_opens_pages_and_typesetter_in_left_split_and_layers_on_right() {
+            let mut app = new_balloon_app();
+            app.ui.panels.layers = true;
+
+            apply_manga_room(&mut app, MangaRoom::Typeset);
+            assert_eq!(app.manga.ui.manga_room.active, MangaRoom::Typeset);
+            let ws = app.ui.docking.as_ref().expect("Typeset promotes docking layout");
+            assert!(crate::panels::panel_docking::in_start_dock(&ws.layout, "pages"), "pages must live in left dock");
+            assert!(crate::panels::panel_docking::in_start_dock(&ws.layout, "typesetter"), "typesetter must live in left dock");
+            assert!(!crate::panels::panel_docking::in_start_dock(&ws.layout, "layers"), "Layers must stay on right dock");
+            assert!(ws.layout.contains(&"layers".to_owned()), "Layers must remain open");
+
+            // Check that pages sits vertically above typesetter in the left dock column.
+            fn find_start_groups<'a>(node: &'a craft_ui::docking::Node<String>) -> Option<&'a [craft_ui::docking::Group<String>]> {
+                match node {
+                    craft_ui::docking::Node::Dock { side: craft_ui::docking::Side::Start, columns } => columns.first().map(|c| c.groups.as_slice()),
+                    craft_ui::docking::Node::Split { first, second, .. } => find_start_groups(first).or_else(|| find_start_groups(second)),
+                    _ => None,
+                }
+            }
+            let start_groups = find_start_groups(ws.layout.root.as_ref().unwrap()).expect("left dock groups");
+            assert!(start_groups.len() >= 2, "expected vertical split in left dock: {start_groups:?}");
+            assert!(start_groups[0].panels.contains(&"pages".to_owned()), "pages must be top group: {start_groups:?}");
+            assert!(start_groups[1].panels.contains(&"typesetter".to_owned()), "typesetter must be bottom group: {start_groups:?}");
+
+            // Returning to Free restores the original pre-room state.
+            apply_manga_room(&mut app, MangaRoom::Free);
+            assert_eq!(app.manga.ui.manga_room.active, MangaRoom::Free);
+            assert!(app.ui.docking.is_none(), "Free restores pre-room legacy layout snapshot");
+        }
+
+        #[test]
+        fn set_docking_group_closes_group_when_only_non_first_tab_is_open() {
+            let mut app = new_balloon_app();
+            app.run("window.panel.activate", json!({ "panel": "sfx" })).unwrap();
+            // Ensure first Group::Manga tab ("balloon") is hidden while "sfx" stays open.
+            if app.ui.docking.as_ref().unwrap().layout.contains(&"balloon".to_owned()) {
+                app.run("window.panel.close", json!({ "panel": "balloon" })).unwrap();
+            }
+            assert!(!app.ui.docking.as_ref().unwrap().layout.contains(&"balloon".to_owned()));
+            assert!(app.ui.docking.as_ref().unwrap().layout.contains(&"sfx".to_owned()));
+
+            let pro = app.ui.theme.is_pro();
+            set_docking_group(&mut app, Group::Manga, false, pro);
+            assert!(
+                !app.ui.docking.as_ref().unwrap().layout.contains(&"sfx".to_owned()),
+                "closing Group::Manga must close sfx even when members.first() (balloon) is absent"
+            );
+        }
+
+        #[test]
+        fn custom_workspace_round_trips_manga_rooms_and_reset_clears_overrides() {
+            let mut app = new_balloon_app();
+            let ctx = egui::Context::default();
+            app.ui.panels.color = false;
+
+            // Customize Typeset room by opening Color inside Typeset, then save workspace.
+            apply_manga_room(&mut app, MangaRoom::Typeset);
+            app.run("window.panel.activate", json!({ "panel": "color" })).unwrap();
+            assert!(app.ui.docking.as_ref().unwrap().layout.contains(&"color".to_owned()));
+
+            crate::menus::invoke(&mut app, &ctx, "window.workspace.newWorkspace", json!({ "name": "MyMangaWs" })).unwrap();
+            let saved_ws = app.session.prefs().workspaces["MyMangaWs"].clone();
+            assert!(saved_ws["mangaRooms"]["customLayouts"]["typeset"].is_object());
+
+            // Switching to built-in Essentials / Reset clears in-session custom room overrides.
+            crate::menus::invoke(&mut app, &ctx, "window.workspace.essentials", json!({})).unwrap();
+            assert_eq!(app.manga.ui.manga_room.active, MangaRoom::Free);
+            assert!(app.manga.ui.manga_room.custom_layouts.is_empty());
+
+            // Selecting MyMangaWs brings back custom per-room overrides when switching between rooms.
+            crate::menus::invoke(&mut app, &ctx, "window.workspace.select", json!({ "name": "MyMangaWs" })).unwrap();
+            apply_manga_room(&mut app, MangaRoom::Clean);
+            assert!(!app.ui.docking.as_ref().unwrap().layout.contains(&"color".to_owned()));
+            apply_manga_room(&mut app, MangaRoom::Typeset);
+            assert!(
+                app.ui.docking.as_ref().unwrap().layout.contains(&"color".to_owned()),
+                "custom Typeset override from MyMangaWs must restore Color panel"
+            );
+
+            // Backward compatibility: selecting a legacy Workspace JSON without `mangaRooms` defaults cleanly.
+            app.session.prefs.edit(|p| {
+                p.workspaces.insert("LegacyWs".into(), json!({ "panels": app.ui.panels }));
+            });
+            crate::menus::invoke(&mut app, &ctx, "window.workspace.select", json!({ "name": "LegacyWs" })).unwrap();
+            assert_eq!(app.manga.ui.manga_room.active, MangaRoom::Free);
+            assert!(app.manga.ui.manga_room.custom_layouts.is_empty());
+
+            // Reset Workspace on Essentials clears customized overrides too.
+            crate::menus::invoke(&mut app, &ctx, "window.workspace.essentials", json!({})).unwrap();
+            apply_manga_room(&mut app, MangaRoom::Typeset);
+            app.run("window.panel.activate", json!({ "panel": "history" })).unwrap();
+            apply_manga_room(&mut app, MangaRoom::Clean);
+            assert!(!app.manga.ui.manga_room.custom_layouts.is_empty());
+            crate::menus::invoke(&mut app, &ctx, "window.workspace.resetWorkspace", json!({})).unwrap();
+            assert_eq!(app.manga.ui.manga_room.active, MangaRoom::Free);
+            assert!(app.manga.ui.manga_room.custom_layouts.is_empty());
         }
     }
 }

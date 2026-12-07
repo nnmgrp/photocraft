@@ -65,6 +65,10 @@ pub enum MacOsAlign {
     Right,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// Persistent Nakama Dock configuration (saved under `panel_layout["nakamaDock"]`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -79,6 +83,9 @@ pub struct NakamaDockConfig {
     pub collapsed: bool,
     pub idle_opacity: f32,
     pub dim_during_stroke: bool,
+    /// Render crisp vector manga icons (`true`) or compact text badges (`false`) on the tool row.
+    #[serde(default = "default_true")]
+    pub show_tool_icons: bool,
     /// The Rooms chips can be hidden for an even smaller dock; the room itself keeps applying.
     pub show_rooms: bool,
     /// Normalised `0..=1` position of the joined island inside the canvas.
@@ -114,6 +121,7 @@ impl Default for NakamaDockConfig {
             collapsed: false,
             idle_opacity: 0.72,
             dim_during_stroke: true,
+            show_tool_icons: true,
             show_rooms: true,
             floating_rel_pos: [0.5, 0.85],
             locker_rel_pos: [0.04, 0.25],
@@ -288,12 +296,108 @@ fn area_size(ctx: &Context, id: Id, fallback: egui::Vec2) -> egui::Vec2 {
         .map_or(fallback, |rect| rect.size())
 }
 
-fn action_button(ui: &mut Ui, label: &str, tip: &str, active: bool, action: NakamaAction, out: &mut NakamaDockOutput) {
-    let mut button = Button::new(RichText::new(label).small());
-    if active {
-        button = button.fill(ui.visuals().selection.bg_fill);
+const TOOLS_SPEC: [(&str, fn() -> &'static str, NakamaAction); 5] = [
+    ("Bln", || tl!("Balloon tool"), NakamaAction::SelectBalloon),
+    ("Tone", || tl!("Screentone tool"), NakamaAction::SelectScreentone),
+    ("Kak", || tl!("Kakeami tool"), NakamaAction::SelectKakeami),
+    ("Line", || tl!("Linework tool"), NakamaAction::SelectLinework),
+    ("SFX", || tl!("SFX tool"), NakamaAction::SelectSfx),
+];
+
+fn paint_tool_icon(ui: &Ui, rect: Rect, action: NakamaAction, ink: Color32) {
+    let p = ui.painter();
+    let c = rect.center();
+    let r = (rect.width().min(rect.height()) * 0.32).max(5.0);
+    let st = Stroke::new(1.4, ink);
+    match action {
+        NakamaAction::SelectBalloon => {
+            // Speech bubble oval + bottom-left tail.
+            let body = Rect::from_center_size(c + vec2(0.0, -r * 0.1), vec2(r * 1.85, r * 1.35));
+            p.rect_stroke(body, egui::CornerRadius::same(4), st, egui::StrokeKind::Middle);
+            let t0 = pos2(body.left() + r * 0.45, body.bottom() - 0.5);
+            let t1 = pos2(body.left() + r * 0.20, body.bottom() + r * 0.48);
+            let t2 = pos2(body.left() + r * 0.85, body.bottom() - 0.5);
+            p.line_segment([t0, t1], st);
+            p.line_segment([t1, t2], st);
+        }
+        NakamaAction::SelectScreentone => {
+            // 2x2 halftone dot matrix (matches Screentone screen dot identity).
+            let step = r * 0.52;
+            for dy in [-step, step] {
+                for dx in [-step, step] {
+                    p.circle_filled(c + vec2(dx, dy), (r * 0.28).max(1.8), ink);
+                }
+            }
+            p.circle_filled(c, (r * 0.22).max(1.4), ink.gamma_multiply(0.75));
+        }
+        NakamaAction::SelectKakeami => {
+            // Cross-hatched Kakeami mesh lines (3 + 3 angled pen strokes).
+            for offset in [-r * 0.48, 0.0, r * 0.48] {
+                p.line_segment([c + vec2(-r * 0.85, offset - r * 0.35), c + vec2(r * 0.85, offset + r * 0.35)], Stroke::new(1.2, ink));
+                p.line_segment([c + vec2(offset - r * 0.35, -r * 0.85), c + vec2(offset + r * 0.35, r * 0.85)], Stroke::new(1.2, ink));
+            }
+        }
+        NakamaAction::SelectLinework => {
+            // Vector S-curve with anchor point squares.
+            let pts: Vec<Pos2> = (0..=8)
+                .map(|i| {
+                    let t = i as f32 / 8.0;
+                    let x = c.x - r * 0.85 + t * r * 1.7;
+                    let y = c.y + ((t - 0.5) * std::f32::consts::PI).sin() * (-r * 0.55);
+                    pos2(x, y)
+                })
+                .collect();
+            p.add(egui::Shape::line(pts, Stroke::new(1.5, ink)));
+            for end in [pos2(c.x - r * 0.85, c.y + r * 0.55), pos2(c.x + r * 0.85, c.y - r * 0.55)] {
+                p.rect_filled(Rect::from_center_size(end, vec2(3.6, 3.6)), 0.5, ink);
+            }
+        }
+        NakamaAction::SelectSfx => {
+            // 4-point dramatic starburst sparkle + accent dot.
+            let outer = r * 0.92;
+            let inner = r * 0.28;
+            let star = vec![
+                c + vec2(0.0, -outer),
+                c + vec2(inner, -inner),
+                c + vec2(outer, 0.0),
+                c + vec2(inner, inner),
+                c + vec2(0.0, outer),
+                c + vec2(-inner, inner),
+                c + vec2(-outer, 0.0),
+                c + vec2(-inner, -inner),
+            ];
+            p.add(egui::Shape::convex_polygon(star, ink, Stroke::NONE));
+            p.circle_filled(c + vec2(r * 0.68, -r * 0.68), 1.5, ink);
+        }
+        _ => {}
     }
-    let response = ui.add_sized([BUTTON, BUTTON], button).on_hover_text(tip);
+}
+
+fn action_button(ui: &mut Ui, show_icon: bool, label: &str, tip: &str, active: bool, action: NakamaAction, out: &mut NakamaDockOutput) {
+    let response = if show_icon {
+        let (rect, response) = ui.allocate_exact_size(vec2(BUTTON, BUTTON), Sense::click());
+        let visuals = ui.style().interact_selectable(&response, active);
+        let fill = if active {
+            ui.visuals().selection.bg_fill
+        } else if response.hovered() {
+            visuals.bg_fill
+        } else {
+            ui.visuals().widgets.inactive.weak_bg_fill
+        };
+        let stroke = if active { ui.visuals().selection.stroke } else { visuals.bg_stroke };
+        ui.painter().rect(rect, visuals.corner_radius, fill, stroke, egui::StrokeKind::Inside);
+        let ink = if active { ui.visuals().selection.stroke.color } else { visuals.text_color() };
+        paint_tool_icon(ui, rect, action, ink);
+        response
+    } else {
+        let mut button = Button::new(RichText::new(label).small());
+        if active {
+            button = button.fill(ui.visuals().selection.bg_fill);
+        }
+        ui.add_sized([BUTTON, BUTTON], button)
+    };
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tip));
+    let response = response.on_hover_text(tip);
     #[cfg(test)]
     out.hit_targets.push((response.rect, action));
     if response.clicked() {
@@ -315,16 +419,42 @@ fn color_tile(ui: &mut Ui, fill: Color32, label: &str, tip: &str, active: bool, 
     }
 }
 
-fn show_tools(ui: &mut Ui, view: &NakamaView, out: &mut NakamaDockOutput) {
-    ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
-    action_button(ui, "Bln", tl!("Balloon tool"), view.active_tool == NakamaActiveTool::Balloon, NakamaAction::SelectBalloon, out);
-    action_button(ui, "Tone", tl!("Screentone tool"), view.active_tool == NakamaActiveTool::Screentone, NakamaAction::SelectScreentone, out);
-    action_button(ui, "Kak", tl!("Kakeami tool"), view.active_tool == NakamaActiveTool::Kakeami, NakamaAction::SelectKakeami, out);
-    action_button(ui, "Line", tl!("Linework tool"), view.active_tool == NakamaActiveTool::Linework, NakamaAction::SelectLinework, out);
-    action_button(ui, "SFX", tl!("SFX tool"), view.active_tool == NakamaActiveTool::Sfx, NakamaAction::SelectSfx, out);
+fn tool_matches_action(active: NakamaActiveTool, action: NakamaAction) -> bool {
+    matches!(
+        (active, action),
+        (NakamaActiveTool::Balloon, NakamaAction::SelectBalloon)
+            | (NakamaActiveTool::Screentone, NakamaAction::SelectScreentone)
+            | (NakamaActiveTool::Kakeami, NakamaAction::SelectKakeami)
+            | (NakamaActiveTool::Linework, NakamaAction::SelectLinework)
+            | (NakamaActiveTool::Sfx, NakamaAction::SelectSfx)
+    )
 }
 
-fn show_colors(ui: &mut Ui, view: &NakamaView, out: &mut NakamaDockOutput) {
+fn show_tools_in_rows(ui: &mut Ui, show_icons: bool, view: &NakamaView, out: &mut NakamaDockOutput, cols: Option<usize>) {
+    ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+    let draw_item = |ui: &mut Ui, label: &str, tip_fn: fn() -> &'static str, action: NakamaAction, out: &mut NakamaDockOutput| {
+        action_button(ui, show_icons, label, tip_fn(), tool_matches_action(view.active_tool, action), action, out);
+    };
+    match cols {
+        None => {
+            for &(label, tip_fn, action) in &TOOLS_SPEC {
+                draw_item(ui, label, tip_fn, action, out);
+            }
+        }
+        Some(per_row) => {
+            for chunk in TOOLS_SPEC.chunks(per_row.max(1)) {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+                    for &(label, tip_fn, action) in chunk {
+                        draw_item(ui, label, tip_fn, action, out);
+                    }
+                });
+            }
+        }
+    }
+}
+
+fn show_colors_in_row(ui: &mut Ui, view: &NakamaView, out: &mut NakamaDockOutput) {
     ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
     let black = view.foreground[0] < 0.25 && view.foreground[1] < 0.25 && view.foreground[2] < 0.25;
     let white = view.foreground[0] > 0.75 && view.foreground[1] > 0.75 && view.foreground[2] > 0.75;
@@ -341,15 +471,17 @@ fn show_colors(ui: &mut Ui, view: &NakamaView, out: &mut NakamaDockOutput) {
     );
 }
 
-fn show_rooms(ui: &mut Ui, view: &NakamaView, out: &mut NakamaDockOutput) {
+const ROOMS_SPEC: [(MangaRoom, &str, fn() -> &'static str); 5] = [
+    (MangaRoom::Free, "Free", || tl!("Free room")),
+    (MangaRoom::Clean, "Clean", || tl!("Clean room")),
+    (MangaRoom::Typeset, "Typeset", || tl!("Typesetting room")),
+    (MangaRoom::SfxAndTones, "Sfx", || tl!("SFX and tones room")),
+    (MangaRoom::PrintPrep, "Prep", || tl!("Print preparation room")),
+];
+
+fn show_rooms_in_rows(ui: &mut Ui, view: &NakamaView, out: &mut NakamaDockOutput, cols: Option<usize>) {
     ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
-    for (room, label, tip) in [
-        (MangaRoom::Free, "Free", tl!("Free room")),
-        (MangaRoom::Clean, "Clean", tl!("Clean room")),
-        (MangaRoom::Typeset, "Typeset", tl!("Typesetting room")),
-        (MangaRoom::SfxAndTones, "Sfx", tl!("SFX and tones room")),
-        (MangaRoom::PrintPrep, "Prep", tl!("Print preparation room")),
-    ] {
+    let draw_chip = |ui: &mut Ui, room: MangaRoom, label: &str, tip: &str, out: &mut NakamaDockOutput| {
         let mut button = Button::new(RichText::new(label).small());
         if view.active_room == room {
             button = button.fill(ui.visuals().selection.bg_fill);
@@ -360,14 +492,36 @@ fn show_rooms(ui: &mut Ui, view: &NakamaView, out: &mut NakamaDockOutput) {
         if response.clicked() {
             out.actions.push(NakamaAction::SelectRoom(room));
         }
+    };
+    match cols {
+        None => {
+            for &(room, label, tip_fn) in &ROOMS_SPEC {
+                draw_chip(ui, room, label, tip_fn(), out);
+            }
+        }
+        Some(per_row) => {
+            for chunk in ROOMS_SPEC.chunks(per_row.max(1)) {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+                    for &(room, label, tip_fn) in chunk {
+                        draw_chip(ui, room, label, tip_fn(), out);
+                    }
+                });
+            }
+        }
     }
 }
 
-fn show_section(ui: &mut Ui, section: NakamaDockSection, view: &NakamaView, out: &mut NakamaDockOutput) {
+fn show_section(ui: &mut Ui, section: NakamaDockSection, config: &NakamaDockConfig, view: &NakamaView, out: &mut NakamaDockOutput, grid_cols: Option<usize>) {
     match section {
-        NakamaDockSection::Tools => show_tools(ui, view, out),
-        NakamaDockSection::Colors => show_colors(ui, view, out),
-        NakamaDockSection::Rooms => show_rooms(ui, view, out),
+        NakamaDockSection::Tools => show_tools_in_rows(ui, config.show_tool_icons, view, out, grid_cols),
+        NakamaDockSection::Colors => match grid_cols {
+            Some(_) => {
+                ui.horizontal(|ui| show_colors_in_row(ui, view, out));
+            }
+            None => show_colors_in_row(ui, view, out),
+        },
+        NakamaDockSection::Rooms => show_rooms_in_rows(ui, view, out, grid_cols),
     }
 }
 
@@ -416,6 +570,7 @@ fn settings_menu(ui: &mut Ui, config: &mut NakamaDockConfig, active_room: MangaR
     ui.separator();
     changed |= ui.add(Slider::new(&mut config.idle_opacity, 0.25..=1.0).text(tl!("Idle opacity"))).changed();
     changed |= ui.checkbox(&mut config.dim_during_stroke, tl!("Dim while drawing")).changed();
+    changed |= ui.checkbox(&mut config.show_tool_icons, tl!("Show tool icons")).changed();
     let rooms_were_shown = config.show_rooms;
     changed |= ui.checkbox(&mut config.show_rooms, tl!("Show rooms")).changed();
     if rooms_were_shown && !config.show_rooms && active_room != MangaRoom::Free {
@@ -448,7 +603,7 @@ pub fn show_inline(ui: &mut Ui, config: &mut NakamaDockConfig, view: &NakamaView
             if index > 0 {
                 ui.separator();
             }
-            show_section(ui, section, view, &mut out);
+            show_section(ui, section, config, view, &mut out, None);
         }
         ui.separator();
         let mut menu_changed = false;
@@ -554,7 +709,7 @@ pub fn show(
         }
         NakamaDockMode::FloatingLocker => {
             let id = Id::unique("nakama_dock_locker");
-            let size = area_size(ctx, id, vec2(280.0, 230.0));
+            let size = area_size(ctx, id, vec2(176.0, 210.0));
             let pos = clamp_position(view.canvas_rect, size, config.locker_rel_pos);
             Area::new(id)
                 .order(Order::Foreground)
@@ -563,24 +718,26 @@ pub fn show(
                 .show(ctx, |ui| {
                     ui.set_opacity(opacity);
                     dock_frame(ui).show(ui, |ui| {
+                        ui.set_max_width(184.0);
                         let mut inner = NakamaDockOutput::default();
                         ui.horizontal(|ui| {
                             drag_grip(ui, &mut config.locker_rel_pos, view.canvas_rect, size, &mut inner);
                             ui.label(RichText::new("仲間").strong());
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                let mut menu_changed = false;
+                                ui.menu_button("⚙", |ui| {
+                                    menu_changed = settings_menu(ui, config, view.active_room, &mut inner.actions);
+                                });
+                                inner.config_changed |= menu_changed;
+                            });
                         });
                         ui.separator();
                         for (index, section) in visible_sections(config).into_iter().enumerate() {
                             if index > 0 {
                                 ui.separator();
                             }
-                            show_section(ui, section, view, &mut inner);
+                            show_section(ui, section, config, view, &mut inner, Some(3));
                         }
-                        ui.separator();
-                        let mut menu_changed = false;
-                        ui.menu_button("⚙", |ui| {
-                            menu_changed = settings_menu(ui, config, view.active_room, &mut inner.actions);
-                        });
-                        inner.config_changed |= menu_changed;
                         out = inner;
                     });
                 });
@@ -843,5 +1000,63 @@ mod tests {
             let layer = ctx.memory(|m| m.layer_ids().find(|l| l.id == area_id)).expect("the dock area must be in the layer order");
             assert_eq!(layer.order, Order::Foreground, "{mode:?} must draw above Order::Middle panels/windows");
         }
+    }
+
+    #[test]
+    fn tool_icons_toggle_between_vector_icons_and_text_badges() {
+        let ctx_icons = Context::default();
+        let mut cfg_icons = NakamaDockConfig::default();
+        assert!(cfg_icons.show_tool_icons);
+        let back: NakamaDockConfig = serde_json::from_str(r#"{"visible":true}"#).unwrap();
+        assert!(back.show_tool_icons, "older config without showToolIcons defaults to true");
+
+        let view = view();
+        let out_icons = frame(&ctx_icons, &mut cfg_icons, &view, Vec::new());
+        assert_eq!(out_icons.hit_targets.len(), 13);
+
+        let ctx_text = Context::default();
+        let mut cfg_text = NakamaDockConfig { show_tool_icons: false, ..NakamaDockConfig::default() };
+        let out_text = frame(&ctx_text, &mut cfg_text, &view, Vec::new());
+        assert_eq!(out_text.hit_targets.len(), 13);
+
+        for (rect, expected) in out_icons.hit_targets {
+            let click_out = click(&ctx_icons, &mut cfg_icons, &view, rect.center());
+            assert!(click_out.actions.contains(&expected), "icon button {expected:?} must stay clickable");
+        }
+    }
+
+    #[test]
+    fn floating_locker_uses_compact_multi_column_tile_grid() {
+        let ctx = Context::default();
+        let mut config = NakamaDockConfig { mode: NakamaDockMode::FloatingLocker, ..NakamaDockConfig::default() };
+        let v = NakamaView {
+            canvas_rect: Rect::from_min_size(pos2(0.0, 0.0), vec2(1000.0, 700.0)),
+            ..view()
+        };
+        let mut captured = NakamaDockOutput::default();
+        let mut full = ctx.run_ui(
+            egui::RawInput { screen_rect: Some(v.canvas_rect), ..Default::default() },
+            |ui| captured = show(ui.ctx(), &mut config, &v, None),
+        );
+        full.textures_delta.clear();
+
+        let area_rect = ctx.memory(|m| m.area_rect(Id::unique("nakama_dock_locker"))).expect("locker rect");
+        assert!(area_rect.width() <= 210.0, "locker must stay compact (~2-3 cols <= 210 px), got {}", area_rect.width());
+        let tool_rects: Vec<Rect> = captured
+            .hit_targets
+            .iter()
+            .filter(|(_, a)| matches!(a, NakamaAction::SelectBalloon | NakamaAction::SelectScreentone | NakamaAction::SelectKakeami | NakamaAction::SelectLinework | NakamaAction::SelectSfx))
+            .map(|(r, _)| *r)
+            .collect();
+        assert_eq!(tool_rects.len(), 5);
+        // 3 columns across row 1, then 2 on row 2: distinct X columns AND 2 distinct Y rows.
+        let mut xs: Vec<i32> = tool_rects.iter().map(|r| r.min.x.round() as i32).collect();
+        xs.sort_unstable();
+        xs.dedup();
+        let mut ys: Vec<i32> = tool_rects.iter().map(|r| r.min.y.round() as i32).collect();
+        ys.sort_unstable();
+        ys.dedup();
+        assert_eq!(xs.len(), 3, "tools must span 3 columns in locker: {tool_rects:?}");
+        assert_eq!(ys.len(), 2, "5 tools in 3 columns must wrap into 2 rows: {tool_rects:?}");
     }
 }

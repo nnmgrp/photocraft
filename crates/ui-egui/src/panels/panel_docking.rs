@@ -99,7 +99,7 @@ fn default_width(pro: bool) -> f32 {
 /// the layout has no end dock.
 fn end_dock_node(node: &Node<String>) -> Option<&Node<String>> {
     match node {
-        Node::Dock { .. } => Some(node),
+        Node::Dock { side: Side::End, .. } => Some(node),
         Node::Split { axis: SplitAxis::Horizontal, second, .. } => end_dock_node(second),
         _ => None,
     }
@@ -261,7 +261,7 @@ fn scale_columns(columns: &mut [Column<String>], total: f32) -> f32 {
 /// The end dock's columns, following the same horizontal second-child path as [`end_dock_node`].
 fn dock_columns_mut(node: &mut Node<String>) -> Option<&mut Vec<Column<String>>> {
     match node {
-        Node::Dock { columns, .. } => Some(columns),
+        Node::Dock { side: Side::End, columns } => Some(columns),
         Node::Split { axis: SplitAxis::Horizontal, second, .. } => dock_columns_mut(second),
         _ => None,
     }
@@ -1074,7 +1074,7 @@ pub(crate) fn set_end_dock_total(app: &mut PhotocraftApp, total: f32) -> Option<
 /// The end dock's columns at `total`, and the split that holds the dock at its window edge.
 fn resize_end_dock(node: &mut Node<String>, total: f32, actual: &mut f32) -> bool {
     match node {
-        Node::Dock { columns, .. } => {
+        Node::Dock { side: Side::End, columns } => {
             if columns.is_empty() {
                 return false;
             }
@@ -1441,6 +1441,152 @@ fn group_command(app: &mut PhotocraftApp, params: &Value) -> Result<Value, Strin
         reveal_group(app, panel);
     }
     Ok(json!({"layout": app.ui.docking.as_ref().map(|workspace| &workspace.layout)}))
+}
+
+fn start_dock_panels<'a>(node: &'a Node<String>, out: &mut Vec<&'a str>) {
+    match node {
+        Node::Dock { side: Side::Start, columns } => {
+            for col in columns {
+                for g in &col.groups {
+                    for p in &g.panels {
+                        out.push(p.as_str());
+                    }
+                }
+            }
+        }
+        Node::Split { first, second, .. } => {
+            start_dock_panels(first, out);
+            start_dock_panels(second, out);
+        }
+        _ => {}
+    }
+}
+
+pub(crate) fn in_start_dock(layout: &Layout<String>, panel: &str) -> bool {
+    let Some(root) = layout.root.as_ref() else { return false };
+    let mut panels = Vec::new();
+    start_dock_panels(root, &mut panels);
+    panels.contains(&panel)
+}
+
+fn first_start_panel(layout: &Layout<String>) -> Option<String> {
+    let root = layout.root.as_ref()?;
+    let mut panels = Vec::new();
+    start_dock_panels(root, &mut panels);
+    panels.first().map(|s| (*s).to_owned())
+}
+
+/// Places `top` above `bottom` inside the left (`Side::Start`) dock column (e.g. `MangaRoom::Typeset`).
+pub(crate) fn dock_split_pair_left(app: &mut PhotocraftApp, top: &str, bottom: &str) -> Result<(), String> {
+    let Some(top) = normalize(top) else { return Err("unknown top panel".into()) };
+    let Some(bottom) = normalize(bottom) else { return Err("unknown bottom panel".into()) };
+    if app.session.prefs().workspace_locked {
+        return Err("workspace is locked".into());
+    }
+    let mut workspace = workspace_of(app)?;
+    let rtl = crate::direction::is_rtl();
+    let space = FloatSpace::new(FLOAT_AREA);
+
+    if !in_start_dock(&workspace.layout, top) {
+        if let Some(anchor) = first_start_panel(&workspace.layout) {
+            let placement = Placement::Group { below: false, height: None };
+            let action = if workspace.layout.contains(&top.to_owned()) {
+                Action::Move { panel: top.to_owned(), anchor, placement }
+            } else {
+                Action::OpenAt { panel: top.to_owned(), anchor, placement }
+            };
+            workspace.apply(action, permissions).map_err(|e| e.to_string())?;
+        } else {
+            ensure(app, &mut workspace, top)?;
+            DockCommand::Dock {
+                panel: top.to_owned(),
+                anchor: None,
+                zone: None,
+                before: None,
+                group: false,
+                column: false,
+                side: Some(Side::Start),
+            }
+            .apply(&mut workspace, rtl, &space, permissions)
+            .map_err(|e| e.to_string())?;
+        }
+    }
+
+    let same_group = group_members(&workspace.layout, top).iter().any(|m| m == bottom);
+    if !in_start_dock(&workspace.layout, bottom) || same_group {
+        let placement = Placement::Group { below: true, height: None };
+        let action = if workspace.layout.contains(&bottom.to_owned()) {
+            Action::Move { panel: bottom.to_owned(), anchor: top.to_owned(), placement }
+        } else {
+            Action::OpenAt { panel: bottom.to_owned(), anchor: top.to_owned(), placement }
+        };
+        workspace.apply(action, permissions).map_err(|e| e.to_string())?;
+    }
+
+    workspace
+        .apply_all([Action::Activate { panel: top.to_owned() }, Action::Activate { panel: bottom.to_owned() }], permissions)
+        .map_err(|e| e.to_string())?;
+    if !valid_workspace(&workspace) {
+        return Err("left split layout is invalid".into());
+    }
+    let returns = app.ui.docking_returns.clone();
+    commit(app, workspace, returns);
+    reveal_group(app, top);
+    reveal_group(app, bottom);
+    Ok(())
+}
+
+/// Closes any panels in `panels` currently docked in the left (`Side::Start`) dock, clearing
+/// their `workspace.hidden` return entries so reopening them later lands in the right dock.
+pub(crate) fn close_start_dock_panels(app: &mut PhotocraftApp, panels: &[&str]) {
+    let Some(mut workspace) = app.ui.docking.clone() else { return };
+    if workspace.locked {
+        return;
+    }
+    let mut changed = false;
+    for &raw in panels {
+        if let Some(id) = normalize(raw) {
+            if in_start_dock(&workspace.layout, id) && workspace.apply(Action::Close { panel: id.to_owned() }, permissions).is_ok() {
+                changed = true;
+            }
+            let before = workspace.hidden.len();
+            workspace.hidden.retain(|(hidden_id, _)| hidden_id != id);
+            changed |= workspace.hidden.len() != before;
+        }
+    }
+    if changed {
+        let returns = app.ui.docking_returns.clone();
+        commit(app, workspace, returns);
+    }
+}
+
+/// Toggles between a single tabbed group (`pages` + `typesetter`) and a left-side vertical split.
+pub(crate) fn toggle_pages_typesetter_left_split(app: &mut PhotocraftApp) {
+    let already_split = app.ui.docking.as_ref().is_some_and(|ws| {
+        in_start_dock(&ws.layout, "pages")
+            && in_start_dock(&ws.layout, "typesetter")
+            && !group_members(&ws.layout, "pages").iter().any(|p| p == "typesetter")
+    });
+    if already_split {
+        if let Ok(mut ws) = workspace_of(app)
+            && !ws.locked
+            && ws
+                .apply(
+                    Action::Move {
+                        panel: "typesetter".to_owned(),
+                        anchor: "pages".to_owned(),
+                        placement: Placement::Tab { before: None },
+                    },
+                    permissions,
+                )
+                .is_ok()
+        {
+            let returns = app.ui.docking_returns.clone();
+            commit(app, ws, returns);
+        }
+    } else {
+        let _ = dock_split_pair_left(app, "pages", "typesetter");
+    }
 }
 
 pub(crate) struct LegacyUpdate {

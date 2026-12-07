@@ -352,6 +352,7 @@ pub(crate) fn close_tab(app: &mut PhotocraftApp, g: Group, tab: usize, pro: bool
 pub(crate) fn snapshot(app: &PhotocraftApp) -> Value {
     let mut layout = json!({"workspace": app.ui.workspace, "panels": app.ui.panels, "dockTabs": app.ui.dock_tabs, "dock": app.ui.dock, "timelineOpen": app.ui.timeline.open, "docking": app.ui.docking, "dockingReturns": app.ui.docking_returns, "dockingCollapsed": app.ui.docking_collapsed});
     keep_newer(app, &mut layout);
+    crate::manga_seam::snapshot_manga_workspace(app, &mut layout);
     layout
 }
 
@@ -543,6 +544,7 @@ pub fn apply(app: &mut PhotocraftApp, v: &Value) {
     if !app.ui.timeline.open {
         app.ui.timeline.playing = false;
     }
+    crate::manga_seam::apply_manga_workspace(app, v);
 }
 
 #[cfg(test)]

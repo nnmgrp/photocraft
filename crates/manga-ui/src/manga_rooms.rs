@@ -9,6 +9,8 @@
 //! The module is plain state: the desktop seam maps [`MangaRoomLayout`] to `Panels` / `DockTabs`
 //! in the legacy dock and to `Workspace` commands when craft-ui's docking is active.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 /// `panel_layout` key the host persists [`MangaRoomState`] under.
@@ -127,6 +129,10 @@ impl MangaRoomLayout {
 #[serde(default, rename_all = "camelCase")]
 pub struct MangaRoomState {
     pub active: MangaRoom,
+    /// Optional per-room custom workspace layouts (`"free"`, `"clean"`, `"typeset"`,
+    /// `"sfxAndTones"`, `"printPrep"`) stored inside Workspace JSON / `panelLayout`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub custom_layouts: BTreeMap<String, serde_json::Value>,
     /// The user's layout saved on the first preset entry; skipped in the preference JSON.
     #[serde(skip)]
     pub saved_before_room: Option<MangaRoomLayout>,
@@ -196,6 +202,15 @@ mod tests {
         assert_eq!(empty, MangaRoomState::default());
         assert_eq!(empty.active, MangaRoom::Free);
         assert!(!empty.preset_active());
+
+        // Per-room custom workspace snapshots round-trip when present and default empty for old JSON.
+        let mut custom = MangaRoomState::default();
+        custom.active = MangaRoom::Typeset;
+        custom.custom_layouts.insert("typeset".into(), serde_json::json!({ "left": ["pages", "typesetter"] }));
+        let custom_json = serde_json::to_string(&custom).unwrap();
+        assert!(custom_json.contains("\"customLayouts\""));
+        let custom_back: MangaRoomState = serde_json::from_str(&custom_json).unwrap();
+        assert_eq!(custom_back, custom);
     }
 
     #[test]

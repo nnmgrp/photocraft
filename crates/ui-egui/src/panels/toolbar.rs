@@ -169,21 +169,30 @@ fn more_slot_flyout(app: &mut PhotocraftApp, ui: &mut egui::Ui, button: &egui::R
     }
 }
 
+pub(super) fn hidden_toolbar_tools(app: &PhotocraftApp) -> Vec<String> {
+    let seam = app.session.seam_flags();
+    let mut hidden = app.session.prefs().toolbar.hidden.clone();
+    let nakama_active = crate::manga_seam::nakama_dock_shown_on_canvas(app);
+    if !seam.toolbar_tools || nakama_active {
+        // When Nakama Dock is visible on canvas, hide only the 4 duplicate manga tools and keep Fill Tool visible.
+        hidden.push("Balloon Tool".into());
+        hidden.push("Screentone Tool".into());
+        hidden.push("Vector Curve Tool".into());
+        hidden.push("SFX Tool".into());
+        if !seam.toolbar_tools {
+            hidden.push("Fill Tool".into());
+        }
+    }
+    hidden
+}
+
 /// The tool palette panel, on the side `panels.toolbar_side` resolves to, with its width
 /// toggle and Move Toolbar header buttons.
 pub fn toolbar(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     let t = Tokens::get(ui.ctx());
     let (_, bx) = toolbar_columns(t.pro);
     let m = if t.pro { 5i8 } else { 7i8 };
-    let seam = app.session.seam_flags();
-    let mut hidden = app.session.prefs().toolbar.hidden.clone();
-    if !seam.toolbar_tools {
-        hidden.push("Balloon Tool".into());
-        hidden.push("Screentone Tool".into());
-        hidden.push("Vector Curve Tool".into());
-        hidden.push("SFX Tool".into());
-        hidden.push("Fill Tool".into());
-    }
+    let hidden = hidden_toolbar_tools(app);
     let sections = visible_sections(&hidden);
     // Two columns when the header chevron asks for them; a column that doesn't fit scrolls.
     let double = app.ui.panels.toolbar_double;
@@ -735,5 +744,56 @@ pub(super) fn color_chips(app: &mut PhotocraftApp, ui: &mut egui::Ui, two_column
 fn chip_command(app: &mut PhotocraftApp, id: &str) {
     if app.run(id, json!({})).is_ok() {
         crate::type_tool::foreground_changed(app);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Services;
+
+    fn visible_tool_names(hidden: &[String]) -> Vec<&'static str> {
+        visible_sections(hidden)
+            .into_iter()
+            .flat_map(|col| col.into_iter().flat_map(|(_, tools)| tools))
+            .map(Tool::label)
+            .collect()
+    }
+
+    #[test]
+    fn nakama_dock_hides_four_manga_duplicates_but_keeps_fill_tool() {
+        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), Services::default());
+        app.run("file.new", json!({ "width": 64, "height": 64 })).unwrap();
+        app.last_canvas_rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0));
+        let ctx = egui::Context::default();
+        app.manga.ui.nakama_dock.visible = true;
+        ctx.run_ui(egui::RawInput { screen_rect: Some(app.last_canvas_rect), ..Default::default() }, |ui| {
+            crate::manga_seam::frame_overlays(&mut app, ui.ctx());
+        })
+        .textures_delta
+        .clear();
+
+        let vis_on = visible_tool_names(&hidden_toolbar_tools(&app));
+        for dup in ["Balloon Tool", "Screentone Tool", "Vector Curve Tool", "SFX Tool"] {
+            assert!(!vis_on.contains(&dup), "{dup} must hide while Nakama Dock is visible");
+        }
+        assert!(vis_on.contains(&"Fill Tool"), "Fill Tool must stay visible while Nakama Dock is visible");
+
+        app.manga.ui.nakama_dock.visible = false;
+        ctx.run_ui(egui::RawInput { screen_rect: Some(app.last_canvas_rect), ..Default::default() }, |ui| {
+            crate::manga_seam::frame_overlays(&mut app, ui.ctx());
+        })
+        .textures_delta
+        .clear();
+        let vis_off = visible_tool_names(&hidden_toolbar_tools(&app));
+        for all in ["Balloon Tool", "Screentone Tool", "Vector Curve Tool", "SFX Tool", "Fill Tool"] {
+            assert!(vis_off.contains(&all), "{all} must return when Nakama Dock is hidden");
+        }
+
+        app.session.prefs.edit(|p| p.seam.toolbar_tools = false);
+        let vis_disabled = visible_tool_names(&hidden_toolbar_tools(&app));
+        for all in ["Balloon Tool", "Screentone Tool", "Vector Curve Tool", "SFX Tool", "Fill Tool"] {
+            assert!(!vis_disabled.contains(&all), "{all} must hide when seam.toolbar_tools is false");
+        }
     }
 }

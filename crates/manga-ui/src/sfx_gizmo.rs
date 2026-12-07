@@ -34,7 +34,6 @@ use crate::theme::Tokens;
 use crate::view::{CanvasToolEvent, CanvasViewXform};
 use crate::{BridgeDocId, OutCommand};
 
-const ARC_HIT_PX: f32 = 12.0;
 const ROTATE_STEM_PX: f32 = 24.0;
 const MIN_LIQUIFY_STEP_PX: f64 = 12.0;
 /// A dragged quad may never collapse below this absolute area (px²).
@@ -593,7 +592,7 @@ fn dist_pt_to_seg_scr(p: Pos2, a: Pos2, b: Pos2) -> f32 {
 }
 
 /// Returns the spline segment index (`0..points.len()-1`) if the cursor clicks near the Catmull-Rom curve.
-fn hit_spline_curve(data: &SfxData, rb: [f64; 4], xf: &CanvasViewXform, at_doc: [f64; 2]) -> Option<usize> {
+fn hit_spline_curve(data: &SfxData, rb: [f64; 4], xf: &CanvasViewXform, at_doc: [f64; 2], hit_r: f32) -> Option<usize> {
     if !data.spline.show_arc || data.spline.points.len() < 2 || data.spline.points.len() >= MAX_SFX_SPLINE_POINTS {
         return None;
     }
@@ -612,7 +611,7 @@ fn hit_spline_curve(data: &SfxData, rb: [f64; 4], xf: &CanvasViewXform, at_doc: 
         let dp = spline_control_doc_pos(data, rb, [sp.lx, sp.ly]);
         let cur_scr = xf.to_screen(dp[0] as f32, dp[1] as f32);
         let d = dist_pt_to_seg_scr(p_scr, prev_scr, cur_scr);
-        if d <= ARC_HIT_PX && best.is_none_or(|(bd, _)| d < bd) {
+        if d <= hit_r && best.is_none_or(|(bd, _)| d < bd) {
             let t_mid = (st as f64 - 0.5) / steps as f64;
             let seg_idx = ((t_mid * segs as f64).floor() as usize).min(segs - 1);
             best = Some((d, seg_idx));
@@ -1663,7 +1662,7 @@ pub fn pointer(gizmo: &mut SfxGizmoState, view: &SfxView<'_>, ev: CanvasToolEven
                             Some(hit) if !matches!(hit, FreeOrAccentHit::Free(FreeHandle::Body)) => to_drag_mode(hit),
                             body_or_none => {
                                 // Allow clicking directly on the Catmull-Rom curve to insert a point when not on a frame/accent handle.
-                                if let Some(seg_idx) = hit_spline_curve(&sfx, rb, xf, [x, y]) {
+                                if let Some(seg_idx) = hit_spline_curve(&sfx, rb, xf, [x, y], view.metrics.hit_r) {
                                     let cx = (rb[0] + rb[2]) * 0.5;
                                     let cy = (rb[1] + rb[3]) * 0.5;
                                     let local = apply_homography(&init_inv_h, [x, y]);
@@ -1964,7 +1963,7 @@ fn free_style_hover_cursor(data: &SfxData, rb: [f64; 4], world_corners: [[f64; 2
         Some(FreeOrAccentHit::StyleExpressive) => Some(CursorIcon::ResizeHorizontal),
         Some(FreeOrAccentHit::HaloRing) => Some(CursorIcon::ResizeVertical),
         Some(FreeOrAccentHit::Free(FreeHandle::Body)) => {
-            if allow_spline && hit_spline_curve(data, rb, xf, at_doc).is_some() {
+            if allow_spline && hit_spline_curve(data, rb, xf, at_doc, hit_r).is_some() {
                 Some(CursorIcon::Crosshair)
             } else {
                 Some(CursorIcon::Move)
@@ -1978,7 +1977,7 @@ fn free_style_hover_cursor(data: &SfxData, rb: [f64; 4], world_corners: [[f64; 2
             FreeHandle::Corner(0) | FreeHandle::Corner(2) => CursorIcon::ResizeNwSe,
             FreeHandle::Corner(_) => CursorIcon::ResizeNeSw,
         }),
-        None => (allow_spline && hit_spline_curve(data, rb, xf, at_doc).is_some()).then_some(CursorIcon::Crosshair),
+        None => (allow_spline && hit_spline_curve(data, rb, xf, at_doc, hit_r).is_some()).then_some(CursorIcon::Crosshair),
     }
 }
 

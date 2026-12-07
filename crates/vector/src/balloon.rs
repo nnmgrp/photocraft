@@ -2572,7 +2572,8 @@ fn prune_inverted_offset_vertices(src: &[P], off: Vec<P>) -> Vec<P> {
 fn apply_double_line_style(balloon: &LiveBalloon, mut welded_base: Path, detached: Vec<Subpath>) -> Path {
     let gap = balloon.double_gap_px.clamp(0.5, 64.0);
     let mut inner_subpaths = Vec::new();
-    for sp in &mut welded_base.subpaths {
+    let mut carved = vec![false; welded_base.subpaths.len()];
+    for (idx, sp) in welded_base.subpaths.iter().enumerate() {
         if sp.closed && sp.knots.len() >= 3 && !matches!(balloon.body, LiveBalloonBody::DoubleOutline { .. }) {
             let flat = flatten_subpath(sp, UNION_TOL);
             let poly = clean(&flat.pts);
@@ -2584,6 +2585,9 @@ fn apply_double_line_style(balloon: &LiveBalloon, mut welded_base: Path, detache
                     let mut inner = Subpath::polygon(&inset);
                     inner.op = PathOp::Combine;
                     inner_subpaths.push(inner);
+                    if let Some(flag) = carved.get_mut(idx) {
+                        *flag = true;
+                    }
                 }
             }
         }
@@ -2599,8 +2603,8 @@ fn apply_double_line_style(balloon: &LiveBalloon, mut welded_base: Path, detache
     let mut subpaths = inner_subpaths;
     // The inner contour describes the fill; the welded base (with `Intersect`) leaves the ring
     // outside it transparent. Subpaths that did not carve (open or degenerate) stay Combine.
-    for sp in &mut welded_base.subpaths {
-        sp.op = PathOp::Intersect;
+    for (sp, was_carved) in welded_base.subpaths.iter_mut().zip(carved) {
+        sp.op = if was_carved { PathOp::Intersect } else { PathOp::Combine };
     }
     subpaths.extend(welded_base.subpaths);
     subpaths.extend(detached);
@@ -2814,8 +2818,6 @@ fn build_pencil_ink_subpaths(balloon: &LiveBalloon, welded_base: &Path, detached
                 // tail-seam corners instead of a fixed 48-station sweep; capping the total
                 // keeps multi-strand passes cheap.
                 let stations: usize = ((arc_len / 1.5).round().clamp(120.0, 320.0)) as usize;
-                let step_px = (arc_len / stations as f64).max(0.5);
-                let taper_px = (half_w0 * 2.0).max(step_px * 2.0);
                 let mut raw_pts = Vec::with_capacity(stations + 1);
                 let mut gates = Vec::with_capacity(stations + 1);
 
@@ -2861,6 +2863,24 @@ fn build_pencil_ink_subpaths(balloon: &LiveBalloon, welded_base: &Path, detached
                 if m < 3 {
                     continue;
                 }
+                // `resample_catmull_rom_half` doubles stations (~2*stations+1): align step length
+                // and turn gates 1:1 with `smooth_pts` so corner breaks stay accurate across the full arc.
+                let smooth_step_px = (arc_len / (m - 1).max(1) as f64).max(0.25);
+                let taper_px = (half_w0 * 2.0).max(smooth_step_px * 2.0);
+                let mut smooth_gates = Vec::with_capacity(m);
+                if raw_pts.len() < 3 {
+                    smooth_gates.extend_from_slice(&gates);
+                } else {
+                    for st in 0..raw_pts.len().saturating_sub(1) {
+                        let g0 = gates.get(st).copied().unwrap_or(1.0);
+                        let g1 = gates.get(st + 1).copied().unwrap_or(1.0);
+                        smooth_gates.push(g0);
+                        smooth_gates.push(g0.min(g1));
+                    }
+                    if let Some(&last_g) = gates.last() {
+                        smooth_gates.push(last_g);
+                    }
+                }
 
                 let mut widths = Vec::with_capacity(m);
                 let mut normals = Vec::with_capacity(m);
@@ -2890,8 +2910,8 @@ fn build_pencil_ink_subpaths(balloon: &LiveBalloon, welded_base: &Path, detached
                     let mut right = Vec::with_capacity(run_len);
                     for j in start..=end {
                         // Smooth taper to a point over ~2 widths of arc instead of a blunt 0.30 cut.
-                        let to_start = (j - start) as f64 * step_px;
-                        let to_end = (end - j) as f64 * step_px;
+                        let to_start = (j - start) as f64 * smooth_step_px;
+                        let to_end = (end - j) as f64 * smooth_step_px;
                         let tip_scale = (to_start / taper_px).clamp(0.0, 1.0).min((to_end / taper_px).clamp(0.0, 1.0));
                         let w = widths[j] * tip_scale;
                         let n = normals[j];
@@ -2912,7 +2932,7 @@ fn build_pencil_ink_subpaths(balloon: &LiveBalloon, welded_base: &Path, detached
                 for (i, &h) in widths.iter().enumerate() {
                     // A sharp (>~45°) bend folds the two sides of a ribbon onto each other;
                     // start a fresh piece there instead of letting it cross into a loop.
-                    let sharp_turn = i > 0 && i + 1 < gates.len() && gates[i] < 0.75;
+                    let sharp_turn = i > 0 && i + 1 < m && smooth_gates.get(i).copied().unwrap_or(1.0) < 0.75;
                     if h >= h_thresh && !sharp_turn {
                         if run_start.is_none() {
                             run_start = Some(i);
@@ -6095,6 +6115,68 @@ mod tests {
         let inset_needle = offset_polygon_inward(&needle, 4.0);
         let tip_dist = (inset_needle[1].0 - needle[1].0).hypot(inset_needle[1].1 - needle[1].1);
         assert!(tip_dist <= 8.0 * 4.0 + 1e-6, "miter limit must bound acute tip inset: {tip_dist}");
+    }
+
+    #[test]
+    fn apply_double_line_style_keeps_uncarved_subpath_combine() {
+        let balloon = LiveBalloon {
+            id: 72,
+            body: LiveBalloonBody::Ellipse { rect: [20.0, 20.0, 200.0, 140.0], squircle: 0.0 },
+            line_style: BalloonLineStyle::Double,
+            double_gap_px: 12.0,
+            ..LiveBalloon::default()
+        };
+        let big = Subpath::polygon(&[(20.0, 20.0), (220.0, 20.0), (220.0, 160.0), (20.0, 160.0)]);
+        // 10x10 contour collapses completely under a 12px inward gap, so it must stay Combine.
+        let tiny = Subpath::polygon(&[(260.0, 20.0), (270.0, 20.0), (270.0, 30.0), (260.0, 30.0)]);
+        let styled = apply_double_line_style(&balloon, Path::new(vec![big, tiny]), Vec::new());
+        assert_eq!(styled.subpaths.len(), 3, "inner + big Intersect + tiny Combine");
+        assert_eq!(styled.subpaths[0].op, PathOp::Combine);
+        assert_eq!(styled.subpaths[1].op, PathOp::Intersect);
+        assert_eq!(styled.subpaths[2].op, PathOp::Combine);
+    }
+
+    #[test]
+    fn pencil_style_breaks_sharp_corners_in_both_halves_and_scales_wide() {
+        let b = LiveBalloon {
+            id: 73,
+            body: LiveBalloonBody::Spiky {
+                rect: [40.0, 40.0, 220.0, 160.0],
+                spikes: 10,
+                length: 0.35,
+                sub_harmonic: 0.3,
+                concavity: 0.7,
+                jitter: 0.0,
+                smooth: false,
+                seed: 5,
+            },
+            line_style: BalloonLineStyle::Pencil,
+            stroke_width: 120.0,
+            pencil_roughness: 0.5,
+            ..LiveBalloon::default()
+        };
+        let (welded, detached) = build_welded_contour_for_sampling(&b);
+        let ribbons = build_pencil_ink_subpaths(&b, &welded, &detached);
+        assert!(ribbons.len() >= 10, "sharp spikes should split ribbons around both halves: {}", ribbons.len());
+        // Check that ribbons exist with reasonable centroids in both left and right halves (`x < 150` and `x > 150`),
+        // not one unsplit ribbon wrapping the entire second half.
+        let mut has_left = false;
+        let mut has_right = false;
+        for sp in &ribbons {
+            assert!(sp.closed && sp.op == PathOp::Combine);
+            assert!(sp.knots.len() >= 3 && sp.knots.len() <= 220, "individual ribbon chunk stays broken: {}", sp.knots.len());
+            for k in &sp.knots {
+                assert!(k.anchor.x.is_finite() && k.anchor.y.is_finite());
+                assert!(k.anchor.x > -200.0 && k.anchor.x < 500.0 && k.anchor.y > -200.0 && k.anchor.y < 440.0, "no whisker spike: {:?}", k.anchor);
+                if k.anchor.x < 100.0 {
+                    has_left = true;
+                }
+                if k.anchor.x > 200.0 {
+                    has_right = true;
+                }
+            }
+        }
+        assert!(has_left && has_right);
     }
 
     #[test]

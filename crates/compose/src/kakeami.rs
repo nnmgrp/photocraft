@@ -10,7 +10,7 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 
-use kakeami_core::{KakeamiConfig, PreparedScene, RasterScratch, Rect as KRect, render_tile_gray_into};
+use kakeami_core::{KakeamiConfig, PreparedScene, RasterScratch, Rect as KRect, render_tile_gray_shifted_into};
 use photocraft_color::PixelFormat;
 use photocraft_doc::{Document, KakeamiLayer, Layer, LayerId, Rect};
 use photocraft_geom::{TILE_SIZE, TileCoord};
@@ -73,14 +73,27 @@ pub fn effective_frame(layer: &Layer, k: &KakeamiLayer, canvas: Rect) -> Rect {
     fill_frame(layer, canvas)
 }
 
-/// Builds the effective `KakeamiConfig` for `frame` and `doc_dpi` (applying `dpi_sync` relative to
-/// 600 DPI when enabled).
+fn dpi_scale_factor(pattern_family: &str, dpi_sync: bool, doc_dpi: f32) -> f64 {
+    if !(dpi_sync && doc_dpi.is_finite() && doc_dpi > 0.0) {
+        return 1.0;
+    }
+    // `nawa-ami` ropes and `kakeami-v8` cards are calibrated for 600 DPI manga sheets; `kakeami-4`
+    // and `kakeami-cluster` already start at 72 DPI screen spacings (`8.5 px`) and must not shrink
+    // to 0.25x on low-DPI canvases.
+    if matches!(pattern_family, "kakeami-4" | "kakeami-cluster") {
+        if doc_dpi > 300.0 { f64::from(doc_dpi) / 300.0 } else { 1.0 }
+    } else {
+        f64::from(doc_dpi) / 600.0
+    }
+}
+
+/// Builds the effective `KakeamiConfig` for `frame` and `doc_dpi` (applying `dpi_sync`).
 pub fn effective_config(k: &KakeamiLayer, frame: Rect, doc_dpi: f32) -> (KakeamiConfig, f32) {
     let mut cfg = k.config.clone();
     cfg.width = frame.width().max(1) as u32;
     cfg.height = frame.height().max(1) as u32;
     let effective_dpi = if k.dpi_sync && doc_dpi.is_finite() && doc_dpi > 0.0 {
-        let factor = f64::from(doc_dpi) / 600.0;
+        let factor = dpi_scale_factor(&cfg.pattern_family, k.dpi_sync, doc_dpi);
         cfg.nawa_scale = (cfg.nawa_scale * factor).clamp(0.25, 8.0);
         doc_dpi
     } else {
@@ -206,7 +219,7 @@ pub fn render_gray8_surface_preview(
     let mut cfg = k.config.clone();
     cfg.width = pw as u32;
     cfg.height = ph as u32;
-    let dpi_factor = if k.dpi_sync && doc_dpi.is_finite() && doc_dpi > 0.0 { f64::from(doc_dpi) / 600.0 } else { 1.0 };
+    let dpi_factor = dpi_scale_factor(&cfg.pattern_family, k.dpi_sync, doc_dpi);
     cfg.nawa_scale = (cfg.nawa_scale * f64::from(scale) * dpi_factor).clamp(0.25, 8.0);
     cfg.line_spacing = (cfg.line_spacing * f64::from(scale)).max(1.0);
     cfg.cluster_size = (cfg.cluster_size * f64::from(scale)).max(8.0);
@@ -219,13 +232,15 @@ pub fn render_gray8_surface_preview(
         return None;
     }
     // The proxy buffer is aligned to `frame.x0/y0`, so the pattern origin scales by `scale`.
+    let shift_x = f64::from(k.origin.0) * f64::from(scale);
+    let shift_y = f64::from(k.origin.1) * f64::from(scale);
     let krect = KRect {
-        x: -f64::from(k.origin.0) * f64::from(scale),
-        y: -f64::from(k.origin.1) * f64::from(scale),
+        x: -shift_x,
+        y: -shift_y,
         w: f64::from(pw),
         h: f64::from(ph),
     };
-    render_tile_gray_into(&scene, &cfg, krect, &mut scratch, &mut proxy);
+    render_tile_gray_shifted_into(&scene, &cfg, krect, (shift_x, shift_y), &mut scratch, &mut proxy);
     // Polarity inversion once on the proxy: kakeami-core `0 = ink, 255 = paper` -> alpha `255 = ink`.
     for px in proxy.iter_mut() {
         *px = 255u8.saturating_sub(*px);
@@ -292,7 +307,7 @@ fn write_block_to_surface(
         w: bw as f64,
         h: bh as f64,
     };
-    render_tile_gray_into(scene, cfg, krect, scratch, slice);
+    render_tile_gray_shifted_into(scene, cfg, krect, (f64::from(origin.0), f64::from(origin.1)), scratch, slice);
     // Polarity inversion: kakeami-core `0 = ink, 255 = paper` -> PhotoCraft alpha `255 = ink, 0 = transparent`.
     for px in slice.iter_mut() {
         *px = 255u8.saturating_sub(*px);
@@ -427,7 +442,7 @@ pub fn render_unmasked(layer: &Layer, k: &KakeamiLayer, rect: Rect, canvas: Rect
                 w: bw as f64,
                 h: bh as f64,
             };
-            render_tile_gray_into(&scene, &cfg, krect, &mut scratch, slice);
+            render_tile_gray_shifted_into(&scene, &cfg, krect, (f64::from(k.origin.0), f64::from(k.origin.1)), &mut scratch, slice);
             for row in 0..bh {
                 let dy = (y - rect.y0) as usize + row;
                 let dx0 = (x - rect.x0) as usize;

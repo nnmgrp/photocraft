@@ -5,6 +5,7 @@
 use crate::config::KakeamiConfig;
 use crate::density::sample_density;
 use crate::geometry::PreparedScene;
+use crate::grid::Grid;
 use crate::math::{clamp, smoothstep};
 
 /// Raster-domain deterministic 2D value noise (Murmur3 fmix32, 1:1 with `03-raster.js:124`).
@@ -207,6 +208,7 @@ pub(crate) fn build_fade_tile_grid(
     buf: &mut Vec<f32>,
     cfg: &KakeamiConfig,
     scene: &PreparedScene,
+    grid: &Grid,
     wx0: i64,
     wy0: i64,
     tw: usize,
@@ -243,7 +245,7 @@ pub(crate) fn build_fade_tile_grid(
         let row_off = iy * gw_f;
         for ix in 0..gw_f {
             let gx_n = (base_gx + (ix as i64) * s_i64) as f64;
-            let d_n = sample_density(cfg, &scene.grid, gx_n, gy_n, &scene.noise);
+            let d_n = sample_density(cfg, grid, gx_n, gy_n, &scene.noise);
             let t_out = if d_n <= 0.005 {
                 0.0
             } else if d_n >= top_thr {

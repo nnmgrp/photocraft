@@ -23,6 +23,6 @@ pub use grid::{Grid, Rect};
 pub use math::{hash2d, hash_u32, js_round, mod_f64, Mulberry32, ValueNoise2D};
 pub use nawa::NawaSkeletonStats;
 pub use raster::{
-    compute_tile_pad, render_region_tiled, render_tile_gray, render_tile_gray_into, RasterScratch,
-    Rgba,
+    compute_tile_pad, render_region_tiled, render_tile_gray, render_tile_gray_into,
+    render_tile_gray_shifted_into, RasterScratch, Rgba,
 };

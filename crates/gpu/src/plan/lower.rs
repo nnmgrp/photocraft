@@ -560,6 +560,15 @@ pub fn pack_screentone_pass<'a>(
         row[54] = pat.width as f32;
         row[55] = pat.height as f32;
     }
+    if spec.has_custom_grad_segment()
+        && let (Some(gs), Some(ge)) = (spec.grad_start, spec.grad_end)
+    {
+        row[56] = 1.0;
+        row[57] = gs[0];
+        row[58] = gs[1];
+        row[59] = ge[0];
+        row[60] = ge[1];
+    }
     p.lut = Some(vec![row]);
 }
 

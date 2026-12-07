@@ -426,20 +426,21 @@ pub fn built_in_presets() -> Vec<ScreentonePreset> {
         },
         ScreentonePreset {
             id: "hand-hatch",
-            name: "Hand-Drawn Hatch",
+            name: "Hand-Drawn Cross-Hatch",
             category: "Lines & Hatching",
             spec: ScreentoneSpec {
-                pattern_type: PatternType::Lines,
-                spacing_x: 10.0,
-                spacing_y: 10.0,
-                line_width: 1.4,
+                pattern_type: PatternType::Crosshatch,
+                spacing_x: 11.0,
+                spacing_y: 11.0,
+                line_width: 1.25,
                 angle: 45.0,
-                density: 0.55,
-                line_wobble: 0.35,
-                line_wave_freq: 1.6,
-                line_dash: 0.25,
-                jitter_pos: 18.0,
-                jitter_size: 20.0,
+                cross_angle: 90.0,
+                density: 0.65,
+                line_wobble: 0.14,
+                line_wave_freq: 0.9,
+                line_dash: 0.08,
+                jitter_pos: 14.0,
+                jitter_size: 16.0,
                 ..Default::default()
             },
         },
@@ -626,28 +627,52 @@ fn compute_grad_factor(x: f32, y: f32, width: f32, height: f32, spec: &Screenton
     if spec.grad_type == ScreentoneGradientType::None {
         return 0.5;
     }
-    let rad = spec.grad_angle.to_radians();
-    let (dir_y, dir_x) = rad.sin_cos();
-    let raw_grad = match spec.grad_type {
-        ScreentoneGradientType::Linear => {
-            let proj = x * dir_x + y * dir_y;
-            proj / (width * 0.8).max(1.0) + 0.5
+    let raw_grad = if spec.has_custom_grad_segment() {
+        let (s, e) = spec.resolved_grad_segment(width, height);
+        let (vx, vy) = (e[0] - s[0], e[1] - s[1]);
+        let len2 = (vx * vx + vy * vy).max(1.0);
+        let seg_len = len2.sqrt();
+        let (dx, dy) = (x - s[0], y - s[1]);
+        match spec.grad_type {
+            ScreentoneGradientType::Linear => (dx * vx + dy * vy) / len2,
+            ScreentoneGradientType::Radial => sdist2(dx, dy) / seg_len,
+            ScreentoneGradientType::Angle => {
+                let ang = vy.atan2(vx);
+                ((ang - (-dy).atan2(dx)) / std::f32::consts::TAU).rem_euclid(1.0)
+            }
+            ScreentoneGradientType::Reflected => (dx * vx + dy * vy).abs() / len2,
+            ScreentoneGradientType::Diamond => {
+                let (ux, uy) = (vx / seg_len, vy / seg_len);
+                let along = dx * ux + dy * uy;
+                let across = -dx * uy + dy * ux;
+                (along.abs() + across.abs()) / seg_len
+            }
+            ScreentoneGradientType::None => 0.5,
         }
-        ScreentoneGradientType::Radial => {
-            let dist = sdist2(x, y);
-            dist / (width.min(height) * 0.6).max(1.0)
+    } else {
+        let rad = spec.grad_angle.to_radians();
+        let (dir_y, dir_x) = rad.sin_cos();
+        match spec.grad_type {
+            ScreentoneGradientType::Linear => {
+                let proj = x * dir_x + y * dir_y;
+                proj / (width * 0.8).max(1.0) + 0.5
+            }
+            ScreentoneGradientType::Radial => {
+                let dist = sdist2(x, y);
+                dist / (width.min(height) * 0.6).max(1.0)
+            }
+            ScreentoneGradientType::Angle => ((rad - (-y).atan2(x)) / std::f32::consts::TAU).rem_euclid(1.0),
+            ScreentoneGradientType::Reflected => {
+                let proj = x * dir_x + y * dir_y;
+                proj.abs() / (width * 0.4).max(1.0)
+            }
+            ScreentoneGradientType::Diamond => {
+                let along = x * dir_x + y * dir_y;
+                let across = -x * dir_y + y * dir_x;
+                (along.abs() + across.abs()) / (width.min(height) * 0.6).max(1.0)
+            }
+            ScreentoneGradientType::None => 0.5,
         }
-        ScreentoneGradientType::Angle => ((rad - (-y).atan2(x)) / std::f32::consts::TAU).rem_euclid(1.0),
-        ScreentoneGradientType::Reflected => {
-            let proj = x * dir_x + y * dir_y;
-            proj.abs() / (width * 0.4).max(1.0)
-        }
-        ScreentoneGradientType::Diamond => {
-            let along = x * dir_x + y * dir_y;
-            let across = -x * dir_y + y * dir_x;
-            (along.abs() + across.abs()) / (width.min(height) * 0.6).max(1.0)
-        }
-        ScreentoneGradientType::None => 0.5,
     };
     let mut g = raw_grad.clamp(0.0, 1.0);
     if spec.grad_reverse {
@@ -2321,12 +2346,15 @@ mod tests {
         assert_eq!(kakeami.spec.density, 0.65);
 
         let hatch = find("hand-hatch");
-        assert_eq!(hatch.spec.pattern_type, PatternType::Lines);
-        assert_eq!(hatch.spec.line_width, 1.4);
-        assert_eq!(hatch.spec.line_wobble, 0.35);
-        assert_eq!(hatch.spec.line_wave_freq, 1.6);
-        assert_eq!(hatch.spec.line_dash, 0.25);
-        assert_eq!((hatch.spec.jitter_pos, hatch.spec.jitter_size), (18.0, 20.0));
+        assert_eq!(hatch.spec.pattern_type, PatternType::Crosshatch);
+        assert_eq!((hatch.spec.spacing_x, hatch.spec.spacing_y), (11.0, 11.0));
+        assert_eq!(hatch.spec.line_width, 1.25);
+        assert_eq!((hatch.spec.angle, hatch.spec.cross_angle), (45.0, 90.0));
+        assert_eq!(hatch.spec.density, 0.65);
+        assert_eq!(hatch.spec.line_wobble, 0.14);
+        assert_eq!(hatch.spec.line_wave_freq, 0.9);
+        assert_eq!(hatch.spec.line_dash, 0.08);
+        assert_eq!((hatch.spec.jitter_pos, hatch.spec.jitter_size), (14.0, 16.0));
 
         let wavy = find("wavy-lines");
         assert_eq!(wavy.spec.pattern_type, PatternType::Lines);

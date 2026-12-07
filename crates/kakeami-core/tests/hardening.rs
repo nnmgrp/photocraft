@@ -488,3 +488,73 @@ fn edt_cache_blocked_matches_naive_2d() {
     }
     eprintln!("  edt ok    cache-blocked 16-col EDT == naive 2D EDT bit-for-bit ({tw}x{gh}, unbounded & bounded)");
 }
+
+#[test]
+fn kakeami_4l_coprime_canvas_does_not_hang_or_blacken_sheet() {
+    // 1181x1004 has gcd(1181, 1004) == 1, which previously crushed fit_diag_spacing to 0.707 px
+    // when seamless == true (inherited from Nawa-ami preset).
+    for seamless in [false, true] {
+        let cfg = KakeamiConfig {
+            width: 1181,
+            height: 1004,
+            pattern_family: "kakeami-4".into(),
+            finish_mode: "pencil".into(),
+            preset: "linear-bt".into(),
+            darken_cap: 75,
+            nawa_scale: 1.0,
+            seamless,
+            one_bit_mode: false,
+            ..Default::default()
+        };
+        let scene = PreparedScene::prepare(&cfg);
+        let rect = Rect { x: 0.0, y: 0.0, w: 512.0, h: 512.0 };
+        let batch = scene.build_ribbons(&cfg, rect);
+        assert!(batch.meta.len() < 40_000, "unexpected ribbon explosion ({} ribbons, seamless={seamless})", batch.meta.len());
+
+        let mut sc = RasterScratch::new();
+        let gray = render_tile_gray(&scene, &cfg, rect, &mut sc);
+        let ink = gray.iter().filter(|&&v| v < 128).count();
+        let paper = gray.iter().filter(|&&v| v > 200).count();
+        assert!(ink > 1_000, "expected visible hatching ink (got {ink}, seamless={seamless})");
+        assert!(paper > 1_000, "expected open white paper (not solid black, got {paper}, seamless={seamless})");
+    }
+}
+
+#[test]
+fn nawa_ami_seamless_gradients_and_origin_shift_cover_entire_canvas() {
+    use kakeami_core::render_tile_gray_shifted_into;
+
+    let mut cfg = load_cfg("t18a-shibufude-nawa-1bit.json");
+    cfg.width = 512;
+    cfg.height = 512;
+    cfg.seamless = true;
+    cfg.darken_cap = 55;
+    let scene = PreparedScene::prepare(&cfg);
+
+    // Shifted origin (106, -340): krect queries past y > 512 where periodic torus chunks must wrap
+    // while sample_density evaluates the vertical gradient across the whole frame [0..512].
+    let mut out = vec![255u8; 512 * 512];
+    let mut sc = RasterScratch::new();
+    render_tile_gray_shifted_into(
+        &scene,
+        &cfg,
+        Rect { x: -106.0, y: 340.0, w: 512.0, h: 512.0 },
+        (106.0, -340.0),
+        &mut sc,
+        &mut out,
+    );
+    let top_ink = out[..512 * 160].iter().filter(|&&v| v < 128).count();
+    let bot_ink = out[512 * 352..].iter().filter(|&&v| v < 128).count();
+    assert!(top_ink > 2_000, "expected dense top ink on linear-bt (got {top_ink})");
+    assert!(bot_ink > 0, "wrapped bottom half must still contain tapered ink, not be clipped blank");
+    assert!(top_ink > bot_ink * 2, "linear-bt must grade denser at top ({top_ink}) than bottom ({bot_ink})");
+
+    // Additional directional/vignette/solid density modes remain deterministic & distinct when seamless.
+    for preset in ["linear-rl", "diagonal", "vignette", "solid"] {
+        let mut pcfg = cfg.clone();
+        pcfg.preset = preset.into();
+        let pscene = PreparedScene::prepare(&pcfg);
+        let pgray = render_tile_gray(&pscene, &pcfg, Rect { x: 0.0, y: 0.0, w: 512.0, h: 512.0 }, &mut sc);
+        assert!(pgray.iter().any(|&v| v < 128), "preset {preset} rendered no ink under seamless=true");
+    }
+}

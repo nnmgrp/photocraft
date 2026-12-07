@@ -193,6 +193,7 @@ fn finish(app: &mut PhotocraftApp, mut d: Drag, click: Option<bool>) {
         }
         Tool::Screentone => {
             if crate::manga_seam::is_kakeami_mode_active(app) {
+                crate::manga_seam::kakeami_drag_finish(app, d.start, [end[0], end[1]]);
                 return;
             }
             crate::manga_seam::screentone_drag_finish(app, d.start, [end[0], end[1]]);

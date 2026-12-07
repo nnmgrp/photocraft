@@ -9,8 +9,8 @@
 //!   so the handle never teleports 180° under the pen; length sets `nawa_scale` (`0.4..=4.0`).
 //! * **`[Seed]` & `[1:1]`**: compact canvas pill buttons below `Origin` (`[Seed]` cycles seed
 //!   via the same LCG step as the panel's `Dice` button; `[1:1]` resets scale to `1.0` & angle to `0.0°`).
-//! * **Density Map** (only when `pattern_family != "nawa-ami"` and a directional density map is
-//!   selected): emerald dashed axis with `0%` (`kake_fade_threshold`) and `Cap` (`darken_cap`) knobs.
+//! * **Density Map** (when a directional density map is selected on either `Kakeami` or
+//!   `Nawa-ami`): emerald dashed axis with `0%` (`kake_fade_threshold`) and `Cap` (`darken_cap`) knobs.
 #![forbid(unsafe_code)]
 
 use egui::{Color32, CursorIcon, Pos2, Rect, Vec2, pos2, vec2};
@@ -40,6 +40,7 @@ pub struct KakeamiView<'a> {
     pub tool_is_screentone: bool,
     pub kakeami_tab_active: bool,
     pub panel_open: bool,
+    pub allow_canvas_origin_drag: bool,
     pub time_s: f64,
     pub view_xform: CanvasViewXform,
     /// Handle size chosen in the Nakama Dock settings.
@@ -140,12 +141,8 @@ fn sheet_frame(doc: &Document, k: &KakeamiLayer) -> DocRect {
         .unwrap_or(canvas)
 }
 
-fn is_nawa(k: &KakeamiLayer) -> bool {
-    k.config.pattern_family == "nawa-ami"
-}
-
 fn has_density_axis(k: &KakeamiLayer) -> bool {
-    !is_nawa(k) && matches!(k.config.preset.as_str(), "linear-bt" | "linear-tb" | "diagonal" | "linear-lr")
+    matches!(k.config.preset.as_str(), "linear-bt" | "linear-tb" | "diagonal" | "linear-lr" | "linear-rl")
 }
 
 struct ScreenHandles {
@@ -185,6 +182,7 @@ fn compute_handles(doc: &Document, k: &KakeamiLayer, xf: &CanvasViewXform, ray_s
         "linear-tb" => (origin_scr + vec2(148.0, -90.0), origin_scr + vec2(148.0, 90.0)),
         "diagonal" => (origin_scr + vec2(96.0, 84.0), origin_scr + vec2(196.0, -84.0)),
         "linear-lr" => (origin_scr + vec2(74.0, 62.0), origin_scr + vec2(226.0, 62.0)),
+        "linear-rl" => (origin_scr + vec2(226.0, 62.0), origin_scr + vec2(74.0, 62.0)),
         _ => (origin_scr + vec2(148.0, 90.0), origin_scr + vec2(148.0, -90.0)),
     };
 
@@ -385,7 +383,7 @@ pub fn pointer(gizmo: &mut KakeamiGizmoState, view: &KakeamiView<'_>, ev: Canvas
 
             let handle = match hit {
                 Some(h) => h,
-                None if view.tool_is_screentone && view.kakeami_tab_active => KakeamiHandle::Origin,
+                None if view.tool_is_screentone && view.kakeami_tab_active && view.allow_canvas_origin_drag => KakeamiHandle::Origin,
                 None => return out,
             };
 
@@ -516,7 +514,7 @@ pub fn draw(painter: &egui::Painter, gizmo: &KakeamiGizmoState, view: &KakeamiVi
     draw_mini_pill_button(painter, h.seed_rect, "Seed", vis(KakeamiHandle::SeedButton), COLOR_ORIGIN);
     draw_mini_pill_button(painter, h.reset_rect, "1:1", vis(KakeamiHandle::ResetButton), COLOR_ANGLE);
 
-    // 4. Emerald Density Map axis (Kakeami ONLY — hidden for Nawa-ami).
+    // 4. Emerald Density Map axis (both Kakeami & Nawa-ami when directional).
     if has_density_axis(k) {
         draw_contrast_dashed_line(painter, h.density_low_scr, h.density_high_scr, 1.8, COLOR_EMERALD);
         let fade_st = vis(KakeamiHandle::DensityFade);
@@ -586,6 +584,7 @@ mod tests {
             tool_is_screentone: tool,
             kakeami_tab_active: tab,
             panel_open: true,
+            allow_canvas_origin_drag: true,
             time_s,
             metrics: Default::default(),
             view_xform: one_to_one(),
@@ -612,7 +611,7 @@ mod tests {
     }
 
     #[test]
-    fn nawa_ami_hides_density_axis_while_keeping_origin_angle_seed_and_reset() {
+    fn nawa_ami_exposes_density_axis_alongside_origin_angle_seed_and_reset() {
         let mut cfg = preset_config("nawa-60l-normal");
         cfg.base_angle = 25.0;
         cfg.nawa_scale = 2.2;
@@ -622,10 +621,10 @@ mod tests {
         let xf = one_to_one();
         let h = compute_handles(&doc, k, &xf, 1.0);
 
-        // Density axis points must NOT hit-test on nawa-ami.
-        assert!(!has_density_axis(k));
-        assert_eq!(hit_test(&doc, k, &xf, 1.0, h.density_fade_scr), None);
-        assert_eq!(hit_test(&doc, k, &xf, 1.0, h.density_cap_scr), None);
+        // Density axis points must hit-test on nawa-ami when a directional preset is active.
+        assert!(has_density_axis(k));
+        assert_eq!(hit_test(&doc, k, &xf, 1.0, h.density_fade_scr), Some(KakeamiHandle::DensityFade));
+        assert_eq!(hit_test(&doc, k, &xf, 1.0, h.density_cap_scr), Some(KakeamiHandle::DensityCap));
         assert_eq!(hit_test(&doc, k, &xf, 1.0, h.origin_scr), Some(KakeamiHandle::Origin));
         assert_eq!(hit_test(&doc, k, &xf, 1.0, h.angle_scale_scr), Some(KakeamiHandle::AngleScale));
 
@@ -649,7 +648,7 @@ mod tests {
         assert!((reset_k.config.nawa_scale - 1.0).abs() < 1e-6);
         assert!(reset_k.config.base_angle.abs() < 1e-6);
 
-        // Draw succeeds cleanly without panic on nawa-ami and renders fewer shapes than Kakeami (no Density axis).
+        // Draw succeeds cleanly on nawa-ami and renders the Density axis too (same shape count as Kakeami).
         let ctx = egui::Context::default();
         let mut nawa_out = ctx.run_ui(Default::default(), |ui| draw(ui.painter(), &gizmo, &view));
         let nawa_shapes = nawa_out.shapes.len();
@@ -660,7 +659,7 @@ mod tests {
         let mut kake_out = ctx.run_ui(Default::default(), |ui| draw(ui.painter(), &gizmo, &k_view));
         let kake_shapes = kake_out.shapes.len();
         kake_out.textures_delta.clear();
-        assert!(kake_shapes > nawa_shapes, "kakeami must draw Density Map controls whereas nawa-ami hides them");
+        assert_eq!(nawa_shapes, kake_shapes, "nawa-ami and kakeami both draw the Density Map controls");
     }
 
     #[test]

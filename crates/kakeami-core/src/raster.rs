@@ -165,6 +165,19 @@ pub fn render_tile_gray_into(
     scratch: &mut RasterScratch,
     out: &mut [u8],
 ) {
+    render_tile_gray_shifted_into(scene, cfg, rect, (0.0, 0.0), scratch, out);
+}
+
+/// Same as [`render_tile_gray_into`], with an explicit `(dx, dy)` offset added to density field
+/// coordinates (`sample_density`) so layer `Origin` translates only pattern strokes.
+pub fn render_tile_gray_shifted_into(
+    scene: &PreparedScene,
+    cfg: &KakeamiConfig,
+    rect: Rect,
+    density_shift: (f64, f64),
+    scratch: &mut RasterScratch,
+    out: &mut [u8],
+) {
     let tw = rect.w.max(0.0).round() as usize;
     let th = rect.h.max(0.0).round() as usize;
     if tw == 0 || th == 0 {
@@ -194,8 +207,8 @@ pub fn render_tile_gray_into(
         h: gh as f64,
     };
 
-    // Hot path: strictly via PreparedScene::build_ribbons (never free build_ribbons)
-    let batch = scene.build_ribbons(cfg, expanded_rect);
+    let grid = scene.grid.with_density_shift(density_shift.0, density_shift.1);
+    let batch = scene.build_ribbons_with_grid(cfg, &grid, expanded_rect);
 
     rasterize_batch_to_gray(
         &mut scratch.aa,
@@ -208,7 +221,7 @@ pub fn render_tile_gray_into(
         ss,
     );
 
-    postprocess_gray_into(scene, cfg, origin_x, origin_y, pad, tw, th, scratch, out);
+    postprocess_gray_with_grid_into(scene, &grid, cfg, origin_x, origin_y, pad, tw, th, scratch, out);
 }
 
 /// Run the full post-processing pipeline (`inkPooling`, `Shibufude v3 Pencil`, `kakeami-v8` fade,
@@ -217,6 +230,22 @@ pub fn render_tile_gray_into(
 #[allow(clippy::too_many_arguments)]
 pub fn postprocess_gray_into(
     scene: &PreparedScene,
+    cfg: &KakeamiConfig,
+    origin_x: i64,
+    origin_y: i64,
+    pad: usize,
+    tw: usize,
+    th: usize,
+    scratch: &mut RasterScratch,
+    out: &mut [u8],
+) {
+    postprocess_gray_with_grid_into(scene, &scene.grid, cfg, origin_x, origin_y, pad, tw, th, scratch, out);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn postprocess_gray_with_grid_into(
+    scene: &PreparedScene,
+    grid: &crate::grid::Grid,
     cfg: &KakeamiConfig,
     origin_x: i64,
     origin_y: i64,
@@ -300,7 +329,7 @@ pub fn postprocess_gray_into(
             let sy_g = (origin_y + pad as i64) as f64 + (py_g as f64 * th_m1) * 0.125;
             for px_g in 0..=8 {
                 let sx_g = (origin_x + pad as i64) as f64 + (px_g as f64 * tw_m1) * 0.125;
-                if sample_density(cfg, &scene.grid, sx_g, sy_g, &scene.noise) < top_fade_guard {
+                if sample_density(cfg, grid, sx_g, sy_g, &scene.noise) < top_fade_guard {
                     all_above_fade = false;
                     break 'probe;
                 }
@@ -317,6 +346,7 @@ pub fn postprocess_gray_into(
             scratch,
             cfg,
             scene,
+            grid,
             origin_x,
             origin_y,
             pad,
@@ -358,7 +388,7 @@ pub fn postprocess_gray_into(
                     continue;
                 }
                 let wx_raw = origin_x + gx as i64;
-                let d_pix = sample_density(cfg, &scene.grid, wx_raw as f64, wy_raw as f64, &scene.noise);
+                let d_pix = sample_density(cfg, grid, wx_raw as f64, wy_raw as f64, &scene.noise);
                 if d_pix <= 0.005 {
                     out[row_out + x] = bg_g;
                     continue;
@@ -480,7 +510,7 @@ pub fn postprocess_gray_into(
                     if dot_dark <= 0.02 {
                         continue;
                     }
-                    let d_dot = sample_density(cfg, &scene.grid, wx_d, wy_d, &scene.noise);
+                    let d_dot = sample_density(cfg, grid, wx_d, wy_d, &scene.noise);
                     if d_dot <= 0.002 {
                         continue;
                     }
@@ -521,7 +551,7 @@ pub fn postprocess_gray_into(
 
                     let mut d_pix_r = 0.0;
                     if is_stipple_grad {
-                        d_pix_r = sample_density(cfg, &scene.grid, wx_r as f64, wy_r as f64, &scene.noise);
+                        d_pix_r = sample_density(cfg, grid, wx_r as f64, wy_r as f64, &scene.noise);
                         if d_pix_r <= 0.002 {
                             out[row_out_r + x] = bg_g;
                             continue;
@@ -617,7 +647,7 @@ pub fn postprocess_gray_into(
                     out[row_out1 + x] = bg_g;
                     continue;
                 }
-                let d_loc1 = sample_density(cfg, &scene.grid, wx1 as f64, wy1 as f64, &scene.noise);
+                let d_loc1 = sample_density(cfg, grid, wx1 as f64, wy1 as f64, &scene.noise);
                 if d_loc1 <= 0.002 {
                     out[row_out1 + x] = bg_g;
                     continue;

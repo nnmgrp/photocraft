@@ -184,6 +184,12 @@ pub(crate) fn scale_spec_for_downsample(spec: &mut ScreentoneSpec, inv_k: f32) {
     spec.focus_inner_radius = (spec.focus_inner_radius * inv_k).clamp(0.0, 2000.0);
     spec.origin_x *= inv_k;
     spec.origin_y *= inv_k;
+    if let Some(p) = &mut spec.grad_start {
+        *p = [p[0] * inv_k, p[1] * inv_k];
+    }
+    if let Some(p) = &mut spec.grad_end {
+        *p = [p[0] * inv_k, p[1] * inv_k];
+    }
 }
 
 /// Hides `target` and every layer above it in bottom-to-top draw order so [`crate::render`] yields

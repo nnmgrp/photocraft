@@ -21,21 +21,23 @@ const BOKEH_SPOTS: [(f64, f64, f64, f64); 6] = [
 ];
 
 pub fn sample_density(cfg: &KakeamiConfig, grid: &Grid, x: f64, y: f64, noise: &ValueNoise2D) -> f64 {
-    let w_f = cfg.width as f64;
-    let h_f = cfg.height as f64;
+    let w_f = (cfg.width as f64).max(1.0);
+    let h_f = (cfg.height as f64).max(1.0);
+    let sx_frame = x + grid.density_shift_x;
+    let sy_frame = y + grid.density_shift_y;
 
-    if cfg.seamless {
+    if cfg.seamless && (cfg.preset.is_empty() || cfg.preset == "seamless") {
         // Exact floating-point wrap (matches JS `mod(x, cfg.width)` on fractional coords).
-        let wx = mod_f64(x, w_f);
-        let wy = mod_f64(y, h_f);
+        let wx = mod_f64(sx_frame, w_f);
+        let wy = mod_f64(sy_frame, h_f);
         let nx = wx / grid.cell_step_x;
         let ny = wy / grid.cell_step_y;
         let w = (noise.sample(nx * 0.5, ny * 0.5) - 0.5) * 0.1;
         return clamp(cfg.darken_cap as f64 * 0.01 + w, 0.0, 1.0);
     }
 
-    let wx = x;
-    let wy = y;
+    let wx = sx_frame;
+    let wy = sy_frame;
     let nx2 = clamp(wx / w_f, 0.0, 1.0);
     let ny2 = clamp(wy / h_f, 0.0, 1.0);
 
@@ -77,7 +79,7 @@ pub fn sample_density(cfg: &KakeamiConfig, grid: &Grid, x: f64, y: f64, noise: &
     let wave = (noise.sample(sx, sy) - 0.5) * 0.065
         + (noise.sample(sx * 2.6 + 3.1, sy * 2.6 + 1.7) - 0.5) * 0.03;
 
-    if cfg.preset == "isolated-5" {
+    if cfg.preset == "isolated-5" || cfg.preset == "solid" {
         let dc = if cfg.darken_cap == 0 { 40.0 } else { cfg.darken_cap as f64 };
         return clamp(dc * 0.01, 0.05, 1.0);
     }
@@ -95,10 +97,17 @@ pub fn sample_density(cfg: &KakeamiConfig, grid: &Grid, x: f64, y: f64, noise: &
         "linear-bt" => 1.0 - ny2 + wave,
         "linear-tb" => ny2 + wave,
         "linear-lr" => nx2 + wave,
+        "linear-rl" => (1.0 - nx2) + wave,
+        "diagonal" => 0.5 * (nx2 + (1.0 - ny2)) + wave,
         "radial" => {
             let dx = (nx2 - 0.5) * 2.0;
             let dy = (ny2 - 0.5) * 2.0;
             (dx * dx + dy * dy).sqrt() / 1.25 + wave
+        }
+        "vignette" => {
+            let dx = (nx2 - 0.5) * 2.0;
+            let dy = (ny2 - 0.5) * 2.0;
+            ((dx * dx + dy * dy).sqrt() * 0.85 - 0.15).max(0.0) + wave
         }
         _ => {
             let n1 = noise.sample(sx * 0.9 + 1.2, sy * 0.9 + 0.8);

@@ -250,6 +250,11 @@ fn delete_workspace(app: &mut PhotocraftApp, p: &Value) -> Result<Value, String>
     Ok(json!({"deleted": name}))
 }
 
+/// Selects a built-in, virtual (`Free` / `Clean`), or saved workspace by name.
+pub fn select_by_name(app: &mut PhotocraftApp, name: &str) -> Result<Value, String> {
+    select_workspace(app, &json!({ "name": name }))
+}
+
 fn select_workspace(app: &mut PhotocraftApp, p: &Value) -> Result<Value, String> {
     let name = p.get("name").and_then(Value::as_str).ok_or("pass `name`")?.to_string();
     // `Free` and `Clean` are the built-in manga modes; neither is stored as a workspace.

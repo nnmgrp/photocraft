@@ -813,11 +813,27 @@ fn draw_gradient(ui: &mut egui::Ui, st: &mut ScreentoneUi, t: Tokens) {
                     && let Some(g) = from_id(&cur)
                 {
                     st.spec.grad_type = g;
+                    if g == photocraft_algo::ScreentoneGradientType::None {
+                        st.spec.grad_start = None;
+                        st.spec.grad_end = None;
+                    }
                 }
                 ui.end_row();
 
                 row(ui, t, tl!("Angle:"));
-                crate::widgets::value_field(ui, &mut st.spec.grad_angle, -180.0..=180.0, "°", 76.0);
+                if crate::widgets::value_field(ui, &mut st.spec.grad_angle, -180.0..=180.0, "°", 76.0).changed()
+                    && let (Some(s), Some(e)) = (st.spec.grad_start, st.spec.grad_end)
+                {
+                    let len = (e[0] - s[0]).hypot(e[1] - s[1]).max(1.0);
+                    let (sin_a, cos_a) = st.spec.grad_angle.to_radians().sin_cos();
+                    if st.spec.grad_type == photocraft_algo::ScreentoneGradientType::Linear {
+                        let mid = [(s[0] + e[0]) * 0.5, (s[1] + e[1]) * 0.5];
+                        st.spec.grad_start = Some([mid[0] - cos_a * len * 0.5, mid[1] - sin_a * len * 0.5]);
+                        st.spec.grad_end = Some([mid[0] + cos_a * len * 0.5, mid[1] + sin_a * len * 0.5]);
+                    } else {
+                        st.spec.grad_end = Some([s[0] + cos_a * len, s[1] + sin_a * len]);
+                    }
+                }
                 ui.end_row();
 
                 row(ui, t, "");

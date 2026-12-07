@@ -145,6 +145,12 @@ enum Handle {
     ArmX,
     /// The y arm: distance sets the y spacing.
     ArmY,
+    /// Persistent gradient start point (`Shift` snaps angle relative to `GradEnd`).
+    GradStart,
+    /// Persistent gradient midpoint diamond (`grad_midpoint` along `GradStart -> GradEnd`).
+    GradMid,
+    /// Persistent gradient end point (`Shift` snaps angle relative to `GradStart`).
+    GradEnd,
 }
 
 /// A grab in flight: the handle kind, where the press happened and the spec as it stood at the
@@ -256,16 +262,47 @@ fn doc_to_local(spec: &ScreentoneSpec, rel: [f64; 2]) -> [f32; 2] {
     [rx * cos + ry * sin, -rx * sin + ry * cos]
 }
 
+fn local_to_doc(spec: &ScreentoneSpec, bounds: Rect, local: [f32; 2]) -> [f64; 2] {
+    let cx = f64::from(bounds.x0) + f64::from(bounds.width().max(1)) * 0.5;
+    let cy = f64::from(bounds.y0) + f64::from(bounds.height().max(1)) * 0.5;
+    let (sin, cos) = spec.rot_canvas.to_radians().sin_cos();
+    let (lx, ly) = (f64::from(local[0]), f64::from(local[1]));
+    [cx + lx * f64::from(cos) - ly * f64::from(sin), cy + lx * f64::from(sin) + ly * f64::from(cos)]
+}
+
+fn doc_to_bounds_local(spec: &ScreentoneSpec, bounds: Rect, doc: [f64; 2]) -> [f32; 2] {
+    let cx = f64::from(bounds.x0) + f64::from(bounds.width().max(1)) * 0.5;
+    let cy = f64::from(bounds.y0) + f64::from(bounds.height().max(1)) * 0.5;
+    doc_to_local(spec, [doc[0] - cx, doc[1] - cy])
+}
+
 /// The document-space direction an arm points: the tone's own axis through its canvas rotation
 /// plus, for the x arm, the pattern's own angle — the same mapping a drag inverts.
 fn arm_dir(spec: &ScreentoneSpec, kind: Handle) -> [f64; 2] {
     let deg = match kind {
         Handle::ArmX => spec.angle + spec.rot_canvas,
         Handle::ArmY => spec.angle + spec.rot_canvas + 90.0,
-        Handle::Origin => spec.angle,
+        _ => spec.angle,
     };
     let (sin, cos) = f32::to_radians(deg).sin_cos();
     [f64::from(cos), f64::from(sin)]
+}
+
+/// Screen-space `(start, middle, end)` gradient handles when `grad_type != None`.
+fn grad_handles(spec: &ScreentoneSpec, bounds: Rect, xf: &CanvasViewXform) -> Option<[egui::Pos2; 3]> {
+    if spec.grad_type == photocraft_algo::ScreentoneGradientType::None {
+        return None;
+    }
+    let bw = bounds.width().max(1) as f32;
+    let bh = bounds.height().max(1) as f32;
+    let (ls, le) = spec.resolved_grad_segment(bw, bh);
+    let t_mid = if spec.grad_reverse { 1.0 - spec.grad_midpoint } else { spec.grad_midpoint }.clamp(0.05, 0.95);
+    let lm = [ls[0] + (le[0] - ls[0]) * t_mid, ls[1] + (le[1] - ls[1]) * t_mid];
+    let to_scr = |local: [f32; 2]| {
+        let d = local_to_doc(spec, bounds, local);
+        xf.to_screen(d[0] as f32, d[1] as f32)
+    };
+    Some([to_scr(ls), to_scr(lm), to_scr(le)])
 }
 
 /// The three handles in screen space: the origin at the lattice anchor, the arm ends at one
@@ -297,10 +334,22 @@ fn hit_with(
     let hs = handles(spec, bounds, xf);
     let p = xf.to_screen(at[0] as f32, at[1] as f32);
     let mut best: Option<(f32, Handle)> = None;
-    for (kind, q) in [(Handle::Origin, hs[0]), (Handle::ArmX, hs[1]), (Handle::ArmY, hs[2])] {
+    for (kind, q, limit) in [
+        (Handle::Origin, hs[0], metrics.origin_hit_r),
+        (Handle::ArmX, hs[1], metrics.hit_r),
+        (Handle::ArmY, hs[2], metrics.hit_r),
+    ] {
         let d = q.distance(p);
-        if d <= metrics.hit_r && best.is_none_or(|(bd, _)| d < bd) {
+        if d <= limit && best.is_none_or(|(bd, _)| d < bd) {
             best = Some((d, kind));
+        }
+    }
+    if let Some([gs, gm, ge]) = grad_handles(spec, bounds, xf) {
+        for (kind, q) in [(Handle::GradStart, gs), (Handle::GradMid, gm), (Handle::GradEnd, ge)] {
+            let d = q.distance(p);
+            if d <= metrics.density_hit_r && best.is_none_or(|(bd, _)| d < bd) {
+                best = Some((d, kind));
+            }
         }
     }
     best.map(|(_, kind)| kind)
@@ -387,9 +436,65 @@ fn apply_drag(drag: &Drag, at: [f64; 2], shift: bool, bounds: Rect, st: &mut Scr
                     // Normalize into the panel field's −180..180 range.
                     spec.angle = (deg + 180.0).rem_euclid(360.0) - 180.0;
                     spec.spacing_x = dist.clamp(1.0, 2000.0);
+                    st.link_spacing_xy = false;
                 }
-                Handle::ArmY => spec.spacing_y = dist.clamp(1.0, 2000.0),
-                Handle::Origin => {}
+                Handle::ArmY => {
+                    spec.spacing_y = dist.clamp(1.0, 2000.0);
+                    st.link_spacing_xy = false;
+                }
+                _ => {}
+            }
+        }
+        Handle::GradStart | Handle::GradMid | Handle::GradEnd => {
+            let bw = bounds.width().max(1) as f32;
+            let bh = bounds.height().max(1) as f32;
+            let (s0, e0) = drag.spec.resolved_grad_segment(bw, bh);
+            let loc = doc_to_bounds_local(&drag.spec, bounds, at);
+            match drag.kind {
+                Handle::GradStart => {
+                    let mut dx = e0[0] - loc[0];
+                    let mut dy = e0[1] - loc[1];
+                    let len = dx.hypot(dy).max(2.0);
+                    if shift {
+                        let snap = (dy.atan2(dx).to_degrees() / 15.0).round() * 15.0;
+                        let (sin_a, cos_a) = snap.to_radians().sin_cos();
+                        dx = cos_a * len;
+                        dy = sin_a * len;
+                    } else if dx.hypot(dy) < 2.0 {
+                        let old_len = (e0[0] - s0[0]).hypot(e0[1] - s0[1]).max(2.0);
+                        dx = (e0[0] - s0[0]) / old_len * 2.0;
+                        dy = (e0[1] - s0[1]) / old_len * 2.0;
+                    }
+                    spec.grad_start = Some([e0[0] - dx, e0[1] - dy]);
+                    spec.grad_end = Some(e0);
+                    spec.grad_angle = dy.atan2(dx).to_degrees();
+                }
+                Handle::GradEnd => {
+                    let mut dx = loc[0] - s0[0];
+                    let mut dy = loc[1] - s0[1];
+                    let len = dx.hypot(dy).max(2.0);
+                    if shift {
+                        let snap = (dy.atan2(dx).to_degrees() / 15.0).round() * 15.0;
+                        let (sin_a, cos_a) = snap.to_radians().sin_cos();
+                        dx = cos_a * len;
+                        dy = sin_a * len;
+                    } else if dx.hypot(dy) < 2.0 {
+                        let old_len = (e0[0] - s0[0]).hypot(e0[1] - s0[1]).max(2.0);
+                        dx = (e0[0] - s0[0]) / old_len * 2.0;
+                        dy = (e0[1] - s0[1]) / old_len * 2.0;
+                    }
+                    spec.grad_start = Some(s0);
+                    spec.grad_end = Some([s0[0] + dx, s0[1] + dy]);
+                    spec.grad_angle = dy.atan2(dx).to_degrees();
+                }
+                Handle::GradMid => {
+                    let vx = e0[0] - s0[0];
+                    let vy = e0[1] - s0[1];
+                    let len2 = (vx * vx + vy * vy).max(1.0);
+                    let t = (((loc[0] - s0[0]) * vx + (loc[1] - s0[1]) * vy) / len2).clamp(0.05, 0.95);
+                    spec.grad_midpoint = if spec.grad_reverse { 1.0 - t } else { t };
+                }
+                _ => {}
             }
         }
     }
@@ -632,6 +737,24 @@ pub fn draw(painter: &egui::Painter, view: &GizmoView<'_>, st: &ScreentoneUi, gi
     crate::gizmo_style::draw_metric_circle(painter, hs[0], view.metrics.origin_r, origin_col, state_for(Handle::Origin), view.metrics);
     crate::gizmo_style::draw_contrast_diamond(painter, hs[1], view.metrics.handle_r, arm_x_col, state_for(Handle::ArmX));
     crate::gizmo_style::draw_metric_circle(painter, hs[2], view.metrics.handle_r - 0.7, tokens.accent, state_for(Handle::ArmY), view.metrics);
+
+    // Persistent `start -> middle -> end` gradient gizmo when a gradient mapping is active.
+    if let Some([gs, gm, ge]) = grad_handles(&st.spec, bounds, view.xf) {
+        let grad_col = egui::Color32::from_rgb(16, 185, 129);
+        let grad_start_col = if st.spec.grad_reverse { egui::Color32::from_rgb(240, 253, 244) } else { egui::Color32::from_rgb(6, 95, 70) };
+        let grad_end_col = if st.spec.grad_reverse { egui::Color32::from_rgb(6, 95, 70) } else { egui::Color32::from_rgb(240, 253, 244) };
+        crate::gizmo_style::draw_contrast_dashed_line(painter, gs, ge, view.metrics.line_w, grad_col);
+        crate::gizmo_style::draw_metric_circle(painter, gs, view.metrics.density_r, grad_start_col, state_for(Handle::GradStart), view.metrics);
+        crate::gizmo_style::draw_metric_circle(painter, ge, view.metrics.density_r, grad_end_col, state_for(Handle::GradEnd), view.metrics);
+        crate::gizmo_style::draw_contrast_diamond(painter, gm, (view.metrics.handle_r * 0.85).max(4.5), grad_col, state_for(Handle::GradMid));
+        if state_for(Handle::GradMid) != crate::gizmo_style::HandleVisualState::Idle {
+            crate::gizmo_style::draw_hud_pill(painter, gm + vec2(0.0, -22.0), &format!("Mid {:.0}%", st.spec.grad_midpoint * 100.0), grad_col);
+        } else if state_for(Handle::GradStart) != crate::gizmo_style::HandleVisualState::Idle {
+            crate::gizmo_style::draw_hud_pill(painter, gs + vec2(0.0, -22.0), "Start", grad_col);
+        } else if state_for(Handle::GradEnd) != crate::gizmo_style::HandleVisualState::Idle {
+            crate::gizmo_style::draw_hud_pill(painter, ge + vec2(0.0, -22.0), &format!("End ({:.0}°)", st.spec.grad_angle), grad_col);
+        }
+    }
 }
 
 /// The cursor over the canvas while the gizmo lives: the hovered handle's stand-in, or the
@@ -655,6 +778,8 @@ fn cursor_of(kind: Handle) -> egui::CursorIcon {
         Handle::Origin => egui::CursorIcon::Crosshair,
         Handle::ArmX => egui::CursorIcon::ResizeNeSw,
         Handle::ArmY => egui::CursorIcon::AllScroll,
+        Handle::GradStart | Handle::GradEnd => egui::CursorIcon::PointingHand,
+        Handle::GradMid => egui::CursorIcon::ResizeHorizontal,
     }
 }
 
@@ -668,7 +793,7 @@ mod tests {
 
     use super::{
         CMD_LAYER, Drag, GizmoView, HIT_PX, Handle, PREVIEW_CAP, PreviewInput, ScreentoneGizmoState, anchor_doc, apply_drag, arm_dir, cancel_drag, cursor_of,
-        doc_to_local, escape, gizmo_uses_gpu, handles, hit, pointer, preview_rect, refresh_preview, render_preview, spec_with,
+        doc_to_local, escape, gizmo_uses_gpu, grad_handles, handles, hit, pointer, preview_rect, refresh_preview, render_preview, spec_with,
     };
     use crate::view::{CanvasToolEvent, CanvasViewXform};
     use crate::{BridgeDocId, comic_screentone_panel::ScreentoneUi};
@@ -812,6 +937,7 @@ mod tests {
         assert!((st.spec.angle - 0.0).abs() > 1e-3, "the arm's direction set the angle");
         assert!((st.spec.spacing_x - 8.0).abs() > 1e-3, "the arm's length set the x spacing");
         assert_eq!(st.spec.spacing_y, before.spacing_y, "the y arm stayed alone");
+        assert!(!st.link_spacing_xy, "individual arm drag must unlink X=Y toggle in UI");
     }
 
     #[test]
@@ -1069,5 +1195,49 @@ mod tests {
             super::draw(painter, &v, &st, &g);
         });
         egui_out.textures_delta.clear();
+    }
+
+    #[test]
+    fn gradient_start_middle_end_handles_hit_and_drag_persistently() {
+        use photocraft_algo::ScreentoneGradientType;
+        let bounds = DocRect::new(0, 0, 400, 400);
+        let xf = CanvasViewXform {
+            rect: Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 400.0)),
+            zoom: 1.0,
+            center: [200.0, 200.0],
+            flip: false,
+            rotation: 0.0,
+            aspect: 1.0,
+        };
+        let mut st = ScreentoneUi {
+            spec: ScreentoneSpec {
+                grad_type: ScreentoneGradientType::Linear,
+                grad_start: Some([-100.0, 0.0]),
+                grad_end: Some([100.0, 0.0]),
+                grad_midpoint: 0.5,
+                grad_angle: 0.0,
+                ..spec()
+            },
+            ..Default::default()
+        };
+
+        let hs = grad_handles(&st.spec, bounds, &xf).expect("Linear gradient renders start/middle/end handles");
+        assert!(close(hs[0], [100.0, 200.0]), "start at -100+200: {:?}", hs[0]);
+        assert!(close(hs[1], [200.0, 200.0]), "mid at 0.5: {:?}", hs[1]);
+        assert!(close(hs[2], [300.0, 200.0]), "end at +100+200: {:?}", hs[2]);
+        assert_eq!(hit(&st.spec, bounds, &xf, [100.0, 200.0]), Some(Handle::GradStart));
+        assert_eq!(hit(&st.spec, bounds, &xf, [200.0, 200.0]), Some(Handle::GradMid));
+        assert_eq!(hit(&st.spec, bounds, &xf, [300.0, 200.0]), Some(Handle::GradEnd));
+
+        // Drag GradMid right to 75% along [-100..+100].
+        let d_mid = Drag::new(Handle::GradMid, [200.0, 200.0], st.spec.clone(), false);
+        apply_drag(&d_mid, [250.0, 200.0], false, bounds, &mut st);
+        assert!((st.spec.grad_midpoint - 0.75).abs() < 1e-4, "got {}", st.spec.grad_midpoint);
+
+        // Drag GradEnd down to [200 + 100, 200 + 100] -> +45 deg angle.
+        let d_end = Drag::new(Handle::GradEnd, [300.0, 200.0], st.spec.clone(), false);
+        apply_drag(&d_end, [300.0, 300.0], false, bounds, &mut st);
+        assert_eq!(st.spec.grad_end, Some([100.0, 100.0]));
+        assert!((st.spec.grad_angle - 26.565).abs() < 0.05, "got {}", st.spec.grad_angle);
     }
 }

@@ -136,6 +136,10 @@ pub struct ScreentoneSpec {
     pub grad_stretch_start: f32,
     pub grad_stretch_end: f32,
     pub grad_color_trans: bool,
+    /// Optional explicit gradient start endpoint relative to frame center in rotated sheet space.
+    pub grad_start: Option<[f32; 2]>,
+    /// Optional explicit gradient end endpoint relative to frame center in rotated sheet space.
+    pub grad_end: Option<[f32; 2]>,
 
     // ---- Colors ----
     /// Straight sRGB RGBA for foreground (pattern/ink).
@@ -259,6 +263,8 @@ impl Default for ScreentoneSpec {
             grad_stretch_start: 1.0,
             grad_stretch_end: 1.0,
             grad_color_trans: false,
+            grad_start: None,
+            grad_end: None,
 
             foreground: [0.0, 0.0, 0.0, 1.0],
             background: [1.0, 1.0, 1.0, 0.0],
@@ -301,6 +307,46 @@ impl Default for ScreentoneSpec {
 }
 
 impl ScreentoneSpec {
+    /// Returns true when both explicit gradient endpoints are set and at least 1 px apart.
+    pub fn has_custom_grad_segment(&self) -> bool {
+        if let (Some(s), Some(e)) = (self.grad_start, self.grad_end) {
+            let dx = e[0] - s[0];
+            let dy = e[1] - s[1];
+            dx * dx + dy * dy >= 1.0
+        } else {
+            false
+        }
+    }
+
+    /// Canonical gradient `(start, end)` endpoints in canvas-rotated frame-center space.
+    /// Falls back to legacy `grad_angle` + frame bounds when `grad_start` / `grad_end` are unset.
+    pub fn resolved_grad_segment(&self, bw: f32, bh: f32) -> ([f32; 2], [f32; 2]) {
+        if let (Some(s), Some(e)) = (self.grad_start, self.grad_end) {
+            let dx = e[0] - s[0];
+            let dy = e[1] - s[1];
+            if dx * dx + dy * dy >= 1.0 {
+                return (s, e);
+            }
+        }
+        let (sin_a, cos_a) = self.grad_angle.to_radians().sin_cos();
+        let bw = bw.max(1.0);
+        let bh = bh.max(1.0);
+        match self.grad_type {
+            ScreentoneGradientType::Linear => {
+                let half = (bw * 0.4).max(1.0);
+                ([-cos_a * half, -sin_a * half], [cos_a * half, sin_a * half])
+            }
+            ScreentoneGradientType::Radial | ScreentoneGradientType::Diamond => {
+                let span = (bw.min(bh) * 0.6).max(1.0);
+                ([0.0, 0.0], [cos_a * span, sin_a * span])
+            }
+            ScreentoneGradientType::Reflected | ScreentoneGradientType::Angle | ScreentoneGradientType::None => {
+                let span = (bw * 0.4).max(1.0);
+                ([0.0, 0.0], [cos_a * span, sin_a * span])
+            }
+        }
+    }
+
     /// Pixels a tile reads outside itself when source luminance is modulated.
     pub fn halo_radius(&self) -> i32 {
         if self.use_source_luminance && self.mode == ScreentoneMode::Shading {

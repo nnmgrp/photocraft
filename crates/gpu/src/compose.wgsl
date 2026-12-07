@@ -2007,36 +2007,70 @@ fn compute_screentone_grad_factor(
     grad_angle_rad: f32,
     grad_reverse: bool,
     grad_midpoint: f32,
+    has_grad_pts: bool,
+    grad_start: vec2<f32>,
+    grad_end: vec2<f32>,
 ) -> f32 {
     if (grad_type == 0u) {
         return 0.5;
     }
-    let dir_y = sin(grad_angle_rad);
-    let dir_x = cos(grad_angle_rad);
     var raw_grad = 0.5;
-    switch grad_type {
-        case 1u: { // Linear
-            let proj = x * dir_x + y * dir_y;
-            raw_grad = proj / max(width * 0.8, 1.0) + 0.5;
+    let seg_v = grad_end - grad_start;
+    let seg_len2 = dot(seg_v, seg_v);
+    if (has_grad_pts && seg_len2 >= 1.0) {
+        let seg_len = sqrt(seg_len2);
+        let d = vec2<f32>(x, y) - grad_start;
+        switch grad_type {
+            case 1u: { // Linear
+                raw_grad = dot(d, seg_v) / seg_len2;
+            }
+            case 2u: { // Radial
+                raw_grad = length(d) / seg_len;
+            }
+            case 3u: { // Angle / Conic
+                let ang = atan2(seg_v.y, seg_v.x);
+                raw_grad = rem_euclid((ang - atan2(-d.y, d.x)) / (2.0 * ST_PI), 1.0);
+            }
+            case 4u: { // Reflected
+                raw_grad = abs(dot(d, seg_v)) / seg_len2;
+            }
+            case 5u: { // Diamond
+                let u = seg_v / seg_len;
+                let along = d.x * u.x + d.y * u.y;
+                let across = -d.x * u.y + d.y * u.x;
+                raw_grad = (abs(along) + abs(across)) / seg_len;
+            }
+            default: {
+                raw_grad = 0.5;
+            }
         }
-        case 2u: { // Radial
-            let dist = length(vec2<f32>(x, y));
-            raw_grad = dist / max(min(width, height) * 0.6, 1.0);
-        }
-        case 3u: { // Angle / Conic
-            raw_grad = rem_euclid((grad_angle_rad - atan2(-y, x)) / (2.0 * ST_PI), 1.0);
-        }
-        case 4u: { // Reflected
-            let proj = x * dir_x + y * dir_y;
-            raw_grad = abs(proj) / max(width * 0.4, 1.0);
-        }
-        case 5u: { // Diamond
-            let along = x * dir_x + y * dir_y;
-            let across = -x * dir_y + y * dir_x;
-            raw_grad = (abs(along) + abs(across)) / max(min(width, height) * 0.6, 1.0);
-        }
-        default: {
-            raw_grad = 0.5;
+    } else {
+        let dir_y = sin(grad_angle_rad);
+        let dir_x = cos(grad_angle_rad);
+        switch grad_type {
+            case 1u: { // Linear
+                let proj = x * dir_x + y * dir_y;
+                raw_grad = proj / max(width * 0.8, 1.0) + 0.5;
+            }
+            case 2u: { // Radial
+                let dist = length(vec2<f32>(x, y));
+                raw_grad = dist / max(min(width, height) * 0.6, 1.0);
+            }
+            case 3u: { // Angle / Conic
+                raw_grad = rem_euclid((grad_angle_rad - atan2(-y, x)) / (2.0 * ST_PI), 1.0);
+            }
+            case 4u: { // Reflected
+                let proj = x * dir_x + y * dir_y;
+                raw_grad = abs(proj) / max(width * 0.4, 1.0);
+            }
+            case 5u: { // Diamond
+                let along = x * dir_x + y * dir_y;
+                let across = -x * dir_y + y * dir_x;
+                raw_grad = (abs(along) + abs(across)) / max(min(width, height) * 0.6, 1.0);
+            }
+            default: {
+                raw_grad = 0.5;
+            }
         }
     }
     var g = clamp(raw_grad, 0.0, 1.0);
@@ -2635,6 +2669,9 @@ fn screentone_tone(d: vec2<i32>, loc: vec2<i32>) -> vec4<f32> {
     let ink_opacity = clamp(select(1.0, lut_at(53), has_ext), 0.0, 1.0);
     let pat_w = select(0.0, lut_at(54), has_ext);
     let pat_h = select(0.0, lut_at(55), has_ext);
+    let has_grad_pts = select(0.0, lut_at(56), has_ext) > 0.5;
+    let grad_start = vec2<f32>(select(0.0, lut_at(57), has_ext), select(0.0, lut_at(58), has_ext));
+    let grad_end = vec2<f32>(select(0.0, lut_at(59), has_ext), select(0.0, lut_at(60), has_ext));
     sat_count = select(sat_count, clamp(i32(lut_at(28)), 1, 8), has_ext);
 
     // 1. Relative coordinate from bounds center in canvas-rotated frame
@@ -2655,6 +2692,9 @@ fn screentone_tone(d: vec2<i32>, loc: vec2<i32>) -> vec4<f32> {
         grad_angle_rad,
         grad_reverse,
         grad_midpoint,
+        has_grad_pts,
+        grad_start,
+        grad_end,
     );
     var mod_size = 1.0;
     var mod_aspect_x = aspect_x;

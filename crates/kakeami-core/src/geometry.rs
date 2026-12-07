@@ -74,19 +74,25 @@ impl PreparedScene {
     }
 
     pub fn build_ribbons(&self, cfg: &KakeamiConfig, rect: Rect) -> RibbonBatch {
+        self.build_ribbons_with_grid(cfg, &self.grid, rect)
+    }
+
+    /// Builds ribbons for `rect` using an explicit `grid` (allowing `density_shift` without
+    /// rebuilding the cached `PreparedScene`).
+    pub fn build_ribbons_with_grid(&self, cfg: &KakeamiConfig, grid: &Grid, rect: Rect) -> RibbonBatch {
         let mut b = Builder::new();
         match cfg.pattern_family.as_str() {
-            "kakeami-4" => build_kakeami_4(&mut b, cfg, &self.grid, &self.noise, &rect),
-            "kakeami-v8" => build_kakeami_v8(&mut b, cfg, &self.grid, &self.noise, &rect),
+            "kakeami-4" => build_kakeami_4(&mut b, cfg, grid, &self.noise, &rect),
+            "kakeami-v8" => build_kakeami_v8(&mut b, cfg, grid, &self.noise, &rect),
             "nawa-ami" => {
                 if let Some(sk) = self.nawa_skeleton.as_ref() {
-                    build_nawa_ami(&mut b, cfg, &self.grid, &self.noise, &rect, sk);
+                    build_nawa_ami(&mut b, cfg, grid, &self.noise, &rect, sk);
                 } else {
                     let sk = build_nawa_skeleton(cfg);
-                    build_nawa_ami(&mut b, cfg, &self.grid, &self.noise, &rect, &sk);
+                    build_nawa_ami(&mut b, cfg, grid, &self.noise, &rect, &sk);
                 }
             }
-            _ => build_cluster(&mut b, cfg, &self.grid, &self.noise, rect),
+            _ => build_cluster(&mut b, cfg, grid, &self.noise, rect),
         }
         b.finish()
     }

@@ -1464,6 +1464,7 @@ mod native {
         let tool_is_screentone = app.active_tool() == Tool::Screentone;
         let tab_is_kakeami = app.manga.ui.kakeami_ui.active_tab == ToneDockTab::Kakeami;
         let panel_open = is_panel_active(app, "screentone") && tab_is_kakeami;
+        let has_selection = doc.selection.as_ref().is_some_and(|s| !s.content_bounds().is_empty());
         KakeamiView {
             metrics: gizmo_metrics(app),
             doc_id: Some(BridgeDocId(doc.id.0)),
@@ -1472,6 +1473,7 @@ mod native {
             tool_is_screentone,
             kakeami_tab_active: (tool_is_screentone || panel_open) && tab_is_kakeami,
             panel_open,
+            allow_canvas_origin_drag: !has_selection,
             time_s: crate::gpu_canvas::now_ms() * 0.001,
             view_xform: to_manga_xf(xf),
         }
@@ -1625,7 +1627,7 @@ mod native {
         if !kakeami_mode && pointer_screentone(app, ev, mods, &xf) {
             return true;
         }
-        pointer_balloon(app, ev, mods, &xf) || pointer_sfx(app, ev, mods, &xf) || kakeami_mode
+        pointer_balloon(app, ev, mods, &xf) || pointer_sfx(app, ev, mods, &xf)
     }
 
     fn live_sfx_for(app: &PhotocraftApp, doc_id: DocId, active_layer: Option<LayerId>) -> Option<&SfxData> {
@@ -1922,8 +1924,8 @@ mod native {
     }
 
     /// Finishes a `Tool::Screentone` press/drag:
-    /// - A plain click (`< 4` screen px) creates a Screentone layer over the selection/canvas.
-    /// - A drag sets gradient type & angle from `(start -> end)` before creating the Screentone layer.
+    /// - A plain click (`< 4` screen px) resets gradient modulation for a uniform fill and creates a Screentone layer.
+    /// - A drag sets gradient type, angle, and persistent `start -> end` endpoints before creating the Screentone layer.
     pub fn screentone_drag_finish(app: &mut PhotocraftApp, start: [f64; 2], end: [f64; 2]) {
         use photocraft_algo::ScreentoneGradientType;
         let zoom = f64::from(app.point_zoom().max(0.05));
@@ -1936,16 +1938,86 @@ mod native {
                 "diamond" => ScreentoneGradientType::Diamond,
                 _ => ScreentoneGradientType::Linear,
             };
-            let angle = (end[1] - start[1]).atan2(end[0] - start[0]).to_degrees() as f32;
+            let bounds = app
+                .session
+                .active()
+                .map(|st| photocraft_manga_ui::view::screentone_sheet_bounds(&st.doc, None))
+                .unwrap_or_else(|| photocraft_doc::Rect::new(0, 0, 1, 1));
+            let cx = f64::from(bounds.x0) + f64::from(bounds.width().max(1)) * 0.5;
+            let cy = f64::from(bounds.y0) + f64::from(bounds.height().max(1)) * 0.5;
             let spec = &mut app.manga.ui.screentone_ui.spec;
+            let (sin_c, cos_c) = spec.rot_canvas.to_radians().sin_cos();
+            let to_local = |pt: [f64; 2]| -> [f32; 2] {
+                let (dx, dy) = ((pt[0] - cx) as f32, (pt[1] - cy) as f32);
+                [dx * cos_c + dy * sin_c, -dx * sin_c + dy * cos_c]
+            };
+            let ls = to_local(start);
+            let le = to_local(end);
             spec.grad_type = gt;
-            spec.grad_angle = angle;
+            spec.grad_angle = (le[1] - ls[1]).atan2(le[0] - ls[0]).to_degrees();
+            spec.grad_start = Some(ls);
+            spec.grad_end = Some(le);
             if (spec.grad_size_start - spec.grad_size_end).abs() < 1e-4 {
                 spec.grad_size_start = 1.0;
                 spec.grad_size_end = 0.0;
             }
+        } else {
+            let spec = &mut app.manga.ui.screentone_ui.spec;
+            spec.grad_type = ScreentoneGradientType::None;
+            spec.grad_start = None;
+            spec.grad_end = None;
         }
         create_screentone_from_ui(app);
+    }
+
+    /// Maps a canvas drag vector into one of `kakeami-core`'s built-in directional density maps.
+    fn kakeami_gradient_preset_for_drag(dx: f64, dy: f64) -> &'static str {
+        let deg = dy.atan2(dx).to_degrees();
+        if deg.abs() <= 22.5 {
+            "linear-rl"
+        } else if deg.abs() >= 157.5 {
+            "linear-lr"
+        } else if (67.5..=112.5).contains(&deg) {
+            "linear-bt"
+        } else if (-112.5..=-67.5).contains(&deg) {
+            "linear-tb"
+        } else {
+            "diagonal"
+        }
+    }
+
+    /// Finishes a `Tool::Screentone` press/drag while `ToneDockTab::Kakeami` is active:
+    /// - Short click (`< 4` screen px) creates a `layer.kakeami.create` layer with solid uniform density.
+    /// - Drag (`>= 4` screen px) creates a `layer.kakeami.create` layer with a directional density gradient.
+    pub fn kakeami_drag_finish(app: &mut PhotocraftApp, start: [f64; 2], end: [f64; 2]) {
+        let zoom = f64::from(app.point_zoom().max(0.05));
+        let dx = end[0] - start[0];
+        let dy = end[1] - start[1];
+        let dist_px = dx.hypot(dy) * zoom;
+        let mut cfg = app.manga.ui.kakeami_ui.config.clone();
+        cfg.seamless = cfg.pattern_family == "nawa-ami";
+        cfg.preset = if dist_px < 4.0 { "solid".into() } else { kakeami_gradient_preset_for_drag(dx, dy).into() };
+        let name = if app.manga.ui.kakeami_ui.name.trim().is_empty() {
+            if cfg.pattern_family == "nawa-ami" { "Nawa-ami" } else { "Kakeami" }.to_owned()
+        } else {
+            app.manga.ui.kakeami_ui.name.trim().to_owned()
+        };
+        let doc_id = app.session.active().map(|st| BridgeDocId(st.doc.id.0));
+        let p = json!({
+            "name": name,
+            "config": cfg,
+            "color": app.manga.ui.kakeami_ui.color,
+            "dpiSync": app.manga.ui.kakeami_ui.dpi_sync,
+            "clipped": app.manga.ui.kakeami_ui.clipped,
+        });
+        if let Ok(v) = app.run(photocraft_manga_ui::comic_kakeami_panel::CMD_CREATE, p)
+            && let Some(lid) = v.get("layer").and_then(Value::as_u64)
+            && let Some(did) = doc_id
+        {
+            app.manga.ui.kakeami_ui.preset_id.clear();
+            app.manga.ui.kakeami_ui.config = cfg;
+            app.manga.ui.kakeami_ui.synced_layer = Some((did, LayerId(lid)));
+        }
     }
 
     /// Top Options Bar controls when `Tool::Screentone` is active.
@@ -2891,7 +2963,7 @@ mod native {
                 }
             }
             NakamaAction::SelectWorkspace(name) => {
-                if let Err(error) = app.run("window.workspace.select", json!({ "name": name })) {
+                if let Err(error) = crate::menus::workspace_ui::select_by_name(app, &name) {
                     app.ui.status = error;
                 }
             }
@@ -5585,7 +5657,7 @@ mod native {
             assert!(layer1.is_screentone());
             assert!(layer1.clipped, "click honors screentone_clip");
 
-            // Drag (>= 4px) configures Linear gradient at the drag angle and binds gizmo.
+            // Drag (>= 4px) configures Diamond gradient with explicit start/end endpoints and binds gizmo.
             app.ui.tool_options.screentone_clip = false;
             app.ui.tool_options.screentone_drag_gradient = "diamond".into();
             screentone_drag_finish(&mut app, [20.0, 20.0], [60.0, 60.0]);
@@ -5597,7 +5669,19 @@ mod native {
             };
             assert_eq!(tone2.spec.grad_type, ScreentoneGradientType::Diamond);
             assert!((tone2.spec.grad_angle - 45.0).abs() < 1e-3, "got {}", tone2.spec.grad_angle);
+            assert!(tone2.spec.grad_start.is_some() && tone2.spec.grad_end.is_some());
             assert!(!st2.doc.layer(id2).unwrap().clipped);
+
+            // Subsequent click (< 4px) after a gradient drag resets grad_type to None for uniform fill.
+            screentone_drag_finish(&mut app, [30.0, 30.0], [30.5, 30.5]);
+            let st3 = app.session.active().unwrap();
+            let id3 = st3.active_layer.unwrap();
+            assert_ne!(id2, id3);
+            let LayerContent::Screentone(tone3) = &st3.doc.layer(id3).unwrap().content else {
+                panic!("expected ScreentoneLayer");
+            };
+            assert_eq!(tone3.spec.grad_type, ScreentoneGradientType::None);
+            assert!(tone3.spec.grad_start.is_none() && tone3.spec.grad_end.is_none());
         }
 
         #[test]
@@ -6023,18 +6107,38 @@ mod native {
             app.ui.tool = Tool::Screentone;
             app.manga.ui.kakeami_ui.active_tab = ToneDockTab::Kakeami;
 
+            let base_lid = app.session.active().unwrap().active_layer.unwrap();
             let layers_before = app.session.active().unwrap().doc.layers.len();
-            // Clicking/dragging on canvas without an active Kakeami layer must be swallowed and never spawn Screentone.
-            assert!(canvas_pointer(&mut app, ToolEvent::Down { x: 40.0, y: 40.0, pressure: 1.0 }, egui::Modifiers::NONE));
-            assert!(canvas_pointer(&mut app, ToolEvent::Move { x: 90.0, y: 80.0, pressure: 1.0 }, egui::Modifiers::NONE));
-            assert!(canvas_pointer(&mut app, ToolEvent::Up { x: 90.0, y: 80.0 }, egui::Modifiers::NONE));
-            let drag = crate::canvas::Drag::new(Tool::Screentone, [10.0, 10.0], vec![[120.0, 120.0, 1.0]], egui::Modifiers::NONE, false);
-            crate::canvas::finish_gesture(&mut app, drag);
-            let st_after_empty = app.session.active().unwrap();
-            assert_eq!(st_after_empty.doc.layers.len(), layers_before);
-            assert!(!st_after_empty.doc.layers.iter().any(Layer::is_screentone));
 
-            // With an active Kakeami / Nawa-ami layer, empty-canvas drag slides KakeamiLayer::origin instead.
+            // 1. Without an active Kakeami layer, Down falls through to Tool::Screentone canvas creation:
+            //    short click (< 4px) creates a solid uniform Kakeami layer (never Screentone).
+            assert!(!canvas_pointer(&mut app, ToolEvent::Down { x: 40.0, y: 40.0, pressure: 1.0 }, egui::Modifiers::NONE));
+            let click_drag = crate::canvas::Drag::new(Tool::Screentone, [40.0, 40.0], vec![[40.5, 40.5, 1.0]], egui::Modifiers::NONE, false);
+            crate::canvas::finish_gesture(&mut app, click_drag);
+            let st_after_click = app.session.active().unwrap();
+            assert_eq!(st_after_click.doc.layers.len(), layers_before + 1);
+            assert!(!st_after_click.doc.layers.iter().any(Layer::is_screentone));
+            let click_lid = st_after_click.active_layer.unwrap();
+            let LayerContent::Kakeami(click_k) = &st_after_click.doc.layer(click_lid).unwrap().content else {
+                panic!("expected Kakeami layer from click");
+            };
+            assert_eq!(click_k.config.preset, "solid");
+
+            // 2. Switching back to a non-Kakeami layer and dragging (>= 4px) creates a Kakeami layer
+            //    with a directional Density Map preset (e.g. Left->Right drag -> linear-rl).
+            app.run("layer.select", json!({ "layer": base_lid.0 })).unwrap();
+            let drag = crate::canvas::Drag::new(Tool::Screentone, [10.0, 10.0], vec![[120.0, 10.0, 1.0]], egui::Modifiers::NONE, false);
+            crate::canvas::finish_gesture(&mut app, drag);
+            let st_after_drag = app.session.active().unwrap();
+            assert_eq!(st_after_drag.doc.layers.len(), layers_before + 2);
+            assert!(!st_after_drag.doc.layers.iter().any(Layer::is_screentone));
+            let drag_lid = st_after_drag.active_layer.unwrap();
+            let LayerContent::Kakeami(drag_k) = &st_after_drag.doc.layer(drag_lid).unwrap().content else {
+                panic!("expected Kakeami layer from directional drag");
+            };
+            assert_eq!(drag_k.config.preset, "linear-rl");
+
+            // 3. With an active Kakeami / Nawa-ami layer (no selection), empty-canvas drag slides KakeamiLayer::origin instead.
             let cfg = photocraft_manga_ui::comic_kakeami_panel::preset_config("nawa-60l-normal");
             let created = app.run("layer.kakeami.create", json!({ "config": cfg })).unwrap();
             let kake_lid = LayerId(created["layer"].as_u64().unwrap());
@@ -6112,6 +6216,35 @@ mod native {
             assert_eq!(app.ui.workspace, "Free");
             assert_eq!(room_layout_of(&app), original, "Free restores the user's layout");
             assert!(app.manga.workspace_snapshot.is_none(), "Free consumes the snapshot");
+        }
+
+        #[test]
+        fn nakama_dock_select_workspace_routes_through_shell_dispatch() {
+            let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), Services::default());
+            app.background_jobs = false;
+            app.run("file.new", json!({ "width": 320, "height": 240 })).unwrap();
+            ensure_manga_workspaces_seeded(&mut app);
+            app.ui.panels.layers = true;
+            app.ui.panels.color = true;
+            app.ui.panels.manga = true;
+            let original = room_layout_of(&app);
+            app.ui.status.clear();
+
+            apply_nakama_action(&mut app, NakamaAction::SelectWorkspace("Clean".into()));
+            assert!(app.ui.status.is_empty(), "unexpected status: {}", app.ui.status);
+            assert_eq!(app.ui.workspace, "Clean");
+            assert!(!app.ui.panels.color);
+
+            apply_nakama_action(&mut app, NakamaAction::SelectWorkspace("Typeset".into()));
+            assert!(app.ui.status.is_empty(), "unexpected status: {}", app.ui.status);
+            assert_eq!(app.ui.workspace, "Typeset");
+            assert!(app.manga.workspace_snapshot.is_some());
+
+            apply_nakama_action(&mut app, NakamaAction::SelectWorkspace("Free".into()));
+            assert!(app.ui.status.is_empty(), "unexpected status: {}", app.ui.status);
+            assert_eq!(app.ui.workspace, "Free");
+            assert_eq!(room_layout_of(&app), original);
+            assert!(app.manga.workspace_snapshot.is_none());
         }
 
         #[test]

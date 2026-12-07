@@ -282,6 +282,7 @@ pub(crate) fn process_pencil_gray(
     scratch: &mut RasterScratch,
     cfg: &KakeamiConfig,
     scene: &PreparedScene,
+    grid: &crate::grid::Grid,
     origin_x: i64,
     origin_y: i64,
     p: usize,
@@ -440,6 +441,7 @@ pub(crate) fn process_pencil_gray(
             &mut scratch.fade_grid_buf,
             cfg,
             scene,
+            grid,
             origin_x + p as i64,
             origin_y + p as i64,
             tw,
@@ -527,7 +529,7 @@ pub(crate) fn process_pencil_gray(
                         continue;
                     }
                 } else {
-                    let d_pre_f = sample_density(cfg, &scene.grid, wx_raw_p, wy_raw_p, &scene.noise);
+                    let d_pre_f = sample_density(cfg, grid, wx_raw_p, wy_raw_p, &scene.noise);
                     if eval_kake_v8_fade(
                         d_pre_f,
                         wx_pre_f,
@@ -681,7 +683,7 @@ pub(crate) fn process_pencil_gray(
                 }
                 let mut cov_clean = edge_cov;
                 if tile_needs_v8_fade {
-                    let d_cln = sample_density(cfg, &scene.grid, wx_raw_p, wy_raw_p, &scene.noise);
+                    let d_cln = sample_density(cfg, grid, wx_raw_p, wy_raw_p, &scene.noise);
                     cov_clean *= eval_kake_v8_fade(
                         d_cln,
                         wx_p,
@@ -748,7 +750,7 @@ pub(crate) fn process_pencil_gray(
                 }
                 cov_p *= edge_cov;
                 if cov_p > 0.002 && tile_needs_v8_fade {
-                    let d_fade8 = sample_density(cfg, &scene.grid, wx_raw_p, wy_raw_p, &scene.noise);
+                    let d_fade8 = sample_density(cfg, grid, wx_raw_p, wy_raw_p, &scene.noise);
                     cov_p *= eval_kake_v8_fade(
                         d_fade8,
                         wx_p,

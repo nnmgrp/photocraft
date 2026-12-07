@@ -263,13 +263,28 @@ fn normalize_nawa_ami_config(c: &mut KakeamiConfig) {
     c.wobble = c.wobble.min(12);
 }
 
+const DENSITY_PRESETS: [(&str, &str); 9] = [
+    ("solid", "Solid (Uniform)"),
+    ("linear-bt", "Linear Bottom→Top"),
+    ("linear-tb", "Linear Top→Bottom"),
+    ("linear-lr", "Linear Left→Right"),
+    ("linear-rl", "Linear Right→Left"),
+    ("radial", "Radial"),
+    ("vignette", "Vignette"),
+    ("diagonal", "Diagonal"),
+    ("bokeh", "Bokeh"),
+];
+
 /// Side effects of a `Family` combo change: the old preset button must stop glowing
-/// (`preset_id` cleared — it no longer describes the config), and a switch to `nawa-ami`
-/// inherits normalized rope parameters.
+/// (`preset_id` cleared — it no longer describes the config), a switch to `nawa-ami`
+/// inherits normalized rope parameters, and a switch away from `nawa-ami` clears
+/// `seamless` so coprime Kakeami 4L sheets never compute periodic diagonal spacings.
 fn on_family_changed(st: &mut KakeamiPanelUi) {
     st.preset_id.clear();
     if st.config.pattern_family == "nawa-ami" {
         normalize_nawa_ami_config(&mut st.config);
+    } else {
+        st.config.seamless = false;
     }
 }
 
@@ -377,20 +392,9 @@ fn params_compact(ui: &mut egui::Ui, st: &mut KakeamiPanelUi, t: Tokens) -> bool
     );
 
     row_label(ui, t, "Density Map");
-    edited |= combo_str(
-        ui,
-        "kake_density_preset",
-        &mut st.config.preset,
-        &[
-            ("linear-bt", "Linear Bottom→Top"),
-            ("linear-tb", "Linear Top→Bottom"),
-            ("radial", "Radial"),
-            ("vignette", "Vignette"),
-            ("diagonal", "Diagonal"),
-            ("bokeh", "Bokeh"),
-            ("ramp-9", "9-Step Ramp"),
-        ],
-    );
+    let mut density_opts = DENSITY_PRESETS.to_vec();
+    density_opts.push(("ramp-9", "9-Step Ramp"));
+    edited |= combo_str(ui, "kake_density_preset", &mut st.config.preset, &density_opts);
 
     if st.config.pattern_family == "nawa-ami" {
         row_label(ui, t, "Nawa Style");
@@ -513,20 +517,9 @@ fn params_grid(ui: &mut egui::Ui, st: &mut KakeamiPanelUi, t: Tokens) -> bool {
         ui.end_row();
 
         row_label(ui, t, "Density Map");
-        edited |= combo_str(
-            ui,
-            "kake_density_preset",
-            &mut st.config.preset,
-            &[
-                ("linear-bt", "Linear Bottom→Top"),
-                ("linear-tb", "Linear Top→Bottom"),
-                ("radial", "Radial"),
-                ("vignette", "Vignette"),
-                ("diagonal", "Diagonal"),
-                ("bokeh", "Bokeh"),
-                ("ramp-9", "9-Step Ramp"),
-            ],
-        );
+        let mut density_opts = DENSITY_PRESETS.to_vec();
+        density_opts.push(("ramp-9", "9-Step Ramp"));
+        edited |= combo_str(ui, "kake_density_preset", &mut st.config.preset, &density_opts);
         ui.end_row();
 
         if st.config.pattern_family == "nawa-ami" {
@@ -789,6 +782,20 @@ mod tests {
         assert!(st.preset_id.is_empty(), "the stale preset chip must stop glowing");
         assert!(!st.config.seamless, "kakeami-4 keeps its own seamless=false");
         assert!((st.config.nawa_rope_width - 28.0).abs() < 1e-9, "kakeami rope width untouched");
+    }
+
+    #[test]
+    fn family_switch_from_nawa_ami_clears_seamless() {
+        let mut st = KakeamiPanelUi {
+            preset_id: "nawa-60l-normal".to_owned(),
+            config: preset_config("nawa-60l-normal"),
+            ..KakeamiPanelUi::default()
+        };
+        assert!(st.config.seamless);
+        st.config.pattern_family = "kakeami-4".into();
+        on_family_changed(&mut st);
+        assert!(st.preset_id.is_empty());
+        assert!(!st.config.seamless, "switching away from nawa-ami must clear seamless=true");
     }
 
     fn target() -> KakeamiTargetInfo {

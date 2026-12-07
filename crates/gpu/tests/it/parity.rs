@@ -3623,6 +3623,48 @@ fn screentone_layers() {
             },
         ),
         (
+            "lines_linear_grad_custom_segment",
+            ScreentoneSpec {
+                pattern_type: PatternType::Lines,
+                spacing_y: 8.0,
+                line_width: 2.0,
+                angle: 30.0,
+                smoothness: 0.5,
+                grad_type: ScreentoneGradientType::Linear,
+                grad_angle: 35.0,
+                grad_midpoint: 0.35,
+                grad_start: Some([-28.0, -18.0]),
+                grad_end: Some([36.0, 24.0]),
+                grad_size_start: 1.4,
+                grad_size_end: 0.25,
+                mode: ScreentoneMode::Sheet,
+                use_source_luminance: false,
+                backend: ScreentoneBackend::Gpu,
+                ..Default::default()
+            },
+        ),
+        (
+            "dots_radial_grad_custom_segment",
+            ScreentoneSpec {
+                pattern_type: PatternType::Dots,
+                spacing_x: 10.0,
+                spacing_y: 10.0,
+                dot_size: 4.5,
+                smoothness: 0.5,
+                grad_type: ScreentoneGradientType::Radial,
+                grad_reverse: true,
+                grad_midpoint: 0.65,
+                grad_start: Some([-12.0, 10.0]),
+                grad_end: Some([28.0, -14.0]),
+                grad_size_start: 1.3,
+                grad_size_end: 0.2,
+                mode: ScreentoneMode::Sheet,
+                use_source_luminance: false,
+                backend: ScreentoneBackend::Gpu,
+                ..Default::default()
+            },
+        ),
+        (
             "crosshatch_radial_grad",
             ScreentoneSpec {
                 pattern_type: PatternType::Crosshatch,

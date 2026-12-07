@@ -75,6 +75,7 @@ pub struct NawaChunk {
     pub(crate) min_y: f64,
     pub(crate) max_x: f64,
     pub(crate) max_y: f64,
+    pub(crate) canonical: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -451,6 +452,7 @@ fn build_legacy_arcs_skeleton(cfg: &KakeamiConfig) -> NawaSkeleton {
             min_y: min_y - mrg,
             max_x: max_x + mrg,
             max_y: max_y + mrg,
+            canonical: true,
         });
     }
 
@@ -2121,6 +2123,7 @@ fn build_nawa_stream_skeleton(cfg: &KakeamiConfig) -> NawaSkeleton {
                     min_y: c_min_y,
                     max_x: c_max_x,
                     max_y: c_max_y,
+                    canonical: true,
                 });
             } else {
                 let kx_min = (-c_max_x / sheet_w).floor() as i64;
@@ -2153,6 +2156,7 @@ fn build_nawa_stream_skeleton(cfg: &KakeamiConfig) -> NawaSkeleton {
                             min_y: c_min_y + s_off_y,
                             max_x: c_max_x + s_off_x,
                             max_y: c_max_y + s_off_y,
+                            canonical: ky == ky_min && kx == kx_min,
                         });
                     }
                 }

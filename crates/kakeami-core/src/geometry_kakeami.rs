@@ -30,10 +30,12 @@ fn gcd_int(mut a: i64, mut b: i64) -> i64 {
 // =========================================================================
 
 fn fit_axis_spacing(want: f64, w: f64, h: f64) -> f64 {
+    let want = want.max(3.5);
+    let min_sp = (want * 0.5).max(3.5);
     let mut k = ((w / want).ceil() as i64).max(1);
     while k < 8192 {
         let sp = w / (k as f64);
-        if sp < want * 0.5 {
+        if sp < min_sp {
             break;
         }
         let nh = h / sp;
@@ -46,26 +48,47 @@ fn fit_axis_spacing(want: f64, w: f64, h: f64) -> f64 {
 }
 
 fn fit_axis_pitch(want: f64, len: f64) -> f64 {
+    let want = want.max(12.0);
     let k = (js_round(len / want) as i64).max(1);
-    len / (k as f64)
+    (len / (k as f64)).max(want * 0.5)
 }
 
 fn fit_diag_spacing(want: f64, w: i64, h: i64) -> (f64, i64) {
-    let g = gcd_int(w, h) as f64;
-    let mut m = (js_round(DIAG * g / want) as i64).max(1);
-    while m < 8192 && (DIAG * g) / (m as f64) > want {
+    let want = want.max(3.5);
+    let min_sp = (want * 0.5).max(3.5);
+    let g = gcd_int(w.max(1), h.max(1)).max(1) as f64;
+    let span = DIAG * g;
+    // Coprime dimensions like 1181x1004 have gcd == 1 -> span == 0.707 px, which would otherwise
+    // crush diagonal hatch spacing to sub-pixel density and hang/blacken the sheet.
+    if span < min_sp {
+        return (want, 0);
+    }
+    let mut m = (js_round(span / want) as i64).max(1);
+    while m < 8192 && span / (m as f64) > want {
+        if span / ((m + 1) as f64) < min_sp {
+            return (want, 0);
+        }
         m += 1;
     }
-    ((DIAG * g) / (m as f64), m)
+    ((span / (m as f64)).max(min_sp), m)
 }
 
 fn fit_diag_pitch(want: f64, w: i64, h: i64) -> (f64, i64) {
-    let g = gcd_int(w, h) as f64;
-    let mut m = (js_round(DIAG * g / want) as i64).max(1);
-    while m < 8192 && (DIAG * g) / (m as f64) > want {
+    let want = want.max(12.0);
+    let min_pitch = (want * 0.5).max(12.0);
+    let g = gcd_int(w.max(1), h.max(1)).max(1) as f64;
+    let span = DIAG * g;
+    if span < min_pitch {
+        return (want, 0);
+    }
+    let mut m = (js_round(span / want) as i64).max(1);
+    while m < 8192 && span / (m as f64) > want {
+        if span / ((m + 1) as f64) < min_pitch {
+            return (want, 0);
+        }
         m += 1;
     }
-    ((DIAG * g) / (m as f64), m)
+    ((span / (m as f64)).max(min_pitch), m)
 }
 
 struct FlowWarp {
@@ -119,8 +142,9 @@ pub(crate) fn build_kakeami_4(
         0
     };
 
-    let want_sp = cfg.line_spacing.max(3.0);
-    let seg_want = (want_sp * 4.0).max(cfg.cluster_size * 0.72);
+    let n_scale = clamp(cfg.nawa_scale, 0.40, 4.50);
+    let want_sp = (cfg.line_spacing * n_scale).max(3.5);
+    let seg_want = (want_sp * 4.0).max(cfg.cluster_size * n_scale * 0.72).max(12.0);
 
     let base_rad = cfg.base_angle * PI / 180.0;
     let cross_rad = cfg.cross_angle as f64 * PI / 180.0;
@@ -159,8 +183,8 @@ pub(crate) fn build_kakeami_4(
         row_per[1] = js_round(w_f / sp_axis) as i64;
         row_per[2] = d_sp_m;
         row_per[3] = d_sp_m;
-        seg_per[0] = js_round(w_f / segs[0]) as i64;
-        seg_per[1] = js_round(h_f / segs[1]) as i64;
+        seg_per[0] = if segs[0] > 0.0 { js_round(w_f / segs[0]) as i64 } else { 0 };
+        seg_per[1] = if segs[1] > 0.0 { js_round(h_f / segs[1]) as i64 } else { 0 };
         seg_per[2] = d_seg_m;
         seg_per[3] = d_seg_m;
     }
@@ -724,21 +748,32 @@ pub(crate) fn build_kakeami_v8(
         for p_idx in 0..4usize {
             let is_diag_c = p_idx >= 2;
             let mut sp_lay = if is_diag_c { sp_base * DIAG } else { sp_base };
-            if cfg.seamless {
+            let min_sp_c = (sp_lay * 0.5).max(3.5);
+            if cfg.seamless && g_wh >= min_sp_c {
                 if !is_diag_c {
                     let n_axis = js_round(g_wh / sp_base).max(2.0);
-                    sp_lay = g_wh / n_axis;
+                    let fit = g_wh / n_axis;
+                    if fit >= min_sp_c {
+                        sp_lay = fit;
+                    }
                 } else {
                     let diag_unit = g_wh * DIAG;
                     let n_diag = js_round(diag_unit / sp_lay).max(2.0);
-                    sp_lay = diag_unit / n_diag;
+                    let fit = diag_unit / n_diag;
+                    if fit >= min_sp_c {
+                        sp_lay = fit;
+                    }
                 }
             }
             let mut seg_len_c = (sp_base * 4.5).max(32.0 * n_scale);
-            if cfg.seamless {
+            let min_seg_c = (seg_len_c * 0.5).max(12.0);
+            if cfg.seamless && g_wh >= min_seg_c {
                 let seg_span = if is_diag_c { g_wh * SQRT2 } else { g_wh };
                 let n_seg_per = js_round(seg_span / seg_len_c).max(2.0);
-                seg_len_c = seg_span / n_seg_per;
+                let fit_seg = seg_span / n_seg_per;
+                if fit_seg >= min_seg_c {
+                    seg_len_c = fit_seg;
+                }
             }
 
             let ang_c = angles_c[p_idx];

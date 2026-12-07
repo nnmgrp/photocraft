@@ -543,79 +543,79 @@ layers	Fill:	Заливка:
 	◇ Chamfer rect	◇ Срезанный прям.
 	Black	Чёрный
 	Reflected	Отражённый
-Auto dot size	Авто-размер точки
-By area	по площади
-Coverage = brightness × Density; dot size is ignored	Покрытие = яркость × Плотность; размер точки не используется
-Derived from coverage	из покрытия
-Equalize area	Калибровать площадь
-Not used in auto mode	не используется в авто-режиме
-Calibrate	Калибровать
-Calibrate area by brightness	Калибровать площадь по яркости
-Posterize steps	Ступени постеризации
-Scrape / Kezuri	Соскабливание / Kezuri
-Layout:	Раскладка:
-Cross	Крест
-Even	По кругу
-Focus Lines	Линии фокуса
-Scrape Angle:	Угол лезвия:
-Line Wobble:	Волна линий:
-Wave Freq:	Частота волны:
-Line Dash:	Штрих / пунктир:
-Progressive:	Прогрессивный:
-3-stage kakeami	3-ступенчатый какеами
-Inner Radius:	Внутр. радиус:
-Euclidean	Евклидов (CSP)
-Sand Noise	Песок / волокно
-Custom Texture	Своя текстура
-Sand Aspect X:	Растяж. песка X:
-Sand Aspect Y:	Растяж. песка Y:
-Octaves Mix:	Смесь октав:
-Texture:	Текстура:
-Texture Scale:	Масштаб текстуры:
-Reflect Layer Opacity	Прозрачность слоя → размер точек
-Layer opacity shrinks dot size while keeping ink 100% black	Прозрачность слоя уменьшает точки, сохраняя тушь на 100% чёрной
-Nakama Dock	Док «Накама»
-Balloon tool	Инструмент «Баллон»
-Screentone tool	Инструмент «Скринтон»
-Kakeami tool	Инструмент «Какеами»
-Linework tool	Инструмент «Штриховка»
-SFX tool	Инструмент «Звук»
-Set black foreground	Чёрный цвет переднего плана
-Set white foreground	Белый цвет переднего плана
-Erase (clear mode)	Стереть (режим Clear)
-Pinned (macOS)	Закреплён (macOS)
-Floating joined island	Плавающий остров
-Docked toolbar	Встроенная панель
-Floating locker	Плавающий шкафчик
-Sections	Секции
-Tools → Colors	Инструменты → Цвета
-Colors → Tools	Цвета → Инструменты
-Alignment	Выравнивание
-Left	Слева
-Center	По центру
-Right	Справа
-Idle opacity	Прозрачность покоя
-Dim while drawing	Тускнеть при рисовании
-Collapse to tab	Свернуть в язычок
-Reset position	Сбросить позицию
-Expand the Nakama Dock	Развернуть док «Накама»
-Tools	Инструменты
-Colors	Цвета
-Rooms	Комнаты
-Show rooms	Показывать комнаты
-Hide	Скрыть
-Move section up	Переместить секцию выше
-Move section down	Переместить секцию ниже
-Free room	Свободная комната
-Clean room	Клин
-Typesetting room	Тайп
-SFX and tones room	Звуки и тоны
-Print preparation room	Перед сдачей
-Manga Rooms	Комнаты манги
-Link X=Y	Связать X=Y
-Low canvas DPI: high LPI clamps to the 2 px minimum	Низкий DPI холста: высокие LPI упираются в минимум 2 px
-Spacing X	Шаг X
-Spacing Y	Шаг Y
-Shading	Тени
-Sheet	Лист
+	Auto dot size	Авто-размер точки
+	By area	по площади
+	Coverage = brightness × Density; dot size is ignored	Покрытие = яркость × Плотность; размер точки не используется
+	Derived from coverage	из покрытия
+	Equalize area	Калибровать площадь
+	Not used in auto mode	не используется в авто-режиме
+	Calibrate	Калибровать
+	Calibrate area by brightness	Калибровать площадь по яркости
+	Posterize steps	Ступени постеризации
+	Scrape / Kezuri	Соскабливание / Kezuri
+	Layout:	Раскладка:
+	Cross	Крест
+	Even	По кругу
+	Focus Lines	Линии фокуса
+	Scrape Angle:	Угол лезвия:
+	Line Wobble:	Волна линий:
+	Wave Freq:	Частота волны:
+	Line Dash:	Штрих / пунктир:
+	Progressive:	Прогрессивный:
+	3-stage kakeami	3-ступенчатый какеами
+	Inner Radius:	Внутр. радиус:
+	Euclidean	Евклидов (CSP)
+	Sand Noise	Песок / волокно
+	Custom Texture	Своя текстура
+	Sand Aspect X:	Растяж. песка X:
+	Sand Aspect Y:	Растяж. песка Y:
+	Octaves Mix:	Смесь октав:
+	Texture:	Текстура:
+	Texture Scale:	Масштаб текстуры:
+	Reflect Layer Opacity	Прозрачность слоя → размер точек
+	Layer opacity shrinks dot size while keeping ink 100% black	Прозрачность слоя уменьшает точки, сохраняя тушь на 100% чёрной
+	Nakama Dock	Док «Накама»
+	Balloon tool	Инструмент «Баллон»
+	Screentone tool	Инструмент «Скринтон»
+	Kakeami tool	Инструмент «Какеами»
+	Linework tool	Инструмент «Штриховка»
+	SFX tool	Инструмент «Звук»
+	Set black foreground	Чёрный цвет переднего плана
+	Set white foreground	Белый цвет переднего плана
+	Erase (clear mode)	Стереть (режим Clear)
+	Pinned (macOS)	Закреплён (macOS)
+	Floating joined island	Плавающий остров
+	Docked toolbar	Встроенная панель
+	Floating locker	Плавающий шкафчик
+	Sections	Секции
+	Tools → Colors	Инструменты → Цвета
+	Colors → Tools	Цвета → Инструменты
+	Alignment	Выравнивание
+	Left	Слева
+	Center	По центру
+	Right	Справа
+	Idle opacity	Прозрачность покоя
+	Dim while drawing	Тускнеть при рисовании
+	Collapse to tab	Свернуть в язычок
+	Reset position	Сбросить позицию
+	Expand the Nakama Dock	Развернуть док «Накама»
+	Tools	Инструменты
+	Colors	Цвета
+	Rooms	Комнаты
+	Show rooms	Показывать комнаты
+	Hide	Скрыть
+	Move section up	Переместить секцию выше
+	Move section down	Переместить секцию ниже
+	Free room	Свободная комната
+	Clean room	Клин
+	Typesetting room	Тайп
+	SFX and tones room	Звуки и тоны
+	Print preparation room	Перед сдачей
+	Manga Rooms	Комнаты манги
+	Link X=Y	Связать X=Y
+	Low canvas DPI: high LPI clamps to the 2 px minimum	Низкий DPI холста: высокие LPI упираются в минимум 2 px
+	Spacing X	Шаг X
+	Spacing Y	Шаг Y
+	Shading	Тени
+	Sheet	Лист
 	Show tool icons	Показывать иконки

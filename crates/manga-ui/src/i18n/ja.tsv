@@ -449,15 +449,15 @@ cameraRaw	Color	カラー
 	🎨 Ukiyo-e brush	🎨 浮世絵ブラシ
 	🤫 Whisper	🤫 ささやき
 	◇ Chamfer rect	◇ 面取り矩形
-Auto dot size	Auto dot size
-By area	By area
-Coverage = brightness × Density; dot size is ignored	Coverage = brightness × Density; dot size is ignored
-Derived from coverage	Derived from coverage
-Equalize area	Equalize area
-Not used in auto mode	Not used in auto mode
-Calibrate area by brightness	Calibrate area by brightness
-Posterize steps	Posterize steps
-Scrape / Kezuri	Scrape / Kezuri
-Layout:	Layout:
-Cross	Cross
-Even	Even
+	Auto dot size	Auto dot size
+	By area	By area
+	Coverage = brightness × Density; dot size is ignored	Coverage = brightness × Density; dot size is ignored
+	Derived from coverage	Derived from coverage
+	Equalize area	Equalize area
+	Not used in auto mode	Not used in auto mode
+	Calibrate area by brightness	Calibrate area by brightness
+	Posterize steps	Posterize steps
+	Scrape / Kezuri	Scrape / Kezuri
+	Layout:	Layout:
+	Cross	Cross
+	Even	Even

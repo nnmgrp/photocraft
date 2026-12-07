@@ -10,6 +10,8 @@ pub mod comic_pages_panel;
 pub mod comic_sai_panel;
 pub mod comic_screentone_gizmo;
 pub mod comic_screentone_panel;
+pub mod gizmo_style;
+pub mod kakeami_gizmo;
 pub mod layer_search;
 pub mod manga_rooms;
 pub mod nakama_dock;
@@ -34,6 +36,7 @@ pub struct MangaUiState {
     pub screentone_ui: comic_screentone_panel::ScreentoneUi,
     pub screentone_gizmo: comic_screentone_gizmo::ScreentoneGizmoState,
     pub kakeami_ui: comic_kakeami_panel::KakeamiPanelUi,
+    pub kakeami_gizmo: kakeami_gizmo::KakeamiGizmoState,
     pub pages_panel: comic_pages_panel::PagesPanelState,
     pub canvas_capsule: comic_canvas_capsule::CanvasCapsuleState,
     pub manga_room: manga_rooms::MangaRoomState,
@@ -56,6 +59,7 @@ impl Default for MangaUiState {
             screentone_ui: comic_screentone_panel::ScreentoneUi::default(),
             screentone_gizmo: comic_screentone_gizmo::ScreentoneGizmoState::default(),
             kakeami_ui: comic_kakeami_panel::KakeamiPanelUi::default(),
+            kakeami_gizmo: kakeami_gizmo::KakeamiGizmoState::default(),
             pages_panel: comic_pages_panel::PagesPanelState::default(),
             canvas_capsule: comic_canvas_capsule::CanvasCapsuleState::default(),
             manga_room: manga_rooms::MangaRoomState::default(),

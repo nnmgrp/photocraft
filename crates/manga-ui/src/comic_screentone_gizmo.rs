@@ -27,9 +27,8 @@ use crate::comic_screentone_panel::{CMD_LAYER, ScreentoneTargetInfo, ScreentoneU
 use crate::view::{CanvasToolEvent, CanvasViewXform, screentone_sheet_bounds};
 use crate::{BridgeDocId, OutCommand};
 
-/// Screen pixels a handle answers the pointer within (a 10 px grab target, midway between the
-/// 8-12 px hand targets Photoshop-class gizmos use).
-const HIT_PX: f32 = 10.0;
+/// Screen pixels a handle answers the pointer within (shared double-contrast target >= 14 px).
+const HIT_PX: f32 = crate::gizmo_style::HIT_RADIUS_PX;
 
 /// Pixel count beyond which the preview skips rendering (the handles and the sync stay live;
 /// a region past ~2.5 MP re-renders too slowly per drag frame, and the engine's committed
@@ -588,20 +587,36 @@ pub fn draw(painter: &egui::Painter, view: &GizmoView<'_>, st: &ScreentoneUi, gi
     let Some(bounds) = sheet_bounds(view, gizmo) else { return };
     let hs = handles(&st.spec, bounds, view.xf);
     let tokens = crate::theme::Tokens::get(painter.ctx());
-    let stroke = egui::Stroke::new(1.5, tokens.accent);
-    painter.line_segment([hs[0] - vec2(10.0, 0.0), hs[0] + vec2(10.0, 0.0)], stroke);
-    painter.line_segment([hs[0] - vec2(0.0, 10.0), hs[0] + vec2(0.0, 10.0)], stroke);
-    painter.circle_stroke(hs[0], 5.0, stroke);
+    let active_kind = gizmo.drag.as_ref().map(|d| d.kind);
+    let hover_kind = if active_kind.is_none() {
+        painter
+            .ctx()
+            .input(|i| i.pointer.hover_pos())
+            .and_then(|p| hit(&st.spec, bounds, view.xf, view.xf.to_doc(p)))
+    } else {
+        None
+    };
+    let state_for = |kind: Handle| {
+        crate::gizmo_style::HandleVisualState::from_flags(hover_kind == Some(kind), active_kind == Some(kind))
+    };
+
     if st.spec.pattern_type == photocraft_algo::PatternType::FocusLines && st.spec.focus_inner_radius > 0.5 {
         let r_screen = st.spec.focus_inner_radius * view.xf.zoom;
-        let guide = egui::Stroke::new(1.0, tokens.accent.linear_multiply(0.6));
-        painter.circle_stroke(hs[0], r_screen, guide);
+        painter.circle_stroke(hs[0], r_screen, egui::Stroke::new(3.2, egui::Color32::from_rgba_unmultiplied(255, 255, 255, 190)));
+        painter.circle_stroke(hs[0], r_screen, egui::Stroke::new(1.6, tokens.accent.linear_multiply(0.85)));
     }
-    painter.line_segment([hs[0], hs[1]], stroke);
-    painter.line_segment([hs[0], hs[2]], stroke);
-    for q in [hs[1], hs[2]] {
-        painter.circle_stroke(q, 4.0, stroke);
-    }
+
+    // Contrast guide rays + Origin crosshair.
+    let origin_col = egui::Color32::from_rgb(37, 99, 235);
+    let arm_x_col = egui::Color32::from_rgb(245, 158, 11);
+    crate::gizmo_style::draw_contrast_line(painter, hs[0] - vec2(12.0, 0.0), hs[0] + vec2(12.0, 0.0), 1.8, origin_col);
+    crate::gizmo_style::draw_contrast_line(painter, hs[0] - vec2(0.0, 12.0), hs[0] + vec2(0.0, 12.0), 1.8, origin_col);
+    crate::gizmo_style::draw_contrast_line(painter, hs[0], hs[1], 1.8, arm_x_col);
+    crate::gizmo_style::draw_contrast_line(painter, hs[0], hs[2], 1.8, tokens.accent);
+
+    crate::gizmo_style::draw_contrast_circle(painter, hs[0], crate::gizmo_style::ORIGIN_R_DEFAULT, origin_col, state_for(Handle::Origin));
+    crate::gizmo_style::draw_contrast_diamond(painter, hs[1], crate::gizmo_style::HANDLE_R_DEFAULT, arm_x_col, state_for(Handle::ArmX));
+    crate::gizmo_style::draw_contrast_circle(painter, hs[2], 7.8, tokens.accent, state_for(Handle::ArmY));
 }
 
 /// The cursor over the canvas while the gizmo lives: the hovered handle's stand-in, or the

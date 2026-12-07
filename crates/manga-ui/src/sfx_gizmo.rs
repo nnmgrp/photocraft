@@ -24,13 +24,18 @@ use photocraft_manga_core::sfx_render::{SfxFlowNeedleHandle, extract_sfx_flow_ha
 use photocraft_text::TextEngine;
 use serde_json::json;
 
+use crate::gizmo_style::{
+    self, HANDLE_R_DEFAULT, HIT_RADIUS_PX, HandleVisualState, ORIGIN_R_DEFAULT, draw_contrast_circle, draw_contrast_closed_loop,
+    draw_contrast_dashed_line, draw_contrast_diamond, draw_contrast_line, draw_contrast_polyline, draw_contrast_square, draw_contrast_triangle,
+    draw_hud_pill,
+};
 use crate::sfx_panel::{SfxGlyphTool, flow_nodes_visible};
 use crate::theme::Tokens;
 use crate::view::{CanvasToolEvent, CanvasViewXform};
 use crate::{BridgeDocId, OutCommand};
 
-const HANDLE_HIT_PX: f32 = 10.0;
-const ARC_HIT_PX: f32 = 9.0;
+const HANDLE_HIT_PX: f32 = HIT_RADIUS_PX;
+const ARC_HIT_PX: f32 = 12.0;
 const ROTATE_STEM_PX: f32 = 24.0;
 const MIN_LIQUIFY_STEP_PX: f64 = 12.0;
 /// A dragged quad may never collapse below this absolute area (px²).
@@ -376,9 +381,14 @@ fn halo_marker_scr(data: &SfxData, wc: [[f64; 2]; 4], xf: &CanvasViewXform) -> P
     mid + n * (data.line_effect.halo_width_px.max(0.0) * xf.zoom.max(0.05)).max(14.0)
 }
 
-fn hit_halo_ring(data: &SfxData, wc: [[f64; 2]; 4], xf: &CanvasViewXform, at_doc: [f64; 2]) -> bool {
+fn halo_ring_dist(data: &SfxData, wc: [[f64; 2]; 4], xf: &CanvasViewXform, at_doc: [f64; 2]) -> Option<f32> {
     let p = xf.to_screen(at_doc[0] as f32, at_doc[1] as f32);
-    halo_marker_scr(data, wc, xf).distance(p) <= HANDLE_HIT_PX
+    let d = halo_marker_scr(data, wc, xf).distance(p);
+    (d <= HANDLE_HIT_PX).then_some(d)
+}
+
+fn hit_halo_ring(data: &SfxData, wc: [[f64; 2]; 4], xf: &CanvasViewXform, at_doc: [f64; 2]) -> bool {
+    halo_ring_dist(data, wc, xf, at_doc).is_some()
 }
 
 fn expressive_style(data: &SfxData) -> bool {
@@ -405,12 +415,13 @@ fn style_handle_scr(wc: [[f64; 2]; 4], xf: &CanvasViewXform) -> Pos2 {
     mid + n * 20.0
 }
 
-fn hit_style_expressive(data: &SfxData, wc: [[f64; 2]; 4], xf: &CanvasViewXform, at_doc: [f64; 2]) -> bool {
+fn style_expressive_dist(data: &SfxData, wc: [[f64; 2]; 4], xf: &CanvasViewXform, at_doc: [f64; 2]) -> Option<f32> {
     if !expressive_style(data) {
-        return false;
+        return None;
     }
     let p = xf.to_screen(at_doc[0] as f32, at_doc[1] as f32);
-    style_handle_scr(wc, xf).distance(p) <= HANDLE_HIT_PX
+    let d = style_handle_scr(wc, xf).distance(p);
+    (d <= HANDLE_HIT_PX).then_some(d)
 }
 
 #[derive(Clone, Copy)]
@@ -639,7 +650,7 @@ fn point_in_quad(quad: [[f64; 2]; 4], p: [f64; 2]) -> bool {
 /// existing rotation drag logic in both `Resize` and `FreeTransform` modes.
 fn hit_corner_rotate_zone(world_corners: [[f64; 2]; 4], xf: &CanvasViewXform, p_scr: Pos2) -> bool {
     let lo = HANDLE_HIT_PX;
-    let hi = HANDLE_HIT_PX + 14.0;
+    let hi = HANDLE_HIT_PX + 18.0;
     world_corners.iter().any(|&wc| {
         let c = xf.to_screen(wc[0] as f32, wc[1] as f32);
         let d = c.distance(p_scr);
@@ -647,27 +658,50 @@ fn hit_corner_rotate_zone(world_corners: [[f64; 2]; 4], xf: &CanvasViewXform, p_
     })
 }
 
-fn hit_free_transform(data: &SfxData, rb: [f64; 4], world_corners: [[f64; 2]; 4], xf: &CanvasViewXform, at_doc: [f64; 2]) -> Option<FreeHandle> {
+#[derive(Clone, Copy)]
+enum FreeOrAccentHit {
+    Free(FreeHandle),
+    StyleExpressive,
+    HaloRing,
+}
+
+fn hit_free_or_accent(data: &SfxData, rb: [f64; 4], world_corners: [[f64; 2]; 4], xf: &CanvasViewXform, at_doc: [f64; 2]) -> Option<FreeOrAccentHit> {
     let p_scr = xf.to_screen(at_doc[0] as f32, at_doc[1] as f32);
+    let mut best: Option<(f32, FreeOrAccentHit)> = None;
     let stem_doc = rotate_stem_doc(&data.free_transform, rb, xf);
     let stem_scr = xf.to_screen(stem_doc[0] as f32, stem_doc[1] as f32);
-    if stem_scr.distance(p_scr) <= HANDLE_HIT_PX {
-        return Some(FreeHandle::Rotate);
+    let stem_d = stem_scr.distance(p_scr);
+    if stem_d <= HANDLE_HIT_PX {
+        best = Some((stem_d, FreeOrAccentHit::Free(FreeHandle::Rotate)));
     }
     for (pt, kind) in rest_box_points(rb) {
         let wp = apply_free_transform_point(&data.free_transform, rb, pt);
         let s = xf.to_screen(wp[0] as f32, wp[1] as f32);
-        if s.distance(p_scr) <= HANDLE_HIT_PX {
-            return Some(kind);
+        let d = s.distance(p_scr);
+        if d <= HANDLE_HIT_PX && best.is_none_or(|(bd, _)| d < bd) {
+            best = Some((d, FreeOrAccentHit::Free(kind)));
         }
     }
+    if let Some(d) = style_expressive_dist(data, world_corners, xf, at_doc)
+        && best.is_none_or(|(bd, _)| d <= bd)
+    {
+        best = Some((d, FreeOrAccentHit::StyleExpressive));
+    }
+    if let Some(d) = halo_ring_dist(data, world_corners, xf, at_doc)
+        && best.is_none_or(|(bd, _)| d <= bd)
+    {
+        best = Some((d, FreeOrAccentHit::HaloRing));
+    }
+    if let Some((_, kind)) = best {
+        return Some(kind);
+    }
     if hit_corner_rotate_zone(world_corners, xf, p_scr) {
-        return Some(FreeHandle::Rotate);
+        return Some(FreeOrAccentHit::Free(FreeHandle::Rotate));
     }
     if point_in_quad(world_corners, at_doc)
         || invert_free_transform_point(&data.free_transform, rb, at_doc).is_some_and(|rest_pt| point_in_rect(rb, rest_pt))
     {
-        return Some(FreeHandle::Body);
+        return Some(FreeOrAccentHit::Free(FreeHandle::Body));
     }
     None
 }
@@ -736,31 +770,31 @@ fn hit_glyph(geom: &PreparedSfx, selected: Option<usize>, tool: SfxGlyphTool, xf
         && let Some(g) = geom.glyphs.iter().find(|g| g.glyph_index == idx)
     {
         let gs = glyph_screen_gizmo(g.quad_doc, xf);
+        let mut best: Option<(f32, GlyphHandle)> = None;
+        let consider = |best: &mut Option<(f32, GlyphHandle)>, pt: Pos2, kind: GlyphHandle| {
+            let d = pt.distance(p_scr);
+            if d <= HANDLE_HIT_PX && best.is_none_or(|(bd, _)| d < bd) {
+                *best = Some((d, kind));
+            }
+        };
         // Rotate handle is always available across Move, Skew, and FT (4-Crn).
-        if gs.rot_pos.distance(p_scr) <= HANDLE_HIT_PX {
-            return Some(GlyphHandle::Rotate(idx));
-        }
+        consider(&mut best, gs.rot_pos, GlyphHandle::Rotate(idx));
         match tool {
             SfxGlyphTool::FreeTransform => {
                 for (ci, &cp) in gs.corners.iter().enumerate() {
-                    if cp.distance(p_scr) <= HANDLE_HIT_PX {
-                        return Some(GlyphHandle::Corner(idx, ci));
-                    }
+                    consider(&mut best, cp, GlyphHandle::Corner(idx, ci));
                 }
             }
             SfxGlyphTool::Skew => {
-                if gs.skew_x_pos.distance(p_scr) <= HANDLE_HIT_PX {
-                    return Some(GlyphHandle::SkewX(idx));
-                }
-                if gs.skew_y_pos.distance(p_scr) <= HANDLE_HIT_PX {
-                    return Some(GlyphHandle::SkewY(idx));
-                }
+                consider(&mut best, gs.skew_x_pos, GlyphHandle::SkewX(idx));
+                consider(&mut best, gs.skew_y_pos, GlyphHandle::SkewY(idx));
             }
             SfxGlyphTool::Move => {
-                if gs.scale_pos.distance(p_scr) <= HANDLE_HIT_PX {
-                    return Some(GlyphHandle::Scale(idx));
-                }
+                consider(&mut best, gs.scale_pos, GlyphHandle::Scale(idx));
             }
+        }
+        if let Some((_, handle)) = best {
+            return Some(handle);
         }
     }
     for g in geom.glyphs.iter().rev() {
@@ -1577,30 +1611,31 @@ pub fn pointer(gizmo: &mut SfxGizmoState, view: &SfxView<'_>, ev: CanvasToolEven
                 }
             }
 
+            let to_drag_mode = |hit: FreeOrAccentHit| match hit {
+                FreeOrAccentHit::Free(h) => DragMode::Free(h),
+                FreeOrAccentHit::StyleExpressive => {
+                    let scr = scr_quad(geom.world_corners, xf);
+                    let n = edge_outward_dir_scr(&scr, 1, 2);
+                    let start_scr = xf.to_screen(x as f32, y as f32);
+                    DragMode::StyleExpressive {
+                        start_value: expressive_value(&sfx),
+                        normal_scr: [n.x, n.y],
+                        start_scr: [start_scr.x, start_scr.y],
+                    }
+                }
+                FreeOrAccentHit::HaloRing => DragMode::HaloRing {
+                    start_halo: sfx.line_effect.halo_width_px,
+                    normal_doc: edge_outward_dir_doc(geom.world_corners, 3, 2),
+                },
+            };
+
             let mode = match sfx.warp_mode {
                 SfxWarpMode::Resize => {
-                    let hit = hit_free_transform(&sfx, rb, geom.world_corners, xf, [x, y]);
                     if let Some(endpoint) = hit_kake_axis(&sfx, geom.world_corners, xf, [x, y]) {
                         let g = kake_axis_geom(&sfx, geom.world_corners);
                         DragMode::KakeEdgeAxis { endpoint, center_doc: g.center_doc, dir_doc: g.dir_doc, half: g.half }
-                    } else if let Some(h) = hit.filter(|h| *h != FreeHandle::Body) {
-                        DragMode::Free(h)
-                    } else if hit_style_expressive(&sfx, geom.world_corners, xf, [x, y]) {
-                        let scr = scr_quad(geom.world_corners, xf);
-                        let n = edge_outward_dir_scr(&scr, 1, 2);
-                        let start_scr = xf.to_screen(x as f32, y as f32);
-                        DragMode::StyleExpressive {
-                            start_value: expressive_value(&sfx),
-                            normal_scr: [n.x, n.y],
-                            start_scr: [start_scr.x, start_scr.y],
-                        }
-                    } else if hit_halo_ring(&sfx, geom.world_corners, xf, [x, y]) {
-                        DragMode::HaloRing {
-                            start_halo: sfx.line_effect.halo_width_px,
-                            normal_doc: edge_outward_dir_doc(geom.world_corners, 3, 2),
-                        }
-                    } else if hit == Some(FreeHandle::Body) {
-                        DragMode::Free(FreeHandle::Body)
+                    } else if let Some(hit) = hit_free_or_accent(&sfx, rb, geom.world_corners, xf, [x, y]) {
+                        to_drag_mode(hit)
                     } else {
                         return out;
                     }
@@ -1623,56 +1658,29 @@ pub fn pointer(gizmo: &mut SfxGizmoState, view: &SfxView<'_>, ev: CanvasToolEven
                         let g = kake_axis_geom(&sfx, geom.world_corners);
                         DragMode::KakeEdgeAxis { endpoint, center_doc: g.center_doc, dir_doc: g.dir_doc, half: g.half }
                     } else {
-                        let hit = hit_free_transform(&sfx, rb, geom.world_corners, xf, [x, y]);
-                        if let Some(h) = hit.filter(|h| *h != FreeHandle::Body) {
-                            DragMode::Free(h)
-                        } else if hit_style_expressive(&sfx, geom.world_corners, xf, [x, y]) {
-                            let scr = scr_quad(geom.world_corners, xf);
-                            let n = edge_outward_dir_scr(&scr, 1, 2);
-                            let start_scr = xf.to_screen(x as f32, y as f32);
-                            DragMode::StyleExpressive {
-                                start_value: expressive_value(&sfx),
-                                normal_scr: [n.x, n.y],
-                                start_scr: [start_scr.x, start_scr.y],
+                        match hit_free_or_accent(&sfx, rb, geom.world_corners, xf, [x, y]) {
+                            Some(hit) if !matches!(hit, FreeOrAccentHit::Free(FreeHandle::Body)) => to_drag_mode(hit),
+                            body_or_none => {
+                                // Allow clicking directly on the Catmull-Rom curve to insert a point when not on a frame/accent handle.
+                                if let Some(seg_idx) = hit_spline_curve(&sfx, rb, xf, [x, y]) {
+                                    let cx = (rb[0] + rb[2]) * 0.5;
+                                    let cy = (rb[1] + rb[3]) * 0.5;
+                                    let local = apply_homography(&init_inv_h, [x, y]);
+                                    let insert_at = seg_idx + 1;
+                                    sfx.spline.points.insert(insert_at, [local[0] - cx, local[1] - cy]);
+                                    sfx.validate();
+                                    out.commands.push(OutCommand::new(
+                                        "sfx.update",
+                                        json!({ "layer": layer_id.0, "sfx": sfx, "coalesce": coalesce, "preview": true }),
+                                    ));
+                                    out.updated_sfx = Some(sfx.clone());
+                                    DragMode::SplinePoint { index: insert_at }
+                                } else if body_or_none.is_some() {
+                                    DragMode::Free(FreeHandle::Body)
+                                } else {
+                                    return out;
+                                }
                             }
-                        } else if hit_halo_ring(&sfx, geom.world_corners, xf, [x, y]) {
-                            DragMode::HaloRing {
-                                start_halo: sfx.line_effect.halo_width_px,
-                                normal_doc: edge_outward_dir_doc(geom.world_corners, 3, 2),
-                            }
-                        } else if hit == Some(FreeHandle::Body) {
-                            // Allow clicking directly on the Catmull-Rom curve to insert a point when not on a frame handle.
-                            if let Some(seg_idx) = hit_spline_curve(&sfx, rb, xf, [x, y]) {
-                                let cx = (rb[0] + rb[2]) * 0.5;
-                                let cy = (rb[1] + rb[3]) * 0.5;
-                                let local = apply_homography(&init_inv_h, [x, y]);
-                                let insert_at = seg_idx + 1;
-                                sfx.spline.points.insert(insert_at, [local[0] - cx, local[1] - cy]);
-                                sfx.validate();
-                                out.commands.push(OutCommand::new(
-                                    "sfx.update",
-                                    json!({ "layer": layer_id.0, "sfx": sfx, "coalesce": coalesce, "preview": true }),
-                                ));
-                                out.updated_sfx = Some(sfx.clone());
-                                DragMode::SplinePoint { index: insert_at }
-                            } else {
-                                DragMode::Free(FreeHandle::Body)
-                            }
-                        } else if let Some(seg_idx) = hit_spline_curve(&sfx, rb, xf, [x, y]) {
-                            let cx = (rb[0] + rb[2]) * 0.5;
-                            let cy = (rb[1] + rb[3]) * 0.5;
-                            let local = apply_homography(&init_inv_h, [x, y]);
-                            let insert_at = seg_idx + 1;
-                            sfx.spline.points.insert(insert_at, [local[0] - cx, local[1] - cy]);
-                            sfx.validate();
-                            out.commands.push(OutCommand::new(
-                                "sfx.update",
-                                json!({ "layer": layer_id.0, "sfx": sfx, "coalesce": coalesce, "preview": true }),
-                            ));
-                            out.updated_sfx = Some(sfx.clone());
-                            DragMode::SplinePoint { index: insert_at }
-                        } else {
-                            return out;
                         }
                     }
                 }
@@ -1951,33 +1959,26 @@ fn free_style_hover_cursor(data: &SfxData, rb: [f64; 4], world_corners: [[f64; 2
     if let Some(endpoint) = hit_kake_axis(data, world_corners, xf, at_doc) {
         return Some(if endpoint { CursorIcon::Alias } else { CursorIcon::ResizeHorizontal });
     }
-    let hit = hit_free_transform(data, rb, world_corners, xf, at_doc);
-    if let Some(h) = hit.filter(|h| *h != FreeHandle::Body) {
-        return Some(match h {
+    match hit_free_or_accent(data, rb, world_corners, xf, at_doc) {
+        Some(FreeOrAccentHit::StyleExpressive) => Some(CursorIcon::ResizeHorizontal),
+        Some(FreeOrAccentHit::HaloRing) => Some(CursorIcon::ResizeVertical),
+        Some(FreeOrAccentHit::Free(FreeHandle::Body)) => {
+            if allow_spline && hit_spline_curve(data, rb, xf, at_doc).is_some() {
+                Some(CursorIcon::Crosshair)
+            } else {
+                Some(CursorIcon::Move)
+            }
+        }
+        Some(FreeOrAccentHit::Free(h)) => Some(match h {
             FreeHandle::Body => CursorIcon::Move,
             FreeHandle::Rotate => CursorIcon::Alias,
             FreeHandle::Top | FreeHandle::Bottom => CursorIcon::ResizeVertical,
             FreeHandle::Left | FreeHandle::Right => CursorIcon::ResizeHorizontal,
             FreeHandle::Corner(0) | FreeHandle::Corner(2) => CursorIcon::ResizeNwSe,
             FreeHandle::Corner(_) => CursorIcon::ResizeNeSw,
-        });
+        }),
+        None => (allow_spline && hit_spline_curve(data, rb, xf, at_doc).is_some()).then_some(CursorIcon::Crosshair),
     }
-    if hit_style_expressive(data, world_corners, xf, at_doc) {
-        return Some(CursorIcon::ResizeHorizontal);
-    }
-    if hit_halo_ring(data, world_corners, xf, at_doc) {
-        return Some(CursorIcon::ResizeVertical);
-    }
-    if let Some(h) = hit {
-        if allow_spline && h == FreeHandle::Body && hit_spline_curve(data, rb, xf, at_doc).is_some() {
-            return Some(CursorIcon::Crosshair);
-        }
-        return Some(CursorIcon::Move);
-    }
-    if allow_spline && hit_spline_curve(data, rb, xf, at_doc).is_some() {
-        return Some(CursorIcon::Crosshair);
-    }
-    None
 }
 
 /// Returns hover cursor feedback over SFX handles, arc points, shadow knob, or brush circle.
@@ -2070,67 +2071,104 @@ pub fn draw(painter: &egui::Painter, gizmo: &SfxGizmoState, view: &SfxView<'_>) 
     let xf = &view.view_xform;
     let hover_scr = painter.ctx().input(|i| i.pointer.hover_pos());
 
+    let drag_mode = gizmo.drag.as_ref().map(|d| &d.mode);
+
     match sfx.warp_mode {
         SfxWarpMode::Resize | SfxWarpMode::FreeTransform => {
-            draw_free_style_gizmo(painter, &sfx, rb, geom.world_corners, xf, accent);
+            draw_free_style_gizmo(painter, &sfx, rb, geom.world_corners, xf, accent, hover_scr, drag_mode);
             let flow_handles = gizmo.ensure_flow_handles(&sfx, dpi, &geom);
-            draw_flow_needle_handles(painter, &flow_handles, xf, hover_scr);
-            draw_halo_ring(painter, &sfx, geom.world_corners, xf, accent);
+            let active_flow = match drag_mode {
+                Some(DragMode::FlowNeedle { handle, .. }) => Some((handle.glyph_index, handle.uv)),
+                _ => None,
+            };
+            draw_flow_needle_handles(painter, &flow_handles, xf, hover_scr, active_flow);
+            draw_halo_ring(painter, &sfx, geom.world_corners, xf, accent, hover_scr, matches!(drag_mode, Some(DragMode::HaloRing { .. })));
             if expressive_style(&sfx) {
-                draw_style_expressive(painter, geom.world_corners, xf);
+                draw_style_expressive(painter, geom.world_corners, xf, hover_scr, matches!(drag_mode, Some(DragMode::StyleExpressive { .. })));
             }
             if kake_edge_active(&sfx) {
-                draw_kake_axis(painter, &sfx, geom.world_corners, xf);
+                let kake_active = match drag_mode {
+                    Some(DragMode::KakeEdgeAxis { endpoint, .. }) => Some(*endpoint),
+                    _ => None,
+                };
+                draw_kake_axis(painter, &sfx, geom.world_corners, xf, hover_scr, kake_active);
             }
         }
         SfxWarpMode::PerGlyph => {
-            let fill_handle = Color32::WHITE;
             let tool = gizmo.current_glyph_tool();
             for g in &geom.glyphs {
                 let is_sel = gizmo.selected_glyph == Some(g.glyph_index);
                 let gs = glyph_screen_gizmo(g.quad_doc, xf);
-                let col = if is_sel { COLOR_AMBER } else { COLOR_AMBER.gamma_multiply(0.45) };
-                let st = Stroke::new(if is_sel { 1.8 } else { 1.0 }, col);
-                for i in 0..4 {
-                    painter.line_segment([gs.corners[i], gs.corners[(i + 1) % 4]], st);
-                }
                 if is_sel {
-                    // Always draw rotation stem handle across Move / Skew / FT (4-Crn).
-                    painter.line_segment([gs.top_mid, gs.rot_pos], st);
-                    painter.circle_filled(gs.rot_pos, 4.5, fill_handle);
-                    painter.circle_stroke(gs.rot_pos, 4.5, st);
+                    draw_contrast_closed_loop(painter, &gs.corners, 1.8, COLOR_AMBER);
+                    draw_contrast_line(painter, gs.top_mid, gs.rot_pos, 1.8, COLOR_AMBER);
+                    let active_gh = match drag_mode {
+                        Some(DragMode::Glyph { handle, .. }) => Some(*handle),
+                        _ => None,
+                    };
+                    let gh_state = |pt: Pos2, kind: GlyphHandle| {
+                        let hov = hover_scr.is_some_and(|p| p.distance(pt) <= HANDLE_HIT_PX);
+                        let act = active_gh == Some(kind);
+                        HandleVisualState::from_flags(hov, act)
+                    };
+                    draw_contrast_circle(painter, gs.rot_pos, HANDLE_R_DEFAULT, COLOR_AMBER, gh_state(gs.rot_pos, GlyphHandle::Rotate(g.glyph_index)));
 
                     match tool {
                         SfxGlyphTool::FreeTransform => {
-                            for &cp in &gs.corners {
-                                let cr = Rect::from_center_size(cp, vec2(7.5, 7.5));
-                                painter.rect_filled(cr, 1.0, COLOR_AMBER);
-                                painter.rect_stroke(cr, 1.0, Stroke::new(1.2, Color32::WHITE), egui::StrokeKind::Outside);
+                            for (ci, &cp) in gs.corners.iter().enumerate() {
+                                draw_contrast_square(painter, cp, 7.8, COLOR_AMBER, gh_state(cp, GlyphHandle::Corner(g.glyph_index, ci)));
                             }
                         }
                         SfxGlyphTool::Skew => {
-                            for &dp in &[gs.skew_x_pos, gs.skew_y_pos] {
-                                let pts = vec![dp + vec2(0.0, -5.5), dp + vec2(5.5, 0.0), dp + vec2(0.0, 5.5), dp + vec2(-5.5, 0.0)];
-                                painter.add(egui::Shape::convex_polygon(pts, COLOR_AMBER, Stroke::new(1.2, Color32::WHITE)));
-                            }
+                            draw_contrast_diamond(
+                                painter,
+                                gs.skew_x_pos,
+                                HANDLE_R_DEFAULT,
+                                COLOR_AMBER,
+                                gh_state(gs.skew_x_pos, GlyphHandle::SkewX(g.glyph_index)),
+                            );
+                            draw_contrast_diamond(
+                                painter,
+                                gs.skew_y_pos,
+                                HANDLE_R_DEFAULT,
+                                COLOR_AMBER,
+                                gh_state(gs.skew_y_pos, GlyphHandle::SkewY(g.glyph_index)),
+                            );
                         }
                         SfxGlyphTool::Move => {
-                            let sr = Rect::from_center_size(gs.scale_pos, vec2(7.0, 7.0));
-                            painter.rect_filled(sr, 1.0, fill_handle);
-                            painter.rect_stroke(sr, 1.0, st, egui::StrokeKind::Outside);
+                            draw_contrast_square(
+                                painter,
+                                gs.scale_pos,
+                                7.8,
+                                COLOR_CYAN,
+                                gh_state(gs.scale_pos, GlyphHandle::Scale(g.glyph_index)),
+                            );
                         }
+                    }
+                } else {
+                    let st = Stroke::new(1.0, COLOR_AMBER.gamma_multiply(0.45));
+                    for i in 0..4 {
+                        painter.line_segment([gs.corners[i], gs.corners[(i + 1) % 4]], st);
                     }
                 }
             }
             if sfx.vector_shadow.enabled {
-                draw_vector_shadow_ray(painter, &sfx, rb, xf);
+                draw_vector_shadow_ray(painter, &sfx, rb, xf, hover_scr, matches!(drag_mode, Some(DragMode::VectorShadow)));
             }
             let flow_handles = gizmo.ensure_flow_handles(&sfx, dpi, &geom);
-            draw_flow_needle_handles(painter, &flow_handles, xf, hover_scr);
-            draw_halo_ring(painter, &sfx, geom.world_corners, xf, accent);
+            let active_flow = match drag_mode {
+                Some(DragMode::FlowNeedle { handle, .. }) => Some((handle.glyph_index, handle.uv)),
+                _ => None,
+            };
+            draw_flow_needle_handles(painter, &flow_handles, xf, hover_scr, active_flow);
+            draw_halo_ring(painter, &sfx, geom.world_corners, xf, accent, hover_scr, matches!(drag_mode, Some(DragMode::HaloRing { .. })));
         }
         SfxWarpMode::MeshLattice => {
-            draw_mesh_lattice(painter, &sfx, rb, xf, &gizmo.selected_nodes, accent);
+            let active_node = match drag_mode {
+                Some(DragMode::MeshNode { row, col, .. }) => Some((*row, *col)),
+                _ => None,
+            };
+            draw_mesh_lattice(painter, &sfx, rb, xf, &gizmo.selected_nodes, accent, hover_scr, active_node);
             if let Some(ActiveDrag { mode: DragMode::MeshMarquee { start_doc, cur_doc, .. }, .. }) = &gizmo.drag {
                 let r = Rect::from_two_pos(xf.to_screen(start_doc[0] as f32, start_doc[1] as f32), xf.to_screen(cur_doc[0] as f32, cur_doc[1] as f32));
                 painter.rect_filled(r, 0.0, accent.gamma_multiply(0.14));
@@ -2180,38 +2218,59 @@ pub fn draw(painter: &egui::Painter, gizmo: &SfxGizmoState, view: &SfxView<'_>) 
 
 /// Shared `Resize` / `FreeTransform` frame: bounding box, 4 corner handles,
 /// 4 edge midpoints, rotation stem, optional arc spline and shadow ray.
-fn draw_free_style_gizmo(painter: &egui::Painter, data: &SfxData, rb: [f64; 4], world_corners: [[f64; 2]; 4], xf: &CanvasViewXform, accent: Color32) {
-    let line_stroke = Stroke::new(1.5, accent);
-    let fill_handle = Color32::WHITE;
+#[allow(clippy::too_many_arguments)]
+fn draw_free_style_gizmo(
+    painter: &egui::Painter,
+    data: &SfxData,
+    rb: [f64; 4],
+    world_corners: [[f64; 2]; 4],
+    xf: &CanvasViewXform,
+    accent: Color32,
+    hover_scr: Option<Pos2>,
+    drag_mode: Option<&DragMode>,
+) {
     let scr: [Pos2; 4] = std::array::from_fn(|i| xf.to_screen(world_corners[i][0] as f32, world_corners[i][1] as f32));
-    for i in 0..4 {
-        painter.line_segment([scr[i], scr[(i + 1) % 4]], line_stroke);
-    }
+    draw_contrast_closed_loop(painter, &scr, 1.6, accent);
     let top_mid = apply_free_transform_point(&data.free_transform, rb, [(rb[0] + rb[2]) * 0.5, rb[1]]);
     let top_mid_scr = xf.to_screen(top_mid[0] as f32, top_mid[1] as f32);
     let stem_doc = rotate_stem_doc(&data.free_transform, rb, xf);
     let stem_scr = xf.to_screen(stem_doc[0] as f32, stem_doc[1] as f32);
-    painter.line_segment([top_mid_scr, stem_scr], line_stroke);
-    painter.circle_filled(stem_scr, 4.8, fill_handle);
-    painter.circle_stroke(stem_scr, 4.8, line_stroke);
+    draw_contrast_line(painter, top_mid_scr, stem_scr, 1.6, accent);
+
+    let active_free = match drag_mode {
+        Some(DragMode::Free(h)) => Some(*h),
+        _ => None,
+    };
+    let stem_hov = hover_scr.is_some_and(|p| p.distance(stem_scr) <= HANDLE_HIT_PX);
+    draw_contrast_circle(
+        painter,
+        stem_scr,
+        HANDLE_R_DEFAULT,
+        COLOR_AMBER,
+        HandleVisualState::from_flags(stem_hov, active_free == Some(FreeHandle::Rotate)),
+    );
 
     for (pt, kind) in rest_box_points(rb) {
         let wp = apply_free_transform_point(&data.free_transform, rb, pt);
         let sp = xf.to_screen(wp[0] as f32, wp[1] as f32);
-        let sz = if matches!(kind, FreeHandle::Corner(_)) { 8.0 } else { 6.0 };
-        let r = Rect::from_center_size(sp, vec2(sz, sz));
-        painter.rect_filled(r, 1.5, fill_handle);
-        painter.rect_stroke(r, 1.5, line_stroke, egui::StrokeKind::Outside);
+        let base_r = if matches!(kind, FreeHandle::Corner(_)) { 8.0 } else { 7.5 };
+        let hov = hover_scr.is_some_and(|p| p.distance(sp) <= HANDLE_HIT_PX);
+        let fill = if matches!(kind, FreeHandle::Corner(_)) { COLOR_CYAN } else { accent };
+        draw_contrast_square(painter, sp, base_r, fill, HandleVisualState::from_flags(hov, active_free == Some(kind)));
     }
     if data.spline.show_arc && !data.spline.points.is_empty() {
-        draw_spline_arc(painter, data, rb, xf);
+        let active_pt = match drag_mode {
+            Some(DragMode::SplinePoint { index }) => Some(*index),
+            _ => None,
+        };
+        draw_spline_arc(painter, data, rb, xf, hover_scr, active_pt);
     }
     if data.vector_shadow.enabled {
-        draw_vector_shadow_ray(painter, data, rb, xf);
+        draw_vector_shadow_ray(painter, data, rb, xf, hover_scr, matches!(drag_mode, Some(DragMode::VectorShadow)));
     }
 }
 
-fn draw_spline_arc(painter: &egui::Painter, data: &SfxData, rb: [f64; 4], xf: &CanvasViewXform) {
+fn draw_spline_arc(painter: &egui::Painter, data: &SfxData, rb: [f64; 4], xf: &CanvasViewXform, hover_scr: Option<Pos2>, active_idx: Option<usize>) {
     let n = data.spline.points.len();
     if n >= 2 {
         let steps = ((n - 1) * 14).clamp(20, 140);
@@ -2222,29 +2281,36 @@ fn draw_spline_arc(painter: &egui::Painter, data: &SfxData, rb: [f64; 4], xf: &C
             let dp = spline_control_doc_pos(data, rb, [sp.lx, sp.ly]);
             pts.push(xf.to_screen(dp[0] as f32, dp[1] as f32));
         }
-        painter.add(egui::Shape::line(pts, Stroke::new(1.6, COLOR_CYAN.gamma_multiply(0.85))));
+        draw_contrast_polyline(painter, &pts, 1.8, COLOR_CYAN);
     }
-    for &lp in &data.spline.points {
+    for (idx, &lp) in data.spline.points.iter().enumerate() {
         let dp = spline_control_doc_pos(data, rb, lp);
         let sp = xf.to_screen(dp[0] as f32, dp[1] as f32);
-        painter.circle_filled(sp, 4.8, COLOR_CYAN);
-        painter.circle_stroke(sp, 4.8, Stroke::new(1.4, Color32::from_rgb(12, 74, 110)));
+        let hov = hover_scr.is_some_and(|p| p.distance(sp) <= HANDLE_HIT_PX);
+        draw_contrast_circle(painter, sp, 7.8, COLOR_CYAN, HandleVisualState::from_flags(hov, active_idx == Some(idx)));
     }
 }
 
-fn draw_vector_shadow_ray(painter: &egui::Painter, data: &SfxData, rb: [f64; 4], xf: &CanvasViewXform) {
+fn draw_vector_shadow_ray(painter: &egui::Painter, data: &SfxData, rb: [f64; 4], xf: &CanvasViewXform, hover_scr: Option<Pos2>, active: bool) {
     let (center, knob) = shadow_center_and_knob_doc(data, rb);
     let c_scr = xf.to_screen(center[0] as f32, center[1] as f32);
     let k_scr = xf.to_screen(knob[0] as f32, knob[1] as f32);
-    painter.line_segment([c_scr, k_scr], Stroke::new(1.6, COLOR_SUN));
-    painter.circle_filled(c_scr, 3.0, COLOR_SUN);
-    painter.circle_filled(k_scr, 6.0, COLOR_SUN);
-    painter.circle_stroke(k_scr, 6.0, Stroke::new(1.4, Color32::from_rgb(120, 53, 15)));
+    draw_contrast_line(painter, c_scr, k_scr, 1.8, COLOR_SUN);
+    painter.circle_filled(c_scr, 4.0, Color32::WHITE);
+    painter.circle_filled(c_scr, 2.5, COLOR_SUN);
+    let hov = hover_scr.is_some_and(|p| p.distance(k_scr) <= HANDLE_HIT_PX + 2.0);
+    draw_contrast_circle(painter, k_scr, HANDLE_R_DEFAULT, COLOR_SUN, HandleVisualState::from_flags(hov, active));
 }
 
 /// Draws per-endpoint draggable SAI needle handles (`Клик`: вкл/выкл, `Тяни`: угол/длина, `Alt+клик`: сброс).
-/// Filled amber knobs = needle ON (placed near the live tip); hollow rings = needle OFF; cyan halo = manual override.
-fn draw_flow_needle_handles(painter: &egui::Painter, handles: &[SfxFlowNeedleHandle], xf: &CanvasViewXform, hover_scr: Option<Pos2>) {
+/// Filled amber/cyan contrast knobs = needle ON; dark slate contrast knobs = needle OFF.
+fn draw_flow_needle_handles(
+    painter: &egui::Painter,
+    handles: &[SfxFlowNeedleHandle],
+    xf: &CanvasViewXform,
+    hover_scr: Option<Pos2>,
+    active_needle: Option<(u16, [f32; 2])>,
+) {
     if handles.is_empty() {
         return;
     }
@@ -2264,68 +2330,42 @@ fn draw_flow_needle_handles(painter: &egui::Painter, handles: &[SfxFlowNeedleHan
     for (idx, h) in handles.iter().enumerate() {
         let (end_scr, knob_scr, dir_scr) = flow_handle_screen(h, xf);
         let is_hovered = hovered_idx == Some(idx);
+        let is_active = active_needle.is_some_and(|(gi, uv)| gi == h.glyph_index && (uv[0] - h.uv[0]).abs() < 1e-4 && (uv[1] - h.uv[1]).abs() < 1e-4);
+        let state = HandleVisualState::from_flags(is_hovered, is_active);
 
         if h.enabled {
-            let ray_col = if is_hovered {
+            let ray_col = if is_hovered || is_active {
                 COLOR_SUN
             } else if h.overridden {
-                COLOR_CYAN.gamma_multiply(0.9)
+                COLOR_CYAN
             } else {
-                COLOR_AMBER.gamma_multiply(0.8)
+                COLOR_AMBER
             };
-            painter.line_segment([end_scr, knob_scr], Stroke::new(if is_hovered { 2.0 } else { 1.4 }, ray_col));
-            painter.circle_filled(end_scr, 2.2, ray_col);
-            let r = if is_hovered { 5.8 } else { 4.6 };
-            painter.circle_filled(knob_scr, r, if h.overridden { COLOR_CYAN } else { COLOR_AMBER });
-            painter.circle_stroke(knob_scr, r, Stroke::new(1.3, Color32::WHITE));
-            if is_hovered {
-                painter.circle_stroke(knob_scr, 8.2, Stroke::new(1.4, Color32::WHITE.gamma_multiply(0.9)));
+            draw_contrast_line(painter, end_scr, knob_scr, if is_hovered { 2.0 } else { 1.6 }, ray_col);
+            let fill = if h.overridden { COLOR_CYAN } else { COLOR_AMBER };
+            draw_contrast_circle(painter, knob_scr, 7.8, fill, state);
+            if is_hovered || is_active {
                 let label = format!("{:+.0}° · {:.1}x", h.angle_offset_deg, h.length_scale);
-                let pill_pos = knob_scr + dir_scr * 14.0 + vec2(0.0, -10.0);
-                let font = egui::FontId::proportional(10.5);
-                let galley = painter.layout_no_wrap(label, font, Color32::WHITE);
-                let bg = Rect::from_center_size(pill_pos, galley.size() + vec2(8.0, 4.0));
-                painter.rect_filled(bg, 3.0, Color32::from_rgba_unmultiplied(15, 23, 42, 225));
-                painter.rect_stroke(bg, 3.0, Stroke::new(1.0, ray_col), egui::StrokeKind::Inside);
-                painter.galley(bg.min + vec2(4.0, 2.0), galley, Color32::WHITE);
+                let pill_pos = knob_scr + dir_scr * 18.0 + vec2(0.0, -12.0);
+                draw_hud_pill(painter, pill_pos, &label, ray_col);
             }
         } else {
-            let stem_col = Color32::from_rgba_unmultiplied(148, 163, 184, if is_hovered { 210 } else { 110 });
-            painter.line_segment([end_scr, knob_scr], Stroke::new(1.1, stem_col));
-            let fill = Color32::from_rgba_unmultiplied(15, 23, 42, if is_hovered { 210 } else { 150 });
-            let rim = if h.overridden {
+            let stem_col = Color32::from_rgb(148, 163, 184);
+            draw_contrast_line(painter, end_scr, knob_scr, 1.6, stem_col);
+            let fill = if h.overridden {
                 Color32::from_rgb(251, 113, 133)
             } else if is_hovered {
                 COLOR_AMBER
             } else {
-                Color32::from_rgba_unmultiplied(148, 163, 184, 210)
+                Color32::from_rgb(71, 85, 105)
             };
-            painter.circle_filled(knob_scr, if is_hovered { 5.0 } else { 3.9 }, fill);
-            painter.circle_stroke(knob_scr, if is_hovered { 5.0 } else { 3.9 }, Stroke::new(1.3, rim));
-            if is_hovered {
-                painter.circle_stroke(knob_scr, 7.8, Stroke::new(1.4, Color32::WHITE.gamma_multiply(0.9)));
-            }
+            draw_contrast_circle(painter, knob_scr, 7.5, fill, state);
         }
     }
 }
 
-fn draw_dashed_segment(painter: &egui::Painter, a: Pos2, b: Pos2, stroke: Stroke) {
-    let d = b - a;
-    let len = d.length();
-    if len < 1.0 {
-        return;
-    }
-    let dir = d / len;
-    let mut s = 0.0;
-    while s < len {
-        let e = (s + 6.0).min(len);
-        painter.line_segment([a + dir * s, a + dir * e], stroke);
-        s += 10.0;
-    }
-}
-
 /// Dashed halo contour expanded outward by `halo_width_px` plus the `[◈]` bottom marker.
-fn draw_halo_ring(painter: &egui::Painter, data: &SfxData, wc: [[f64; 2]; 4], xf: &CanvasViewXform, accent: Color32) {
+fn draw_halo_ring(painter: &egui::Painter, data: &SfxData, wc: [[f64; 2]; 4], xf: &CanvasViewXform, accent: Color32, hover_scr: Option<Pos2>, active: bool) {
     let center = quad_center_doc(wc);
     let halo = f64::from(data.line_effect.halo_width_px.max(0.0));
     let expanded: [[f64; 2]; 4] = std::array::from_fn(|i| {
@@ -2335,66 +2375,83 @@ fn draw_halo_ring(painter: &egui::Painter, data: &SfxData, wc: [[f64; 2]; 4], xf
         [wc[i][0] + dx / len * halo, wc[i][1] + dy / len * halo]
     });
     let scr = scr_quad(expanded, xf);
-    let stroke = Stroke::new(1.2, accent.gamma_multiply(0.75));
+    let col = accent.gamma_multiply(0.85);
     for i in 0..4 {
-        draw_dashed_segment(painter, scr[i], scr[(i + 1) % 4], stroke);
+        draw_contrast_dashed_line(painter, scr[i], scr[(i + 1) % 4], 1.6, col);
     }
     let m = halo_marker_scr(data, wc, xf);
-    let d = 6.0;
-    let pts = vec![m + vec2(0.0, -d), m + vec2(d, 0.0), m + vec2(0.0, d), m + vec2(-d, 0.0)];
-    painter.add(egui::Shape::convex_polygon(pts, Color32::WHITE, Stroke::new(1.3, COLOR_CYAN)));
-    let galley = painter.layout_no_wrap("◈".to_owned(), egui::FontId::proportional(8.5), COLOR_CYAN);
-    painter.galley(m - galley.size() * 0.5, galley, COLOR_CYAN);
+    let hov = hover_scr.is_some_and(|p| p.distance(m) <= HANDLE_HIT_PX);
+    draw_contrast_diamond(painter, m, ORIGIN_R_DEFAULT, COLOR_CYAN, HandleVisualState::from_flags(hov, active));
+    let galley = painter.layout_no_wrap("◈".to_owned(), egui::FontId::proportional(9.5), Color32::from_rgb(15, 23, 42));
+    painter.galley(m - galley.size() * 0.5, galley, Color32::from_rgb(15, 23, 42));
 }
 
 /// Amber `[▶]` triangle just outside the right frame edge.
-fn draw_style_expressive(painter: &egui::Painter, wc: [[f64; 2]; 4], xf: &CanvasViewXform) {
+fn draw_style_expressive(painter: &egui::Painter, wc: [[f64; 2]; 4], xf: &CanvasViewXform, hover_scr: Option<Pos2>, active: bool) {
     let scr = scr_quad(wc, xf);
     let n = edge_outward_dir_scr(&scr, 1, 2);
     let p = style_handle_scr(wc, xf);
-    let t = vec2(-n.y, n.x);
-    let pts = vec![p + n * 7.0, p - n * 4.0 + t * 6.0, p - n * 4.0 - t * 6.0];
-    painter.add(egui::Shape::convex_polygon(pts, COLOR_AMBER, Stroke::new(1.2, Color32::WHITE)));
-    let galley = painter.layout_no_wrap("▶".to_owned(), egui::FontId::proportional(8.5), Color32::WHITE);
+    let hov = hover_scr.is_some_and(|hp| hp.distance(p) <= HANDLE_HIT_PX);
+    draw_contrast_triangle(painter, p, n, ORIGIN_R_DEFAULT, COLOR_AMBER, HandleVisualState::from_flags(hov, active));
+    let galley = painter.layout_no_wrap("▶".to_owned(), egui::FontId::proportional(9.0), Color32::WHITE);
     painter.galley(p - galley.size() * 0.5, galley, Color32::WHITE);
 }
 
 /// `KakeEdge` gradient axis: angle arrow beyond `+dir` and an ink-balance knob on the axis.
-fn draw_kake_axis(painter: &egui::Painter, data: &SfxData, wc: [[f64; 2]; 4], xf: &CanvasViewXform) {
+fn draw_kake_axis(
+    painter: &egui::Painter,
+    data: &SfxData,
+    wc: [[f64; 2]; 4],
+    xf: &CanvasViewXform,
+    hover_scr: Option<Pos2>,
+    active_endpoint: Option<bool>,
+) {
     let g = kake_axis_geom(data, wc);
     let (s, e, arrow) = kake_axis_screen(&g, xf);
     let d = e - s;
     let len = d.length();
     let dir = if len > 1e-4 { d / len } else { vec2(1.0, 0.0) };
-    let line = Stroke::new(1.6, COLOR_CYAN);
-    painter.line_segment([s, e], line);
-    painter.circle_stroke(s, 3.0, Stroke::new(1.2, COLOR_CYAN));
-    let t = vec2(-dir.y, dir.x);
-    painter.add(egui::Shape::convex_polygon(
-        vec![arrow, arrow - dir * 9.0 + t * 4.5, arrow - dir * 9.0 - t * 4.5],
+    draw_contrast_line(painter, s, arrow, 1.8, COLOR_CYAN);
+    let arrow_hov = hover_scr.is_some_and(|p| p.distance(arrow) <= HANDLE_HIT_PX);
+    draw_contrast_triangle(
+        painter,
+        arrow,
+        dir,
+        HANDLE_R_DEFAULT,
         COLOR_CYAN,
-        Stroke::new(1.0, Color32::WHITE),
-    ));
+        HandleVisualState::from_flags(arrow_hov, active_endpoint == Some(true)),
+    );
     let knob = kake_balance_knob_scr(data, wc, xf);
-    painter.circle_filled(knob, 5.0, Color32::WHITE);
-    painter.circle_stroke(knob, 5.0, Stroke::new(1.5, COLOR_AMBER));
+    let knob_hov = hover_scr.is_some_and(|p| p.distance(knob) <= HANDLE_HIT_PX);
+    draw_contrast_circle(
+        painter,
+        knob,
+        HANDLE_R_DEFAULT,
+        COLOR_AMBER,
+        HandleVisualState::from_flags(knob_hov, active_endpoint == Some(false)),
+    );
 }
 
 fn draw_drag_badge(painter: &egui::Painter, label: String) {
     let Some(pos) = painter.ctx().input(|i| i.pointer.hover_pos()) else { return };
-    let galley = painter.layout_no_wrap(label, egui::FontId::proportional(10.5), Color32::WHITE);
-    let bg = Rect::from_center_size(pos + vec2(0.0, -18.0), galley.size() + vec2(10.0, 6.0));
-    painter.rect_filled(bg, 3.0, Color32::from_rgba_unmultiplied(15, 23, 42, 230));
-    painter.rect_stroke(bg, 3.0, Stroke::new(1.0, COLOR_CYAN), egui::StrokeKind::Inside);
-    painter.galley(bg.min + vec2(5.0, 3.0), galley, Color32::WHITE);
+    draw_hud_pill(painter, pos + vec2(0.0, -22.0), &label, COLOR_CYAN);
 }
 
-fn draw_mesh_lattice(painter: &egui::Painter, data: &SfxData, rb: [f64; 4], xf: &CanvasViewXform, selected: &[(usize, usize)], accent: Color32) {
+#[allow(clippy::too_many_arguments)]
+fn draw_mesh_lattice(
+    painter: &egui::Painter,
+    data: &SfxData,
+    rb: [f64; 4],
+    xf: &CanvasViewXform,
+    selected: &[(usize, usize)],
+    accent: Color32,
+    hover_scr: Option<Pos2>,
+    active_node: Option<(usize, usize)>,
+) {
     let rows = usize::from(data.mesh.rows.max(2));
     let cols = usize::from(data.mesh.cols.max(2));
     let w = (rb[2] - rb[0]).max(1.0);
     let h = (rb[3] - rb[1]).max(1.0);
-    let line_stroke = Stroke::new(1.2, accent.gamma_multiply(0.8));
     let segs = 8usize;
 
     let sample_uv = |u: f64, v: f64| -> Pos2 {
@@ -2409,13 +2466,12 @@ fn draw_mesh_lattice(painter: &egui::Painter, data: &SfxData, rb: [f64; 4], xf: 
         for c in 0..(cols - 1) {
             let u0 = c as f64 / (cols - 1) as f64;
             let u1 = (c + 1) as f64 / (cols - 1) as f64;
-            let mut prev = sample_uv(u0, v);
-            for s in 1..=segs {
+            let mut pts = Vec::with_capacity(segs + 1);
+            for s in 0..=segs {
                 let u = u0 + (u1 - u0) * (s as f64 / segs as f64);
-                let next = sample_uv(u, v);
-                painter.line_segment([prev, next], line_stroke);
-                prev = next;
+                pts.push(sample_uv(u, v));
             }
+            draw_contrast_polyline(painter, &pts, 1.6, accent.gamma_multiply(0.9));
         }
     }
     for c in 0..cols {
@@ -2423,13 +2479,12 @@ fn draw_mesh_lattice(painter: &egui::Painter, data: &SfxData, rb: [f64; 4], xf: 
         for r in 0..(rows - 1) {
             let v0 = r as f64 / (rows - 1) as f64;
             let v1 = (r + 1) as f64 / (rows - 1) as f64;
-            let mut prev = sample_uv(u, v0);
-            for s in 1..=segs {
+            let mut pts = Vec::with_capacity(segs + 1);
+            for s in 0..=segs {
                 let v = v0 + (v1 - v0) * (s as f64 / segs as f64);
-                let next = sample_uv(u, v);
-                painter.line_segment([prev, next], line_stroke);
-                prev = next;
+                pts.push(sample_uv(u, v));
             }
+            draw_contrast_polyline(painter, &pts, 1.6, accent.gamma_multiply(0.9));
         }
     }
 
@@ -2438,10 +2493,10 @@ fn draw_mesh_lattice(painter: &egui::Painter, data: &SfxData, rb: [f64; 4], xf: 
             let Some(p) = mesh_node_doc_pos(data, rb, r, c) else { continue };
             let sp = xf.to_screen(p[0] as f32, p[1] as f32);
             let is_sel = selected.contains(&(r, c));
-            let fill = if is_sel { accent } else { Color32::WHITE };
-            let radius = if is_sel { 4.8 } else { 3.8 };
-            painter.circle_filled(sp, radius, fill);
-            painter.circle_stroke(sp, radius, Stroke::new(1.3, accent));
+            let hov = hover_scr.is_some_and(|hp| hp.distance(sp) <= HANDLE_HIT_PX);
+            let act = active_node == Some((r, c));
+            let fill = if is_sel { COLOR_AMBER } else { COLOR_CYAN };
+            draw_contrast_circle(painter, sp, gizmo_style::DENSITY_R_DEFAULT, fill, HandleVisualState::from_flags(hov, act));
         }
     }
 }

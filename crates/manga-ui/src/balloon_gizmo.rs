@@ -184,10 +184,17 @@ fn body_resize_screen_positions(xf: &CanvasViewXform, balloon: &LiveBalloon, sho
     })
 }
 
-/// What the pointer hits on the gizmo of `balloon`.
+/// What the pointer hits on the gizmo of `balloon` (nearest handle within `>= 14.5 px` wins).
 pub fn hit_test_balloon_gizmo(xf: &CanvasViewXform, balloon: &LiveBalloon, cursor_scr: Pos2, show_vertex_handles: bool) -> Option<GizmoHit> {
-    let hit_r = 8.5_f32;
+    let hit_r = crate::gizmo_style::HIT_RADIUS_PX;
     let bid = balloon.id;
+    let mut best: Option<(f32, GizmoHit)> = None;
+    let consider = |best: &mut Option<(f32, GizmoHit)>, pt: Pos2, limit: f32, hit: GizmoHit| {
+        let d = cursor_scr.distance(pt);
+        if d <= limit && best.is_none_or(|(bd, _)| d < bd) {
+            *best = Some((d, hit));
+        }
+    };
 
     for tail in &balloon.tails {
         if tail.preset == TailPreset::None {
@@ -197,50 +204,34 @@ pub fn hit_test_balloon_gizmo(xf: &CanvasViewXform, balloon: &LiveBalloon, curso
         let (m_center, m_left, m_right, _, bend_pt, _, _) = tail_handle_positions_doc(balloon, tail);
 
         let tip_scr = xf.to_screen(tail.tip[0] as f32, tail.tip[1] as f32);
-        if cursor_scr.distance(tip_scr) <= hit_r {
-            return Some(GizmoHit::TailTip { balloon_id: bid, tail_id: tail.id });
-        }
+        consider(&mut best, tip_scr, hit_r, GizmoHit::TailTip { balloon_id: bid, tail_id: tail.id });
 
         let bend_scr = xf.to_screen(bend_pt[0] as f32, bend_pt[1] as f32);
-        if cursor_scr.distance(bend_scr) <= hit_r {
-            return Some(GizmoHit::TailBend { balloon_id: bid, tail_id: tail.id });
-        }
+        consider(&mut best, bend_scr, hit_r, GizmoHit::TailBend { balloon_id: bid, tail_id: tail.id });
 
         if tail.preset != TailPreset::Thought {
             let ml_scr = xf.to_screen(m_left[0] as f32, m_left[1] as f32);
-            if cursor_scr.distance(ml_scr) <= hit_r * 0.85 {
-                return Some(GizmoHit::TailMouthWidth { balloon_id: bid, tail_id: tail.id, sign: -1.0 });
-            }
+            consider(&mut best, ml_scr, hit_r, GizmoHit::TailMouthWidth { balloon_id: bid, tail_id: tail.id, sign: -1.0 });
             let mr_scr = xf.to_screen(m_right[0] as f32, m_right[1] as f32);
-            if cursor_scr.distance(mr_scr) <= hit_r * 0.85 {
-                return Some(GizmoHit::TailMouthWidth { balloon_id: bid, tail_id: tail.id, sign: 1.0 });
-            }
+            consider(&mut best, mr_scr, hit_r, GizmoHit::TailMouthWidth { balloon_id: bid, tail_id: tail.id, sign: 1.0 });
         }
 
         let mc_scr = xf.to_screen(m_center[0] as f32, m_center[1] as f32);
-        if cursor_scr.distance(mc_scr) <= hit_r {
-            return Some(GizmoHit::TailMouthCenter { balloon_id: bid, tail_id: tail.id });
-        }
+        consider(&mut best, mc_scr, hit_r, GizmoHit::TailMouthCenter { balloon_id: bid, tail_id: tail.id });
     }
 
     if let Some((rad_pt, dial_pt)) = special_body_handles_doc(&balloon.body) {
         let rad_scr = xf.to_screen(rad_pt[0] as f32, rad_pt[1] as f32);
-        if cursor_scr.distance(rad_scr) <= hit_r {
-            return Some(GizmoHit::RadialParam { balloon_id: bid });
-        }
+        consider(&mut best, rad_scr, hit_r, GizmoHit::RadialParam { balloon_id: bid });
         let dial_scr = xf.to_screen(dial_pt[0] as f32, dial_pt[1] as f32);
-        if cursor_scr.distance(dial_scr) <= hit_r + 2.0 {
-            return Some(GizmoHit::CountDial { balloon_id: bid });
-        }
+        consider(&mut best, dial_scr, hit_r + 2.0, GizmoHit::CountDial { balloon_id: bid });
     }
 
     // The frame corners resize the body. On Rect/ChamferRect in Manual mode the squares are
     // drawn (and hit-tested) slightly outward, leaving the corner VertexHandles reachable.
     let r = balloon.body.rect();
     for (idx, c_scr) in body_resize_screen_positions(xf, balloon, show_vertex_handles).into_iter().enumerate() {
-        if cursor_scr.distance(c_scr) <= hit_r {
-            return Some(GizmoHit::BodyResize { balloon_id: bid, corner: idx });
-        }
+        consider(&mut best, c_scr, hit_r, GizmoHit::BodyResize { balloon_id: bid, corner: idx });
     }
 
     // Individual spike/cloud vertices are an explicit opt-in. Stipple dots are never draggable
@@ -249,10 +240,12 @@ pub fn hit_test_balloon_gizmo(xf: &CanvasViewXform, balloon: &LiveBalloon, curso
     if show_vertex_handles {
         for (v_idx, v_pt) in vertex_handles_doc(balloon) {
             let v_scr = xf.to_screen(v_pt[0] as f32, v_pt[1] as f32);
-            if cursor_scr.distance(v_scr) <= hit_r {
-                return Some(GizmoHit::VertexHandle { balloon_id: bid, vertex_index: v_idx });
-            }
+            consider(&mut best, v_scr, hit_r, GizmoHit::VertexHandle { balloon_id: bid, vertex_index: v_idx });
         }
+    }
+
+    if let Some((_, hit)) = best {
+        return Some(hit);
     }
 
     let cur_doc = xf.to_doc(cursor_scr);
@@ -260,7 +253,7 @@ pub fn hit_test_balloon_gizmo(xf: &CanvasViewXform, balloon: &LiveBalloon, curso
     let t = balloon.closest_perimeter_t(cur_doc);
     let (on_perim, _) = balloon.point_and_normal_on_body(t);
     let perim_scr = xf.to_screen(on_perim[0] as f32, on_perim[1] as f32);
-    if cursor_scr.distance(perim_scr) <= 7.0 {
+    if cursor_scr.distance(perim_scr) <= 8.0 {
         return Some(GizmoHit::PerimeterSpawnTail { balloon_id: bid, t_param: (t * 10000.0).round() as u32 });
     }
 
@@ -277,32 +270,40 @@ pub fn hit_test_balloon_gizmo(xf: &CanvasViewXform, balloon: &LiveBalloon, curso
     None
 }
 
-/// Draws the gizmo of `balloon` on the canvas.
+/// Draws the gizmo of `balloon` on the canvas using the unified double-contrast style.
 pub fn draw_balloon_gizmo(painter: &egui::Painter, xf: &CanvasViewXform, balloon: &LiveBalloon, state: &BalloonGizmoState) {
+    use crate::gizmo_style::{
+        HandleVisualState, draw_contrast_circle, draw_contrast_closed_loop, draw_contrast_diamond, draw_contrast_line, draw_contrast_square,
+    };
+
     let accent = Tokens::get(painter.ctx()).accent;
     let white = Color32::WHITE;
-    let yellow = Color32::from_rgb(255, 205, 55);
+    let yellow = Color32::from_rgb(250, 204, 21);
+    let cyan = Color32::from_rgb(56, 189, 248);
+    let mouth_col = Color32::from_rgb(226, 232, 240);
     let bid = balloon.id;
+    let active_hit = state.drag.as_ref().map(|d| d.hit);
+    let vis = |target: GizmoHit| HandleVisualState::from_flags(state.hovered == Some(target), active_hit == Some(target));
 
     // 1. The bounding frame.
     let r = balloon.body.rect();
     let tl = xf.to_screen(r[0] as f32, r[1] as f32);
+    let tr = xf.to_screen((r[0] + r[2]) as f32, r[1] as f32);
     let br = xf.to_screen((r[0] + r[2]) as f32, (r[1] + r[3]) as f32);
-    let box_scr = Rect::from_two_pos(tl, br);
-    painter.rect_stroke(box_scr, 0.0, Stroke::new(1.0, accent.gamma_multiply(0.35)), egui::StrokeKind::Outside);
+    let bl = xf.to_screen(r[0] as f32, (r[1] + r[3]) as f32);
+    draw_contrast_closed_loop(painter, &[tl, tr, br, bl], 1.6, accent.gamma_multiply(0.7));
 
     for (idx, c_scr) in body_resize_screen_positions(xf, balloon, state.show_vertex_handles).into_iter().enumerate() {
-        let hov = state.hovered == Some(GizmoHit::BodyResize { balloon_id: bid, corner: idx });
-        let sz = if hov { 8.0 } else { 6.0 };
-        painter.rect_filled(Rect::from_center_size(c_scr, vec2(sz, sz)), 1.0, if hov { accent } else { white });
-        painter.rect_stroke(Rect::from_center_size(c_scr, vec2(sz, sz)), 1.0, Stroke::new(1.0, accent), egui::StrokeKind::Outside);
+        let hit = GizmoHit::BodyResize { balloon_id: bid, corner: idx };
+        let st = vis(hit);
+        draw_contrast_square(painter, c_scr, 7.5, if st == HandleVisualState::Idle { cyan } else { accent }, st);
     }
 
     // 2. The area a text is laid out in.
     let safe = balloon.safe_text_rect();
     let s_tl = xf.to_screen(safe[0] as f32, safe[1] as f32);
     let s_br = xf.to_screen((safe[0] + safe[2]) as f32, (safe[1] + safe[3]) as f32);
-    painter.rect_stroke(Rect::from_two_pos(s_tl, s_br), 2.0, Stroke::new(0.8, Color32::from_rgba_unmultiplied(120, 200, 255, 70)), egui::StrokeKind::Inside);
+    painter.rect_stroke(Rect::from_two_pos(s_tl, s_br), 2.0, Stroke::new(1.0, Color32::from_rgba_unmultiplied(120, 200, 255, 95)), egui::StrokeKind::Inside);
 
     // 3. The "+" that spawns a new tail.
     if let Some(GizmoHit::PerimeterSpawnTail { balloon_id, t_param }) = state.hovered
@@ -310,9 +311,9 @@ pub fn draw_balloon_gizmo(painter: &egui::Painter, xf: &CanvasViewXform, balloon
     {
         let (pt, _) = balloon.point_and_normal_on_body((t_param as f64) / 10000.0);
         let p_scr = xf.to_screen(pt[0] as f32, pt[1] as f32);
-        painter.circle_filled(p_scr, 7.5, accent);
-        painter.line_segment([p_scr - vec2(4.0, 0.0), p_scr + vec2(4.0, 0.0)], Stroke::new(1.5, white));
-        painter.line_segment([p_scr - vec2(0.0, 4.0), p_scr + vec2(0.0, 4.0)], Stroke::new(1.5, white));
+        draw_contrast_circle(painter, p_scr, 8.5, accent, HandleVisualState::Hover);
+        painter.line_segment([p_scr - vec2(4.0, 0.0), p_scr + vec2(4.0, 0.0)], Stroke::new(1.8, white));
+        painter.line_segment([p_scr - vec2(0.0, 4.0), p_scr + vec2(0.0, 4.0)], Stroke::new(1.8, white));
     }
 
     // 4. The tail manipulators (a disabled tail is skipped: it has no geometry).
@@ -326,54 +327,42 @@ pub fn draw_balloon_gizmo(painter: &egui::Painter, xf: &CanvasViewXform, balloon
         let mid_scr = xf.to_screen(mid[0] as f32, mid[1] as f32);
         let bend_scr = xf.to_screen(bend_pt[0] as f32, bend_pt[1] as f32);
 
-        painter.line_segment([mc_scr, tip_scr], Stroke::new(1.0, accent.gamma_multiply(0.45)));
-        painter.line_segment([mid_scr, bend_scr], Stroke::new(1.0, yellow));
+        draw_contrast_line(painter, mc_scr, tip_scr, 1.6, accent.gamma_multiply(0.85));
+        draw_contrast_line(painter, mid_scr, bend_scr, 1.6, yellow);
 
         if tail.preset != TailPreset::Thought {
             for (pt, sign) in [(m_left, -1.0), (m_right, 1.0)] {
                 let p_scr = xf.to_screen(pt[0] as f32, pt[1] as f32);
-                let hov = state.hovered == Some(GizmoHit::TailMouthWidth { balloon_id: bid, tail_id: tail.id, sign });
-                painter.circle_filled(p_scr, if hov { 5.0 } else { 3.5 }, white);
-                painter.circle_stroke(p_scr, if hov { 5.0 } else { 3.5 }, Stroke::new(1.0, accent));
+                let st = vis(GizmoHit::TailMouthWidth { balloon_id: bid, tail_id: tail.id, sign });
+                draw_contrast_circle(painter, p_scr, 7.5, mouth_col, st);
             }
         }
 
-        let bend_hov = state.hovered == Some(GizmoHit::TailBend { balloon_id: bid, tail_id: tail.id });
-        painter.circle_filled(bend_scr, if bend_hov { 6.0 } else { 4.5 }, yellow);
-        painter.circle_stroke(bend_scr, if bend_hov { 6.0 } else { 4.5 }, Stroke::new(1.0, Color32::BLACK));
+        let bend_st = vis(GizmoHit::TailBend { balloon_id: bid, tail_id: tail.id });
+        draw_contrast_diamond(painter, bend_scr, 8.0, yellow, bend_st);
 
-        let tip_hov = state.hovered == Some(GizmoHit::TailTip { balloon_id: bid, tail_id: tail.id });
-        painter.circle_filled(tip_scr, if tip_hov { 7.0 } else { 5.0 }, accent);
-        painter.circle_stroke(tip_scr, if tip_hov { 7.0 } else { 5.0 }, Stroke::new(1.5, white));
+        let tip_st = vis(GizmoHit::TailTip { balloon_id: bid, tail_id: tail.id });
+        draw_contrast_circle(painter, tip_scr, 8.5, accent, tip_st);
 
-        let mc_hov = state.hovered == Some(GizmoHit::TailMouthCenter { balloon_id: bid, tail_id: tail.id });
-        let r_m = Rect::from_center_size(mc_scr, vec2(8.0, 8.0));
-        painter.rect_filled(r_m, 2.0, if mc_hov { accent } else { white });
-        painter.rect_stroke(r_m, 2.0, Stroke::new(1.0, accent), egui::StrokeKind::Outside);
+        let mc_st = vis(GizmoHit::TailMouthCenter { balloon_id: bid, tail_id: tail.id });
+        draw_contrast_square(painter, mc_scr, 7.5, cyan, mc_st);
     }
 
     // 5. The handles of the cloud, spike and uniflash bodies.
     if let Some((rad_pt, dial_pt)) = special_body_handles_doc(&balloon.body) {
         let rad_scr = xf.to_screen(rad_pt[0] as f32, rad_pt[1] as f32);
-        let rad_hov = state.hovered == Some(GizmoHit::RadialParam { balloon_id: bid });
-        painter.circle_filled(rad_scr, if rad_hov { 6.5 } else { 4.5 }, accent);
-        painter.circle_stroke(rad_scr, if rad_hov { 6.5 } else { 4.5 }, Stroke::new(1.0, white));
+        draw_contrast_diamond(painter, rad_scr, 8.0, accent, vis(GizmoHit::RadialParam { balloon_id: bid }));
 
         let dial_scr = xf.to_screen(dial_pt[0] as f32, dial_pt[1] as f32);
-        let dial_hov = state.hovered == Some(GizmoHit::CountDial { balloon_id: bid });
-        let d_rect = Rect::from_center_size(dial_scr, vec2(16.0, 16.0));
-        painter.rect_filled(d_rect, 3.0, if dial_hov { yellow } else { white });
-        painter.rect_stroke(d_rect, 3.0, Stroke::new(1.0, Color32::BLACK), egui::StrokeKind::Outside);
+        draw_contrast_square(painter, dial_scr, 8.5, yellow, vis(GizmoHit::CountDial { balloon_id: bid }));
     }
 
     // 6. The body's individual vertices, only in `Manual` mode. Stipple dots stay hidden.
     if state.show_vertex_handles {
         for (v_idx, v_pt) in vertex_handles_doc(balloon) {
             let v_scr = xf.to_screen(v_pt[0] as f32, v_pt[1] as f32);
-            let v_hov = state.hovered == Some(GizmoHit::VertexHandle { balloon_id: bid, vertex_index: v_idx });
-            let sz = if v_hov { 5.5 } else { 3.5 };
-            painter.circle_filled(v_scr, sz, if v_hov { yellow } else { accent });
-            painter.circle_stroke(v_scr, sz, Stroke::new(1.0, white));
+            let st = vis(GizmoHit::VertexHandle { balloon_id: bid, vertex_index: v_idx });
+            draw_contrast_circle(painter, v_scr, 7.5, if st == HandleVisualState::Idle { accent } else { yellow }, st);
         }
     }
     // Stipple dots are part of the line style, not gizmo handles: no overlay, no hit target.

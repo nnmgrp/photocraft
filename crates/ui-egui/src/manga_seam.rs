@@ -65,6 +65,7 @@ mod native {
     use photocraft_manga_ui::comic_balloon_panel::{self, BalloonHostContext, create_live_balloon_in_rect_commands};
     use photocraft_manga_ui::comic_canvas_capsule::{self, CapsuleCallbacks, CapsuleView};
     use photocraft_manga_ui::comic_kakeami_panel::{self, KakeamiTargetInfo, ToneDockTab};
+    use photocraft_manga_ui::kakeami_gizmo::{self, KakeamiView};
     use photocraft_manga_ui::comic_pages_panel::{
         PageItemInfo, PagesPanelAction, PagesViewInfo, natural_cmp_str, natural_sort_paths, parse_page_number_from_name,
     };
@@ -1442,7 +1443,53 @@ mod native {
         comic_screentone_gizmo::refresh_preview(ctx, &input, &mut app.manga.ui.screentone_ui, &mut app.manga.ui.screentone_gizmo, &to_image);
     }
 
-    /// Cancels any active screentone gizmo drag on Escape.
+    /// Returns `true` when the Screentone tool is active on the Kakeami / Nawa-ami dock tab.
+    pub fn is_kakeami_mode_active(app: &PhotocraftApp) -> bool {
+        app.active_tool() == Tool::Screentone && app.manga.ui.kakeami_ui.active_tab == ToneDockTab::Kakeami
+    }
+
+    fn kakeami_view_from<'a>(
+        app: &PhotocraftApp,
+        doc: &'a Document,
+        active_layer: Option<LayerId>,
+        xf: &ViewXform,
+    ) -> KakeamiView<'a> {
+        let tool_is_screentone = app.active_tool() == Tool::Screentone;
+        let tab_is_kakeami = app.manga.ui.kakeami_ui.active_tab == ToneDockTab::Kakeami;
+        let panel_open = is_panel_active(app, "screentone") && tab_is_kakeami;
+        KakeamiView {
+            doc_id: Some(BridgeDocId(doc.id.0)),
+            doc: Some(doc),
+            active_layer,
+            tool_is_screentone,
+            kakeami_tab_active: (tool_is_screentone || panel_open) && tab_is_kakeami,
+            panel_open,
+            time_s: crate::gpu_canvas::now_ms() * 0.001,
+            view_xform: to_manga_xf(xf),
+        }
+    }
+
+    fn pointer_kakeami(app: &mut PhotocraftApp, ev: ToolEvent, mods: egui::Modifiers, xf: &ViewXform) -> bool {
+        let Some(st) = app.session.active() else {
+            return false;
+        };
+        let doc = st.doc.clone();
+        let active_layer = st.active_layer;
+        let out = {
+            let view = kakeami_view_from(app, &doc, active_layer, xf);
+            kakeami_gizmo::pointer(&mut app.manga.ui.kakeami_gizmo, &view, to_manga_ev(ev), mods)
+        };
+        if let Some(updated) = out.updated_kakeami
+            && let Some(lid) = active_layer
+        {
+            app.manga.ui.kakeami_ui.config = updated.config;
+            app.manga.ui.kakeami_ui.synced_layer = Some((BridgeDocId(doc.id.0), lid));
+        }
+        dispatch_commands(app, out.commands);
+        out.handled
+    }
+
+    /// Cancels any active screentone or kakeami gizmo drag on Escape.
     pub fn screentone_escape(app: &mut PhotocraftApp, ctx: &egui::Context) {
         if !app.session.seam_flags().canvas_gizmos {
             return;
@@ -1454,6 +1501,19 @@ mod native {
         let doc = st.doc.clone();
         let doc_id = BridgeDocId(doc.id.0);
         let active_layer = st.active_layer;
+        if app.manga.ui.kakeami_gizmo.has_active_drag() {
+            let k_out = {
+                let kview = kakeami_view_from(app, &doc, active_layer, &xf);
+                kakeami_gizmo::escape(ctx, &mut app.manga.ui.kakeami_gizmo, &kview)
+            };
+            if let Some(updated) = k_out.updated_kakeami
+                && let Some(lid) = active_layer
+            {
+                app.manga.ui.kakeami_ui.config = updated.config;
+                app.manga.ui.kakeami_ui.synced_layer = Some((doc_id, lid));
+            }
+            dispatch_commands(app, k_out.commands);
+        }
         let mut out = Vec::new();
         {
             let view = GizmoView { panel_showing, doc: &doc, doc_id, active_layer, xf: &mxf };
@@ -1540,7 +1600,7 @@ mod native {
         out.handled
     }
 
-    /// Processes screentone and balloon gizmo pointer events before canvas tools handle them.
+    /// Processes screentone, kakeami, balloon, and sfx gizmo pointer events before canvas tools handle them.
     pub fn canvas_pointer(app: &mut PhotocraftApp, ev: ToolEvent, mods: egui::Modifiers) -> bool {
         let seam = app.session.seam_flags();
         if !seam.canvas_gizmos {
@@ -1549,7 +1609,14 @@ mod native {
         let Some(xf) = ViewXform::active(app) else {
             return false;
         };
-        pointer_screentone(app, ev, mods, &xf) || pointer_balloon(app, ev, mods, &xf) || pointer_sfx(app, ev, mods, &xf)
+        let kakeami_mode = is_kakeami_mode_active(app);
+        if pointer_kakeami(app, ev, mods, &xf) {
+            return true;
+        }
+        if !kakeami_mode && pointer_screentone(app, ev, mods, &xf) {
+            return true;
+        }
+        pointer_balloon(app, ev, mods, &xf) || pointer_sfx(app, ev, mods, &xf) || kakeami_mode
     }
 
     fn live_sfx_for(app: &PhotocraftApp, doc_id: DocId, active_layer: Option<LayerId>) -> Option<&SfxData> {
@@ -1944,17 +2011,23 @@ mod native {
         }
     }
 
-    /// Hover cursor for screentone and balloon gizmo handles over the canvas.
+    /// Hover cursor for screentone, kakeami, balloon, and sfx gizmo handles over the canvas.
     pub fn canvas_hover_cursor(app: &PhotocraftApp, xf: &ViewXform, cursor_scr: egui::Pos2) -> Option<egui::CursorIcon> {
         if !app.session.seam_flags().canvas_gizmos {
             return None;
         }
         let st = app.session.active()?;
-        let mxf = to_manga_xf(xf);
-        let panel_showing = is_panel_active(app, "screentone") || app.active_tool() == Tool::Screentone;
-        let sview = GizmoView { panel_showing, doc: &st.doc, doc_id: BridgeDocId(st.doc.id.0), active_layer: st.active_layer, xf: &mxf };
-        if let Some(c) = comic_screentone_gizmo::hover_cursor(&sview, &app.manga.ui.screentone_ui, &app.manga.ui.screentone_gizmo, xf.to_doc(cursor_scr)) {
+        let kview = kakeami_view_from(app, &st.doc, st.active_layer, xf);
+        if let Some(c) = kakeami_gizmo::hover_cursor(&app.manga.ui.kakeami_gizmo, &kview, cursor_scr) {
             return Some(c);
+        }
+        let mxf = to_manga_xf(xf);
+        if !is_kakeami_mode_active(app) {
+            let panel_showing = is_panel_active(app, "screentone") || app.active_tool() == Tool::Screentone;
+            let sview = GizmoView { panel_showing, doc: &st.doc, doc_id: BridgeDocId(st.doc.id.0), active_layer: st.active_layer, xf: &mxf };
+            if let Some(c) = comic_screentone_gizmo::hover_cursor(&sview, &app.manga.ui.screentone_ui, &app.manga.ui.screentone_gizmo, xf.to_doc(cursor_scr)) {
+                return Some(c);
+            }
         }
         let bview = BalloonView {
             doc_id: Some(BridgeDocId(st.doc.id.0)),
@@ -1972,7 +2045,7 @@ mod native {
         photocraft_manga_ui::sfx_gizmo::hover_cursor(&app.manga.ui.sfx_gizmo, &sfx_v, cursor_scr)
     }
 
-    /// Draws screentone and balloon gizmos onto the canvas overlay painter.
+    /// Draws screentone, kakeami, balloon, and sfx gizmos onto the canvas overlay painter.
     pub fn draw_canvas_overlays(app: &PhotocraftApp, painter: &egui::Painter, xf: &ViewXform) {
         if !app.session.seam_flags().canvas_gizmos {
             return;
@@ -1981,9 +2054,13 @@ mod native {
             return;
         };
         let mxf = to_manga_xf(xf);
-        let panel_showing = is_panel_active(app, "screentone") || app.active_tool() == Tool::Screentone;
-        let sview = GizmoView { panel_showing, doc: &st.doc, doc_id: BridgeDocId(st.doc.id.0), active_layer: st.active_layer, xf: &mxf };
-        comic_screentone_gizmo::draw(painter, &sview, &app.manga.ui.screentone_ui, &app.manga.ui.screentone_gizmo);
+        if !is_kakeami_mode_active(app) {
+            let panel_showing = is_panel_active(app, "screentone") || app.active_tool() == Tool::Screentone;
+            let sview = GizmoView { panel_showing, doc: &st.doc, doc_id: BridgeDocId(st.doc.id.0), active_layer: st.active_layer, xf: &mxf };
+            comic_screentone_gizmo::draw(painter, &sview, &app.manga.ui.screentone_ui, &app.manga.ui.screentone_gizmo);
+        }
+        let kview = kakeami_view_from(app, &st.doc, st.active_layer, xf);
+        kakeami_gizmo::draw(painter, &app.manga.ui.kakeami_gizmo, &kview);
         let bview = BalloonView {
             doc_id: Some(BridgeDocId(st.doc.id.0)),
             doc: Some(&st.doc),
@@ -5846,6 +5923,44 @@ mod native {
             assert_eq!(app.manga.ui.manga_room.active, MangaRoom::Free);
             assert_eq!(room_layout_of(&app), original, "Free restores the user's layout");
             assert!(app.manga.ui.manga_room.saved_before_room.is_none());
+        }
+
+        #[test]
+        fn canvas_pointer_in_kakeami_tab_never_creates_screentone_layer() {
+            let mut app = new_balloon_app();
+            app.background_jobs = false;
+            app.last_canvas_rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
+            app.ui.tool = Tool::Screentone;
+            app.manga.ui.kakeami_ui.active_tab = ToneDockTab::Kakeami;
+
+            let layers_before = app.session.active().unwrap().doc.layers.len();
+            // Clicking/dragging on canvas without an active Kakeami layer must be swallowed and never spawn Screentone.
+            assert!(canvas_pointer(&mut app, ToolEvent::Down { x: 40.0, y: 40.0, pressure: 1.0 }, egui::Modifiers::NONE));
+            assert!(canvas_pointer(&mut app, ToolEvent::Move { x: 90.0, y: 80.0, pressure: 1.0 }, egui::Modifiers::NONE));
+            assert!(canvas_pointer(&mut app, ToolEvent::Up { x: 90.0, y: 80.0 }, egui::Modifiers::NONE));
+            let drag = crate::canvas::Drag::new(Tool::Screentone, [10.0, 10.0], vec![[120.0, 120.0, 1.0]], egui::Modifiers::NONE, false);
+            crate::canvas::finish_gesture(&mut app, drag);
+            let st_after_empty = app.session.active().unwrap();
+            assert_eq!(st_after_empty.doc.layers.len(), layers_before);
+            assert!(!st_after_empty.doc.layers.iter().any(Layer::is_screentone));
+
+            // With an active Kakeami / Nawa-ami layer, empty-canvas drag slides KakeamiLayer::origin instead.
+            let cfg = photocraft_manga_ui::comic_kakeami_panel::preset_config("nawa-60l-normal");
+            let created = app.run("layer.kakeami.create", json!({ "config": cfg })).unwrap();
+            let kake_lid = LayerId(created["layer"].as_u64().unwrap());
+            let layer_count_with_kake = app.session.active().unwrap().doc.layers.len();
+
+            assert!(canvas_pointer(&mut app, ToolEvent::Down { x: 20.0, y: 20.0, pressure: 1.0 }, egui::Modifiers::NONE));
+            assert!(canvas_pointer(&mut app, ToolEvent::Move { x: 55.0, y: 45.0, pressure: 1.0 }, egui::Modifiers::NONE));
+            assert!(canvas_pointer(&mut app, ToolEvent::Up { x: 55.0, y: 45.0 }, egui::Modifiers::NONE));
+
+            let st_final = app.session.active().unwrap();
+            assert_eq!(st_final.doc.layers.len(), layer_count_with_kake);
+            assert!(!st_final.doc.layers.iter().any(Layer::is_screentone));
+            let LayerContent::Kakeami(k) = &st_final.doc.layer(kake_lid).unwrap().content else {
+                panic!("expected active Kakeami layer");
+            };
+            assert!((k.origin.0 - 35.0).abs() < 0.5 && (k.origin.1 - 25.0).abs() < 0.5, "got {:?}", k.origin);
         }
     }
 }

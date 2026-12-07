@@ -113,6 +113,8 @@ pub struct BalloonView<'a> {
     pub view_xform: CanvasViewXform,
     /// Pairs of document-space centers `([cx_a, cy_a], [cx_b, cy_b])` for `Stories` chamber links.
     pub story_links: Vec<([f64; 2], [f64; 2])>,
+    /// Handle size chosen in the Nakama Dock settings.
+    pub metrics: crate::gizmo_style::GizmoMetrics,
 }
 
 /// Deferred result of one pointer event: whether the gizmo consumed it, the commands the host
@@ -186,7 +188,18 @@ fn body_resize_screen_positions(xf: &CanvasViewXform, balloon: &LiveBalloon, sho
 
 /// What the pointer hits on the gizmo of `balloon` (nearest handle within `>= 14.5 px` wins).
 pub fn hit_test_balloon_gizmo(xf: &CanvasViewXform, balloon: &LiveBalloon, cursor_scr: Pos2, show_vertex_handles: bool) -> Option<GizmoHit> {
-    let hit_r = crate::gizmo_style::HIT_RADIUS_PX;
+    hit_test_balloon_gizmo_with(xf, balloon, cursor_scr, show_vertex_handles, crate::gizmo_style::GizmoMetrics::default())
+}
+
+/// [`hit_test_balloon_gizmo`] with the handle size chosen in the Nakama Dock settings.
+pub fn hit_test_balloon_gizmo_with(
+    xf: &CanvasViewXform,
+    balloon: &LiveBalloon,
+    cursor_scr: Pos2,
+    show_vertex_handles: bool,
+    metrics: crate::gizmo_style::GizmoMetrics,
+) -> Option<GizmoHit> {
+    let hit_r = metrics.hit_r;
     let bid = balloon.id;
     let mut best: Option<(f32, GizmoHit)> = None;
     let consider = |best: &mut Option<(f32, GizmoHit)>, pt: Pos2, limit: f32, hit: GizmoHit| {
@@ -271,9 +284,15 @@ pub fn hit_test_balloon_gizmo(xf: &CanvasViewXform, balloon: &LiveBalloon, curso
 }
 
 /// Draws the gizmo of `balloon` on the canvas using the unified double-contrast style.
-pub fn draw_balloon_gizmo(painter: &egui::Painter, xf: &CanvasViewXform, balloon: &LiveBalloon, state: &BalloonGizmoState) {
+pub fn draw_balloon_gizmo(
+    painter: &egui::Painter,
+    xf: &CanvasViewXform,
+    balloon: &LiveBalloon,
+    state: &BalloonGizmoState,
+    metrics: crate::gizmo_style::GizmoMetrics,
+) {
     use crate::gizmo_style::{
-        HandleVisualState, draw_contrast_circle, draw_contrast_closed_loop, draw_contrast_diamond, draw_contrast_line, draw_contrast_square,
+        HandleVisualState, draw_contrast_circle, draw_contrast_closed_loop, draw_contrast_diamond, draw_contrast_line, draw_contrast_square, draw_metric_circle,
     };
 
     let accent = Tokens::get(painter.ctx()).accent;
@@ -296,7 +315,7 @@ pub fn draw_balloon_gizmo(painter: &egui::Painter, xf: &CanvasViewXform, balloon
     for (idx, c_scr) in body_resize_screen_positions(xf, balloon, state.show_vertex_handles).into_iter().enumerate() {
         let hit = GizmoHit::BodyResize { balloon_id: bid, corner: idx };
         let st = vis(hit);
-        draw_contrast_square(painter, c_scr, 7.5, if st == HandleVisualState::Idle { cyan } else { accent }, st);
+        draw_contrast_square(painter, c_scr, metrics.handle_r - 1.0, if st == HandleVisualState::Idle { cyan } else { accent }, st);
     }
 
     // 2. The area a text is laid out in.
@@ -311,7 +330,7 @@ pub fn draw_balloon_gizmo(painter: &egui::Painter, xf: &CanvasViewXform, balloon
     {
         let (pt, _) = balloon.point_and_normal_on_body((t_param as f64) / 10000.0);
         let p_scr = xf.to_screen(pt[0] as f32, pt[1] as f32);
-        draw_contrast_circle(painter, p_scr, 8.5, accent, HandleVisualState::Hover);
+        draw_metric_circle(painter, p_scr, metrics.handle_r, accent, HandleVisualState::Hover, metrics);
         painter.line_segment([p_scr - vec2(4.0, 0.0), p_scr + vec2(4.0, 0.0)], Stroke::new(1.8, white));
         painter.line_segment([p_scr - vec2(0.0, 4.0), p_scr + vec2(0.0, 4.0)], Stroke::new(1.8, white));
     }
@@ -334,27 +353,27 @@ pub fn draw_balloon_gizmo(painter: &egui::Painter, xf: &CanvasViewXform, balloon
             for (pt, sign) in [(m_left, -1.0), (m_right, 1.0)] {
                 let p_scr = xf.to_screen(pt[0] as f32, pt[1] as f32);
                 let st = vis(GizmoHit::TailMouthWidth { balloon_id: bid, tail_id: tail.id, sign });
-                draw_contrast_circle(painter, p_scr, 7.5, mouth_col, st);
+                draw_metric_circle(painter, p_scr, metrics.handle_r - 1.0, mouth_col, st, metrics);
             }
         }
 
         let bend_st = vis(GizmoHit::TailBend { balloon_id: bid, tail_id: tail.id });
-        draw_contrast_diamond(painter, bend_scr, 8.0, yellow, bend_st);
+        draw_contrast_diamond(painter, bend_scr, metrics.handle_r - 0.5, yellow, bend_st);
 
         let tip_st = vis(GizmoHit::TailTip { balloon_id: bid, tail_id: tail.id });
-        draw_contrast_circle(painter, tip_scr, 8.5, accent, tip_st);
+        draw_metric_circle(painter, tip_scr, metrics.handle_r, accent, tip_st, metrics);
 
         let mc_st = vis(GizmoHit::TailMouthCenter { balloon_id: bid, tail_id: tail.id });
-        draw_contrast_square(painter, mc_scr, 7.5, cyan, mc_st);
+        draw_contrast_square(painter, mc_scr, metrics.handle_r - 1.0, cyan, mc_st);
     }
 
     // 5. The handles of the cloud, spike and uniflash bodies.
     if let Some((rad_pt, dial_pt)) = special_body_handles_doc(&balloon.body) {
         let rad_scr = xf.to_screen(rad_pt[0] as f32, rad_pt[1] as f32);
-        draw_contrast_diamond(painter, rad_scr, 8.0, accent, vis(GizmoHit::RadialParam { balloon_id: bid }));
+        draw_contrast_diamond(painter, rad_scr, metrics.handle_r - 0.5, accent, vis(GizmoHit::RadialParam { balloon_id: bid }));
 
         let dial_scr = xf.to_screen(dial_pt[0] as f32, dial_pt[1] as f32);
-        draw_contrast_square(painter, dial_scr, 8.5, yellow, vis(GizmoHit::CountDial { balloon_id: bid }));
+        draw_contrast_square(painter, dial_scr, metrics.handle_r, yellow, vis(GizmoHit::CountDial { balloon_id: bid }));
     }
 
     // 6. The body's individual vertices, only in `Manual` mode. Stipple dots stay hidden.
@@ -362,7 +381,7 @@ pub fn draw_balloon_gizmo(painter: &egui::Painter, xf: &CanvasViewXform, balloon
         for (v_idx, v_pt) in vertex_handles_doc(balloon) {
             let v_scr = xf.to_screen(v_pt[0] as f32, v_pt[1] as f32);
             let st = vis(GizmoHit::VertexHandle { balloon_id: bid, vertex_index: v_idx });
-            draw_contrast_circle(painter, v_scr, 7.5, if st == HandleVisualState::Idle { accent } else { yellow }, st);
+            draw_contrast_circle(painter, v_scr, metrics.handle_r - 1.0, if st == HandleVisualState::Idle { accent } else { yellow }, st);
         }
     }
     // Stipple dots are part of the line style, not gizmo handles: no overlay, no hit target.
@@ -676,10 +695,10 @@ fn apply_body_resize(init: [f64; 4], corner: usize, dx: f64, dy: f64) -> [f64; 4
 }
 
 /// The handle under the pointer, if any.
-fn hover_at(balloons: &[LiveBalloon], xf: &CanvasViewXform, doc: [f64; 2], show_vertex_handles: bool) -> Option<GizmoHit> {
+fn hover_at(balloons: &[LiveBalloon], xf: &CanvasViewXform, doc: [f64; 2], show_vertex_handles: bool, metrics: crate::gizmo_style::GizmoMetrics) -> Option<GizmoHit> {
     let cursor = xf.to_screen(doc[0] as f32, doc[1] as f32);
     for b in balloons {
-        if let Some(hit) = hit_test_balloon_gizmo(xf, b, cursor, show_vertex_handles) {
+        if let Some(hit) = hit_test_balloon_gizmo_with(xf, b, cursor, show_vertex_handles, metrics) {
             return Some(hit);
         }
     }
@@ -725,7 +744,7 @@ pub fn pointer(state: &mut BalloonGizmoState, view: &BalloonView<'_>, ev: Canvas
         CanvasToolEvent::Down { x, y, .. } => {
             let cursor = xf.to_screen(x as f32, y as f32);
             for b in &balloons {
-                if let Some(hit) = hit_test_balloon_gizmo(xf, b, cursor, state.show_vertex_handles) {
+                if let Some(hit) = hit_test_balloon_gizmo_with(xf, b, cursor, state.show_vertex_handles, view.metrics) {
                     on_pointer_down(state, &mut out.commands, layer_id, b, hit, [x, y], mods.alt);
                     out.handled = true;
                     break;
@@ -738,7 +757,7 @@ pub fn pointer(state: &mut BalloonGizmoState, view: &BalloonView<'_>, ev: Canvas
                 out.handled = true;
             } else if view.tool_is_balloon {
                 // No drag: only remember what the pointer is over, so the handles light up.
-                let hovered = hover_at(&balloons, xf, [x, y], state.show_vertex_handles);
+                let hovered = hover_at(&balloons, xf, [x, y], state.show_vertex_handles, view.metrics);
                 if state.hovered != hovered {
                     state.hovered = hovered;
                 }
@@ -765,7 +784,7 @@ pub fn hover_cursor(state: &BalloonGizmoState, view: &BalloonView<'_>, cursor_sc
         let doc = view.doc?;
         let (_, balloons) = active_balloons_in_doc(doc, view.active_layer)?;
         let at = cursor_scr?;
-        balloons.iter().find_map(|b| hit_test_balloon_gizmo(&view.view_xform, b, at, state.show_vertex_handles))
+        balloons.iter().find_map(|b| hit_test_balloon_gizmo_with(&view.view_xform, b, at, state.show_vertex_handles, view.metrics))
     }?;
     Some(cursor_of(hit))
 }
@@ -860,7 +879,7 @@ pub fn draw(painter: &egui::Painter, state: &BalloonGizmoState, view: &BalloonVi
         }
     }
     for b in &balloons {
-        draw_balloon_gizmo(painter, &view.view_xform, b, state);
+        draw_balloon_gizmo(painter, &view.view_xform, b, state, view.metrics);
     }
     for (from, to) in resolve_story_links(doc, &balloons, &view.story_links) {
         draw_story_link(painter, &view.view_xform, from, to);
@@ -1031,7 +1050,7 @@ mod tests {
             let shapes_for = |show: bool| {
                 let ctx = egui::Context::default();
                 let state = BalloonGizmoState { show_vertex_handles: show, ..Default::default() };
-                let mut out = ctx.run_ui(Default::default(), |ui| draw_balloon_gizmo(ui.painter(), &xf, &b, &state));
+                let mut out = ctx.run_ui(Default::default(), |ui| draw_balloon_gizmo(ui.painter(), &xf, &b, &state, crate::gizmo_style::GizmoMetrics::default()));
                 let n = out.shapes.len();
                 out.textures_delta.clear();
                 n
@@ -1113,6 +1132,7 @@ mod tests {
                 tool_is_balloon: true,
                 view_xform: one_to_one(),
                 story_links: Vec::new(),
+                metrics: Default::default(),
             };
             let mut out_linked = ctx.run_ui(Default::default(), |ui| draw(ui.painter(), &state, &view_linked));
             let n = out_linked.shapes.len();
@@ -1130,6 +1150,7 @@ mod tests {
             tool_is_balloon: true,
             view_xform: one_to_one(),
             story_links: Vec::new(),
+            metrics: Default::default(),
         };
         let mut out_unlinked = ctx.run_ui(Default::default(), |ui| draw(ui.painter(), &state, &view_unlinked));
         let unlinked_shapes = out_unlinked.shapes.len();
@@ -1161,6 +1182,7 @@ mod tests {
             tool_is_balloon: true,
             view_xform: one_to_one(),
             story_links: Vec::new(),
+            metrics: Default::default(),
         };
         let mut state = BalloonGizmoState::default();
         let mods = egui::Modifiers::NONE;

@@ -28,6 +28,7 @@ use crate::view::{CanvasToolEvent, CanvasViewXform, screentone_sheet_bounds};
 use crate::{BridgeDocId, OutCommand};
 
 /// Screen pixels a handle answers the pointer within (shared double-contrast target >= 14 px).
+#[cfg(test)]
 const HIT_PX: f32 = crate::gizmo_style::HIT_RADIUS_PX;
 
 /// Pixel count beyond which the preview skips rendering (the handles and the sync stay live;
@@ -180,6 +181,8 @@ pub struct GizmoView<'a> {
     pub doc_id: BridgeDocId,
     pub active_layer: Option<LayerId>,
     pub xf: &'a CanvasViewXform,
+    /// Handle size chosen in the Nakama Dock settings.
+    pub metrics: crate::gizmo_style::GizmoMetrics,
 }
 
 /// The gizmo and its canvas preview live only while a drag runs or the Screentones panel shows
@@ -278,13 +281,25 @@ fn handles(spec: &ScreentoneSpec, bounds: Rect, xf: &CanvasViewXform) -> [egui::
 /// The handle under a document-space pointer point (the distances are screen px through the
 /// view, so zoomed, rotated and flipped views all grab correctly) — the nearest within the grab
 /// target, or `None` between handles.
+#[cfg(test)]
 fn hit(spec: &ScreentoneSpec, bounds: Rect, xf: &CanvasViewXform, at: [f64; 2]) -> Option<Handle> {
+    hit_with(spec, bounds, xf, at, crate::gizmo_style::GizmoMetrics::default())
+}
+
+/// [`hit`] with the handle size chosen in the Nakama Dock settings.
+fn hit_with(
+    spec: &ScreentoneSpec,
+    bounds: Rect,
+    xf: &CanvasViewXform,
+    at: [f64; 2],
+    metrics: crate::gizmo_style::GizmoMetrics,
+) -> Option<Handle> {
     let hs = handles(spec, bounds, xf);
     let p = xf.to_screen(at[0] as f32, at[1] as f32);
     let mut best: Option<(f32, Handle)> = None;
     for (kind, q) in [(Handle::Origin, hs[0]), (Handle::ArmX, hs[1]), (Handle::ArmY, hs[2])] {
         let d = q.distance(p);
-        if d <= HIT_PX && best.is_none_or(|(bd, _)| d < bd) {
+        if d <= metrics.hit_r && best.is_none_or(|(bd, _)| d < bd) {
             best = Some((d, kind));
         }
     }
@@ -307,7 +322,7 @@ pub fn pointer(
     match ev {
         CanvasToolEvent::Down { x, y, .. } => {
             let Some(bounds) = sheet_bounds(view, gizmo) else { return false };
-            let Some(kind) = hit(&st.spec, bounds, view.xf, [x, y]) else { return false };
+            let Some(kind) = hit_with(&st.spec, bounds, view.xf, [x, y], view.metrics) else { return false };
             let gpu = gizmo_uses_gpu(view, st, gizmo);
             gizmo.drag = Some(Drag::new(kind, [x, y], st.spec.clone(), gpu));
             true
@@ -592,7 +607,7 @@ pub fn draw(painter: &egui::Painter, view: &GizmoView<'_>, st: &ScreentoneUi, gi
         painter
             .ctx()
             .input(|i| i.pointer.hover_pos())
-            .and_then(|p| hit(&st.spec, bounds, view.xf, view.xf.to_doc(p)))
+            .and_then(|p| hit_with(&st.spec, bounds, view.xf, view.xf.to_doc(p), view.metrics))
     } else {
         None
     };
@@ -609,14 +624,14 @@ pub fn draw(painter: &egui::Painter, view: &GizmoView<'_>, st: &ScreentoneUi, gi
     // Contrast guide rays + Origin crosshair.
     let origin_col = egui::Color32::from_rgb(37, 99, 235);
     let arm_x_col = egui::Color32::from_rgb(245, 158, 11);
-    crate::gizmo_style::draw_contrast_line(painter, hs[0] - vec2(12.0, 0.0), hs[0] + vec2(12.0, 0.0), 1.8, origin_col);
-    crate::gizmo_style::draw_contrast_line(painter, hs[0] - vec2(0.0, 12.0), hs[0] + vec2(0.0, 12.0), 1.8, origin_col);
-    crate::gizmo_style::draw_contrast_line(painter, hs[0], hs[1], 1.8, arm_x_col);
-    crate::gizmo_style::draw_contrast_line(painter, hs[0], hs[2], 1.8, tokens.accent);
+    crate::gizmo_style::draw_contrast_line(painter, hs[0] - vec2(12.0, 0.0), hs[0] + vec2(12.0, 0.0), view.metrics.line_w, origin_col);
+    crate::gizmo_style::draw_contrast_line(painter, hs[0] - vec2(0.0, 12.0), hs[0] + vec2(0.0, 12.0), view.metrics.line_w, origin_col);
+    crate::gizmo_style::draw_contrast_line(painter, hs[0], hs[1], view.metrics.line_w, arm_x_col);
+    crate::gizmo_style::draw_contrast_line(painter, hs[0], hs[2], view.metrics.line_w, tokens.accent);
 
-    crate::gizmo_style::draw_contrast_circle(painter, hs[0], crate::gizmo_style::ORIGIN_R_DEFAULT, origin_col, state_for(Handle::Origin));
-    crate::gizmo_style::draw_contrast_diamond(painter, hs[1], crate::gizmo_style::HANDLE_R_DEFAULT, arm_x_col, state_for(Handle::ArmX));
-    crate::gizmo_style::draw_contrast_circle(painter, hs[2], 7.8, tokens.accent, state_for(Handle::ArmY));
+    crate::gizmo_style::draw_metric_circle(painter, hs[0], view.metrics.origin_r, origin_col, state_for(Handle::Origin), view.metrics);
+    crate::gizmo_style::draw_contrast_diamond(painter, hs[1], view.metrics.handle_r, arm_x_col, state_for(Handle::ArmX));
+    crate::gizmo_style::draw_metric_circle(painter, hs[2], view.metrics.handle_r - 0.7, tokens.accent, state_for(Handle::ArmY), view.metrics);
 }
 
 /// The cursor over the canvas while the gizmo lives: the hovered handle's stand-in, or the
@@ -627,7 +642,7 @@ pub fn hover_cursor(view: &GizmoView<'_>, st: &ScreentoneUi, gizmo: &ScreentoneG
     }
     let kind = gizmo.drag.as_ref().map(|d| d.kind).or_else(|| {
         let bounds = sheet_bounds(view, gizmo)?;
-        hit(&st.spec, bounds, view.xf, at)
+        hit_with(&st.spec, bounds, view.xf, at, view.metrics)
     })?;
     Some(cursor_of(kind))
 }
@@ -673,7 +688,7 @@ mod tests {
     }
 
     fn view<'a>(doc: &'a Document, xf: &'a CanvasViewXform, layer: photocraft_doc::LayerId) -> GizmoView<'a> {
-        GizmoView { panel_showing: true, doc, doc_id: BridgeDocId(42), active_layer: Some(layer), xf }
+        GizmoView { panel_showing: true, doc, doc_id: BridgeDocId(42), active_layer: Some(layer), xf, metrics: Default::default() }
     }
 
     /// A 1:1 view with the document centered — handle/doc points coincide on screen.

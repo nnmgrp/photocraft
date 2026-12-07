@@ -18,8 +18,7 @@ use photocraft_doc::{Document, KakeamiLayer, LayerContent, LayerId, Rect as DocR
 use serde_json::json;
 
 use crate::gizmo_style::{
-    DENSITY_HIT_RADIUS_PX, DENSITY_R_DEFAULT, HANDLE_R_DEFAULT, HIT_RADIUS_PX, HandleVisualState, ORIGIN_HIT_RADIUS_PX, ORIGIN_R_DEFAULT,
-    draw_contrast_circle, draw_contrast_dashed_line, draw_contrast_diamond, draw_contrast_line, draw_contrast_square, draw_hud_pill,
+    HandleVisualState, draw_contrast_dashed_line, draw_contrast_diamond, draw_contrast_line, draw_contrast_square, draw_hud_pill,
     draw_mini_pill_button,
 };
 use crate::view::{CanvasToolEvent, CanvasViewXform};
@@ -43,6 +42,8 @@ pub struct KakeamiView<'a> {
     pub panel_open: bool,
     pub time_s: f64,
     pub view_xform: CanvasViewXform,
+    /// Handle size chosen in the Nakama Dock settings.
+    pub metrics: crate::gizmo_style::GizmoMetrics,
 }
 
 /// Output from [`pointer`] or [`cancel_drag`].
@@ -211,6 +212,18 @@ fn compute_handles(doc: &Document, k: &KakeamiLayer, xf: &CanvasViewXform, ray_s
 /// Hit-tests all `KakeamiGizmo` controls at `cursor_scr` (`Seed` / `1:1` buttons win over `Origin`,
 /// and circular/diamond handles pick the nearest Euclidean target within `>= 14 px`).
 pub fn hit_test(doc: &Document, k: &KakeamiLayer, xf: &CanvasViewXform, ray_sign: f32, cursor_scr: Pos2) -> Option<KakeamiHandle> {
+    hit_test_with(doc, k, xf, ray_sign, cursor_scr, crate::gizmo_style::GizmoMetrics::default())
+}
+
+/// [`hit_test`] with the handle size chosen in the Nakama Dock settings.
+pub fn hit_test_with(
+    doc: &Document,
+    k: &KakeamiLayer,
+    xf: &CanvasViewXform,
+    ray_sign: f32,
+    cursor_scr: Pos2,
+    metrics: crate::gizmo_style::GizmoMetrics,
+) -> Option<KakeamiHandle> {
     let h = compute_handles(doc, k, xf, ray_sign);
     if h.seed_rect.expand(4.0).contains(cursor_scr) {
         return Some(KakeamiHandle::SeedButton);
@@ -228,11 +241,11 @@ pub fn hit_test(doc: &Document, k: &KakeamiLayer, xf: &CanvasViewXform, ray_sign
     };
 
     if has_density_axis(k) {
-        consider(h.density_fade_scr, DENSITY_HIT_RADIUS_PX, KakeamiHandle::DensityFade);
-        consider(h.density_cap_scr, DENSITY_HIT_RADIUS_PX, KakeamiHandle::DensityCap);
+        consider(h.density_fade_scr, metrics.density_hit_r, KakeamiHandle::DensityFade);
+        consider(h.density_cap_scr, metrics.density_hit_r, KakeamiHandle::DensityCap);
     }
-    consider(h.angle_scale_scr, HIT_RADIUS_PX, KakeamiHandle::AngleScale);
-    consider(h.origin_scr, ORIGIN_HIT_RADIUS_PX, KakeamiHandle::Origin);
+    consider(h.angle_scale_scr, metrics.hit_r, KakeamiHandle::AngleScale);
+    consider(h.origin_scr, metrics.origin_hit_r, KakeamiHandle::Origin);
 
     best.map(|(_, kind)| kind)
 }
@@ -346,7 +359,7 @@ pub fn pointer(gizmo: &mut KakeamiGizmoState, view: &KakeamiView<'_>, ev: Canvas
     match ev {
         CanvasToolEvent::Down { x, y, .. } => {
             let cursor_scr = view.view_xform.to_screen(x as f32, y as f32);
-            let hit = hit_test(doc, layer_k, &view.view_xform, gizmo.ray_sign, cursor_scr);
+            let hit = hit_test_with(doc, layer_k, &view.view_xform, gizmo.ray_sign, cursor_scr, view.metrics);
 
             match hit {
                 Some(KakeamiHandle::SeedButton) => {
@@ -467,7 +480,7 @@ pub fn hover_cursor(gizmo: &KakeamiGizmoState, view: &KakeamiView<'_>, cursor_sc
     }
     let doc = view.doc?;
     let (_, _, k) = active_target(view)?;
-    Some(match hit_test(doc, k, &view.view_xform, gizmo.ray_sign, cursor_scr)? {
+    Some(match hit_test_with(doc, k, &view.view_xform, gizmo.ray_sign, cursor_scr, view.metrics)? {
         KakeamiHandle::Origin => CursorIcon::AllScroll,
         KakeamiHandle::AngleScale => CursorIcon::Alias,
         KakeamiHandle::DensityFade | KakeamiHandle::DensityCap => CursorIcon::ResizeVertical,
@@ -486,18 +499,18 @@ pub fn draw(painter: &egui::Painter, gizmo: &KakeamiGizmoState, view: &KakeamiVi
 
     let h = compute_handles(doc, k, &view.view_xform, gizmo.ray_sign);
     let hover_scr = painter.ctx().input(|i| i.pointer.hover_pos());
-    let hovered_kind = hover_scr.and_then(|p| hit_test(doc, k, &view.view_xform, gizmo.ray_sign, p));
+    let hovered_kind = hover_scr.and_then(|p| hit_test_with(doc, k, &view.view_xform, gizmo.ray_sign, p, view.metrics));
     let active_kind = gizmo.drag.as_ref().map(|d| d.handle);
     let vis = |kind: KakeamiHandle| HandleVisualState::from_flags(hovered_kind == Some(kind), active_kind == Some(kind));
 
     // 1. Angle + Scale orange ray & diamond.
     draw_contrast_line(painter, h.origin_scr, h.angle_scale_scr, 1.8, COLOR_ANGLE);
     let angle_st = vis(KakeamiHandle::AngleScale);
-    draw_contrast_diamond(painter, h.angle_scale_scr, HANDLE_R_DEFAULT, COLOR_ANGLE, angle_st);
+    draw_contrast_diamond(painter, h.angle_scale_scr, view.metrics.handle_r, COLOR_ANGLE, angle_st);
 
     // 2. Origin blue circle (X, Y).
     let origin_st = vis(KakeamiHandle::Origin);
-    draw_contrast_circle(painter, h.origin_scr, ORIGIN_R_DEFAULT, COLOR_ORIGIN, origin_st);
+    crate::gizmo_style::draw_metric_circle(painter, h.origin_scr, view.metrics.origin_r, COLOR_ORIGIN, origin_st, view.metrics);
 
     // 3. Mini pill buttons below Origin: [Seed] and [1:1].
     draw_mini_pill_button(painter, h.seed_rect, "Seed", vis(KakeamiHandle::SeedButton), COLOR_ORIGIN);
@@ -508,8 +521,8 @@ pub fn draw(painter: &egui::Painter, gizmo: &KakeamiGizmoState, view: &KakeamiVi
         draw_contrast_dashed_line(painter, h.density_low_scr, h.density_high_scr, 1.8, COLOR_EMERALD);
         let fade_st = vis(KakeamiHandle::DensityFade);
         let cap_st = vis(KakeamiHandle::DensityCap);
-        draw_contrast_circle(painter, h.density_fade_scr, DENSITY_R_DEFAULT, COLOR_EMERALD, fade_st);
-        draw_contrast_square(painter, h.density_cap_scr, DENSITY_R_DEFAULT, COLOR_EMERALD, cap_st);
+        crate::gizmo_style::draw_metric_circle(painter, h.density_fade_scr, view.metrics.density_r, COLOR_EMERALD, fade_st, view.metrics);
+        draw_contrast_square(painter, h.density_cap_scr, view.metrics.density_r, COLOR_EMERALD, cap_st);
 
         if fade_st != HandleVisualState::Idle {
             draw_hud_pill(
@@ -574,6 +587,7 @@ mod tests {
             kakeami_tab_active: tab,
             panel_open: true,
             time_s,
+            metrics: Default::default(),
             view_xform: one_to_one(),
         }
     }

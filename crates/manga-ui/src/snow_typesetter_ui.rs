@@ -2768,15 +2768,21 @@ fn draw_style_card_name(ui: &mut egui::Ui, host: &mut dyn TypesetterHost, preset
     let text_rect = egui::Rect::from_min_max(egui::pos2(text_x0, card_rect.top()), egui::pos2(text_x1, card_rect.bottom()));
     let text_avail = text_rect.width();
     let sample = FontSampleSpec { family: &preset.font_family, text: &preset.name, size_pt: STYLE_NAME_PT, bold: preset.bold, italic: preset.italic };
-    if let Some([width, height]) = host.name_size(ui.ctx(), sample).filter(|[width, _]| *width <= text_avail) {
-        let target = egui::Rect::from_min_size(egui::pos2(text_rect.left(), (card_rect.center().y - height * 0.5).round()), vec2(width, height));
+    if let Some([width, height]) = host.name_size(ui.ctx(), sample) {
+        // The face is kept on a narrow dock: the granted width clips the tail, it does not
+        // downgrade the card to the plain label font.
+        let target = egui::Rect::from_min_size(
+            egui::pos2(text_rect.left(), (card_rect.center().y - height * 0.5).round()),
+            vec2(width.min(text_avail), height),
+        );
         host.paint_name(ui, sample, target, text_color);
     } else {
         let mut job = egui::text::LayoutJob::simple_singleline(preset.name.clone(), egui::FontId::proportional(11.0), text_color);
-        job.wrap.max_width = text_avail;
+        job.wrap.max_width = f32::INFINITY;
         job.wrap.break_anywhere = false;
         let galley = ui.painter().layout_job(job);
-        ui.painter().galley(egui::pos2(text_rect.left(), (card_rect.center().y - galley.size().y * 0.5).round()), galley, text_color);
+        let pos = egui::pos2(text_rect.left(), (card_rect.center().y - galley.size().y * 0.5).round());
+        ui.painter().with_clip_rect(text_rect).galley(pos, galley, text_color);
     }
 }
 
@@ -2790,7 +2796,9 @@ fn draw_style_card_body(
 ) {
     let card_body_rect =
         egui::Rect::from_min_max(egui::pos2(card_rect.left() + 15.0, card_rect.top()), egui::pos2(card_rect.right() - 54.0, card_rect.bottom()));
-    let response = ui.interact(card_body_rect, ui.scope_id().with(("typer_card_click", ctx.p_idx)), Sense::click());
+    let response = ui
+        .interact(card_body_rect, ui.scope_id().with(("typer_card_click", ctx.p_idx)), Sense::click())
+        .on_hover_text(&preset.name);
     if response.clicked() {
         selection.select = Some(ctx.p_idx);
     }

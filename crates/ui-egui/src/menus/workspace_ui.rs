@@ -252,8 +252,14 @@ fn delete_workspace(app: &mut PhotocraftApp, p: &Value) -> Result<Value, String>
 
 fn select_workspace(app: &mut PhotocraftApp, p: &Value) -> Result<Value, String> {
     let name = p.get("name").and_then(Value::as_str).ok_or("pass `name`")?.to_string();
+    // `Free` and `Clean` are the built-in manga modes; neither is stored as a workspace.
+    if crate::manga_seam::is_virtual_workspace(&name) {
+        crate::manga_seam::select_virtual_workspace(app, &name);
+        return Ok(json!({"workspace": name}));
+    }
     if PRESETS.contains(&name.as_str()) {
         app.ui.workspace = name.clone();
+        crate::manga_seam::clear_workspace_snapshot(app);
         crate::menus::apply_workspace(app);
         return Ok(json!({"workspace": name}));
     }
@@ -261,13 +267,26 @@ fn select_workspace(app: &mut PhotocraftApp, p: &Value) -> Result<Value, String>
         return Err(format!("no workspace \"{name}\""));
     }
     app.ui.workspace = name.clone();
+    if crate::manga_seam::workspace_preset(app, &name).is_some() {
+        crate::manga_seam::remember_layout_before_preset(app);
+    } else {
+        crate::manga_seam::clear_workspace_snapshot(app);
+    }
     apply_custom(app);
     Ok(json!({"workspace": name}))
 }
 
 /// Apply the current workspace when it is a saved one. Returns false for the built-in presets.
 pub fn apply_custom(app: &mut PhotocraftApp) -> bool {
-    let Some(ws) = app.session.prefs().workspaces.get(&app.ui.workspace).cloned() else {
+    let name = app.ui.workspace.clone();
+    if crate::manga_seam::is_virtual_workspace(&name) {
+        return crate::manga_seam::select_virtual_workspace(app, &name);
+    }
+    // Seeded `Typeset` / `Sfx` / `Prep` bodies carry a preset marker instead of a layout.
+    if crate::manga_seam::apply_workspace_preset(app, &name) {
+        return true;
+    }
+    let Some(ws) = app.session.prefs().workspaces.get(&name).cloned() else {
         crate::manga_seam::reset_manga_workspace(app);
         return false;
     };

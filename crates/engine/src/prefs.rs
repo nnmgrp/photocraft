@@ -1409,6 +1409,9 @@ pub struct Preferences {
     pub workspaces: BTreeMap<String, Value>,
     /// Window › Workspace › Lock Workspace: panels can't be moved.
     pub workspace_locked: bool,
+    /// The manga `Typeset` / `Sfx` / `Prep` workspaces were seeded once; a workspace the user
+    /// deletes afterwards stays deleted.
+    pub manga_workspaces_seeded: bool,
     /// The live panel layout (dock group heights, order, collapsed groups, open panels), saved
     /// as the user changes it and restored at launch when Workspace › Remember Workspace
     /// Changes is on. JSON owned by the shell.

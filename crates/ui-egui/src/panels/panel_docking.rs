@@ -663,8 +663,8 @@ fn run(app: &mut PhotocraftApp, command: DockCommand<String>) -> Result<Value, S
     }
     commit(app, workspace, returns);
     if let Some(panel) = &reveal {
-        if let Some((_, _, group)) = PANELS.iter().find(|p| p.0 == panel) {
-            app.ui.dock.set_collapsed(*group, false);
+        if let Some((_, _, group)) = all_panels().find(|p| p.0 == panel) {
+            app.ui.dock.set_collapsed(group, false);
         }
         app.ui.docking_reveal = Some(panel.clone());
         reveal_group(app, panel);
@@ -867,7 +867,7 @@ fn show_layout(app: &mut PhotocraftApp, ui: &mut egui::Ui, dock_only: bool) {
                 craft_ui::docking::PanelLimits { min: egui::vec2(220.0, 0.0), max: egui::vec2(1_000_000.0, 0.0) }
             } else {
                 // The native group's smallest height, tab strip included.
-                let group = PANELS.iter().find(|p| p.0 == id).map(|p| p.2).or_else(|| crate::manga_seam::panel_group(id));
+                let group = all_panels().find(|p| p.0 == id).map(|p| p.2).or_else(|| crate::manga_seam::panel_group(id));
                 let height = group.map_or(80.0, |g| g.min_height() - strip);
                 craft_ui::docking::PanelLimits { min: egui::vec2(220.0, height), ..Default::default() }
             }
@@ -1149,23 +1149,23 @@ fn body(app: &mut PhotocraftApp, ui: &mut egui::Ui, id: &str) {
     if crate::manga_seam::render_panel(app, ui, id) {
         return;
     }
-    let Some((_, label, group)) = PANELS.iter().find(|p| p.0 == id) else { return };
+    let Some((_, label, group)) = all_panels().find(|p| p.0 == id) else { return };
     let pro = crate::theme::Tokens::get(ui.ctx()).pro;
-    let Some(tab) = group.tabs(pro).iter().position(|name| name == label) else { return };
+    let Some(tab) = group.tabs(pro).iter().position(|name| *name == label) else { return };
     // The native group's selected tab is this panel while its body draws, so a custom group
     // holding several of the group's panels keeps the selection `sync_visibility` chose.
     let shown = std::mem::replace(group.tab_mut(&mut app.ui.dock_tabs), tab);
     if group.scrolls_itself(tab) {
         ui.set_min_height(ui.available_height().max(0.0));
-        crate::panels::dock_body(app, ui, *group, tab);
+        crate::panels::dock_body(app, ui, group, tab);
     } else {
-        crate::panels::offer_color_field_fill(ui, pro, *group, tab);
+        crate::panels::offer_color_field_fill(ui, pro, group, tab);
         // No scroll fade: it darkens real colours, swatches and previews at the edge (#2726).
         ui.spacing_mut().scroll.fade.strength = 0.0;
         egui::ScrollArea::vertical()
             .id_salt(("shared-panel-body", id))
             .auto_shrink([false, false])
-            .show(ui, |ui| crate::panels::dock_body(app, ui, *group, tab));
+            .show(ui, |ui| crate::panels::dock_body(app, ui, group, tab));
     }
     let selected = *group.tab_mut(&mut app.ui.dock_tabs);
     if selected == tab {
@@ -1334,8 +1334,8 @@ fn reveal_group(app: &mut PhotocraftApp, panel: &str) {
         let members = group_members(&workspace.layout, panel);
         app.ui.docking_collapsed.retain(|id| !members.contains(id));
         for id in members {
-            if let Some((_, _, group)) = PANELS.iter().find(|p| p.0 == id) {
-                app.ui.dock.set_collapsed(*group, false);
+            if let Some((_, _, group)) = all_panels().find(|p| p.0 == id) {
+                app.ui.dock.set_collapsed(group, false);
             }
         }
     }
@@ -1353,14 +1353,25 @@ pub(crate) fn rail_click(app: &mut PhotocraftApp, group: Group) {
     let Some(workspace) = app.ui.docking.as_ref() else { return };
     let layout = &workspace.layout;
     let floating = all_panels().filter(|p| p.2 == group).any(|p| floats(layout, p.0));
-    let existing = all_panels().find(|p| p.2 == group && layout.contains(&p.0.to_owned())).map(|p| p.0);
-    let panel = existing.or_else(|| group.tabs(app.ui.theme.is_pro()).get(*group.tab_mut(&mut app.ui.dock_tabs)).and_then(|label| normalize(label)));
+    let present: Vec<String> = all_panels().filter(|p| p.2 == group && layout.contains(&p.0.to_owned())).map(|p| p.0.to_owned()).collect();
+    let existing = present.first().cloned();
+    let collapsed = collapsed_members(app, layout);
+    let panel = existing.clone().or_else(|| {
+        group.tabs(app.ui.theme.is_pro()).get(*group.tab_mut(&mut app.ui.dock_tabs)).and_then(|label| normalize(label)).map(str::to_owned)
+    });
     if let Some(panel) = panel {
-        let result = if existing.is_some() && rail_on(app, group) {
-            if floating {
+        // With one native group split over several tab groups (`Manga` in Typeset), a click
+        // unfolds every folded group first and only folds once all present panels are open.
+        let any_collapsed = present.iter().any(|id| collapsed.contains(id));
+        let result = if existing.is_some() {
+            if any_collapsed {
+                set_group_collapsed(app, group, false);
+                Ok(json!({}))
+            } else if floating {
                 group_command(app, &json!({"panel": panel, "operation":"close"}))
             } else {
-                group_command(app, &json!({"panel": panel, "operation":"collapse"}))
+                set_group_collapsed(app, group, true);
+                Ok(json!({}))
             }
         } else {
             dock_command(app, "window.panel.activate", &json!({"panel":panel}))
@@ -1369,6 +1380,45 @@ pub(crate) fn rail_click(app: &mut PhotocraftApp, group: Group) {
             app.ui.status = error;
         }
     }
+}
+
+/// Folds or unfolds every present tab group of a native group; the rail and `Window` share it.
+fn set_group_collapsed(app: &mut PhotocraftApp, group: Group, collapsed: bool) {
+    let Some(workspace) = app.ui.docking.as_ref() else { return };
+    let members: Vec<String> = all_panels().filter(|p| p.2 == group && workspace.layout.contains(&p.0.to_owned())).map(|p| p.0.to_owned()).collect();
+    if members.is_empty() {
+        return;
+    }
+    if collapsed {
+        app.ui.docking_collapsed.extend(members.iter().cloned());
+    } else {
+        app.ui.docking_collapsed.retain(|id| !members.contains(id));
+        app.ui.docking_reveal = members.first().cloned();
+    }
+    for id in &members {
+        if let Some((_, _, native)) = all_panels().find(|p| p.0 == id) {
+            app.ui.dock.set_collapsed(native, collapsed);
+        }
+    }
+    sync_visibility(app);
+}
+
+/// Is `panel` part of the layout and not folded to its tab strip?
+pub(crate) fn panel_visible(app: &PhotocraftApp, id: &str) -> bool {
+    let Some(workspace) = &app.ui.docking else { return false };
+    workspace.layout.contains(&id.to_owned()) && !collapsed_members(app, &workspace.layout).contains(id)
+}
+
+/// The left (`Side::Start`) dock column holds more than one tab group.
+pub(crate) fn left_dock_has_split(app: &PhotocraftApp) -> bool {
+    fn groups(node: &Node<String>) -> usize {
+        match node {
+            Node::Dock { side: Side::Start, columns } => columns.iter().map(|column| column.groups.len()).sum(),
+            Node::Split { first, second, .. } => groups(first) + groups(second),
+            _ => 0,
+        }
+    }
+    app.ui.docking.as_ref().and_then(|workspace| workspace.layout.root.as_ref()).is_some_and(|root| groups(root) > 1)
 }
 
 /// The docked tab groups, top to bottom, without the canvas.
@@ -1624,7 +1674,7 @@ pub(crate) fn prepare_legacy_update(
         dock.map(|d| Group::ALL.into_iter().filter(|g| d.is_collapsed(*g) != app.ui.dock.is_collapsed(*g)).collect()).unwrap_or_default();
     if !clear_collapse.is_empty()
         && root_groups(&current.layout).iter().any(|ids| {
-            let groups: std::collections::HashSet<_> = ids.iter().filter_map(|id| PANELS.iter().find(|p| p.0 == id).map(|p| p.2)).collect();
+            let groups: std::collections::HashSet<_> = ids.iter().filter_map(|id| all_panels().find(|p| p.0 == id).map(|p| p.2)).collect();
             groups.len() > 1
         })
     {
@@ -1758,7 +1808,7 @@ impl craft_ui::docking::DockContent<String> for PanelContent<'_> {
         }
     }
     fn dock_heights(&self, id: &String) -> Option<DockHeights> {
-        let group = PANELS.iter().find(|p| p.0 == id).map(|p| p.2).or_else(|| crate::manga_seam::panel_group(id))?;
+        let group = all_panels().find(|p| p.0 == id).map(|p| p.2).or_else(|| crate::manga_seam::panel_group(id))?;
         let body = |height: f32| (height - self.strip).max(0.0);
         let fill = if self.fillers.contains(id) { body(group.preferred_fill()).max(1.0) } else { 0.0 };
         Some(DockHeights::new(body(group.default_height())).compact(body(group.compact_height())).fill(fill))

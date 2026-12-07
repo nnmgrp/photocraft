@@ -374,16 +374,19 @@ pub(crate) fn paint_name(ui: &egui::Ui, style: &NameStyle<'_>, rect: Rect, color
         let mut job = egui::text::LayoutJob::default();
         let format = egui::TextFormat { font_id: egui::FontId::proportional(style.size), color, italics: style.italic, ..Default::default() };
         job.append(style.text, 0.0, format);
-        job.wrap.max_width = rect.width();
+        job.wrap.max_width = f32::INFINITY;
         let galley = ui.painter().layout_job(job);
         let y = snap(ui.ctx(), rect.center().y - galley.size().y / 2.0);
         let target = Rect::from_min_size(pos2(snap(ui.ctx(), rect.left()), y), galley.size());
-        ui.painter().galley(target.min, galley, color);
+        ui.painter().with_clip_rect(rect).galley(target.min, galley, color);
         return;
     };
     let [w, h] = sample.size;
     let target = Rect::from_min_size(pos2(snap(ui.ctx(), rect.left()), snap(ui.ctx(), rect.center().y - h / 2.0)), vec2(w, h));
-    ui.painter().image(sample.texture.id(), target, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), color);
+    // The rect is the space the caller granted: a sample wider than it keeps its face and has
+    // only its tail clipped, instead of falling back to the plain label font.
+    let painter = ui.painter().with_clip_rect(rect);
+    painter.image(sample.texture.id(), target, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), color);
 }
 
 /// Paint a multi-line sample centred in `rect`, scaled down to fit.

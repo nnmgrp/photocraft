@@ -11,7 +11,8 @@ use egui::{Area, Button, Color32, Context, CursorIcon, Frame, Id, Margin, Order,
 use serde::{Deserialize, Serialize};
 
 use crate::comic_canvas_capsule::CapsuleOutput;
-use crate::manga_rooms::MangaRoom;
+use crate::gizmo_style::GizmoSizePreset;
+use crate::manga_rooms::{CLEAN_WORKSPACE, FREE_WORKSPACE};
 
 /// `panel_layout` key the host persists [`NakamaDockConfig`] under.
 pub const CONFIG_KEY: &str = "nakamaDock";
@@ -88,6 +89,8 @@ pub struct NakamaDockConfig {
     pub show_tool_icons: bool,
     /// The Rooms chips can be hidden for an even smaller dock; the room itself keeps applying.
     pub show_rooms: bool,
+    /// Handle size the canvas gizmos draw with.
+    pub gizmo_size: GizmoSizePreset,
     /// Normalised `0..=1` position of the joined island inside the canvas.
     pub floating_rel_pos: [f32; 2],
     /// Normalised `0..=1` position of the floating locker inside the canvas.
@@ -123,6 +126,7 @@ impl Default for NakamaDockConfig {
             dim_during_stroke: true,
             show_tool_icons: true,
             show_rooms: true,
+            gizmo_size: GizmoSizePreset::Large,
             floating_rel_pos: [0.5, 0.85],
             locker_rel_pos: [0.04, 0.25],
         }
@@ -169,8 +173,19 @@ pub enum NakamaActiveTool {
     Other,
 }
 
+/// One chip in the dock's Rooms section, supplied by the host.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NakamaWorkspaceChip {
+    /// Saved workspace name, or `Free` / `Clean`.
+    pub id: String,
+    /// Shown label; `Free` / `Clean` are localised by the dock.
+    pub label: String,
+    /// The workspace is the one `app.ui.workspace` currently names.
+    pub active: bool,
+}
+
 /// Everything the dock needs from the host for one frame (read-only).
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct NakamaView {
     pub canvas_rect: Rect,
     pub is_stroke_active: bool,
@@ -179,12 +194,14 @@ pub struct NakamaView {
     pub foreground: [f32; 4],
     /// Clear mode of the active Brush/Pencil.
     pub clear_active: bool,
-    /// The active Manga Room, highlighted in the Rooms chips.
-    pub active_room: MangaRoom,
+    /// Chips in the Rooms section: `Free`, `Clean` and every saved workspace.
+    pub workspaces: Vec<NakamaWorkspaceChip>,
+    /// The active workspace is a manga layout preset, so hiding the chips returns to `Free`.
+    pub preset_active: bool,
 }
 
 /// Deferred actions the host performs after drawing the dock.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NakamaAction {
     SelectBalloon,
     SelectScreentone,
@@ -194,7 +211,7 @@ pub enum NakamaAction {
     SetBlack,
     SetWhite,
     ToggleClear,
-    SelectRoom(MangaRoom),
+    SelectWorkspace(String),
     ResetPosition,
     ConfigChanged,
 }
@@ -304,7 +321,7 @@ const TOOLS_SPEC: [(&str, fn() -> &'static str, NakamaAction); 5] = [
     ("SFX", || tl!("SFX tool"), NakamaAction::SelectSfx),
 ];
 
-fn paint_tool_icon(ui: &Ui, rect: Rect, action: NakamaAction, ink: Color32) {
+fn paint_tool_icon(ui: &Ui, rect: Rect, action: &NakamaAction, ink: Color32) {
     let p = ui.painter();
     let c = rect.center();
     let r = (rect.width().min(rect.height()) * 0.32).max(5.0);
@@ -373,7 +390,7 @@ fn paint_tool_icon(ui: &Ui, rect: Rect, action: NakamaAction, ink: Color32) {
     }
 }
 
-fn action_button(ui: &mut Ui, show_icon: bool, label: &str, tip: &str, active: bool, action: NakamaAction, out: &mut NakamaDockOutput) {
+fn action_button(ui: &mut Ui, show_icon: bool, label: &str, tip: &str, active: bool, action: &NakamaAction, out: &mut NakamaDockOutput) {
     let response = if show_icon {
         let (rect, response) = ui.allocate_exact_size(vec2(BUTTON, BUTTON), Sense::click());
         let visuals = ui.style().interact_selectable(&response, active);
@@ -399,13 +416,13 @@ fn action_button(ui: &mut Ui, show_icon: bool, label: &str, tip: &str, active: b
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tip));
     let response = response.on_hover_text(tip);
     #[cfg(test)]
-    out.hit_targets.push((response.rect, action));
+    out.hit_targets.push((response.rect, action.clone()));
     if response.clicked() {
-        out.actions.push(action);
+        out.actions.push(action.clone());
     }
 }
 
-fn color_tile(ui: &mut Ui, fill: Color32, label: &str, tip: &str, active: bool, action: NakamaAction, out: &mut NakamaDockOutput) {
+fn color_tile(ui: &mut Ui, fill: Color32, label: &str, tip: &str, active: bool, action: &NakamaAction, out: &mut NakamaDockOutput) {
     let mut button = Button::new(RichText::new(label).small().color(if fill.r() as u16 + fill.g() as u16 + fill.b() as u16 > 380 { Color32::BLACK } else { Color32::WHITE }))
         .fill(fill);
     if active {
@@ -413,13 +430,13 @@ fn color_tile(ui: &mut Ui, fill: Color32, label: &str, tip: &str, active: bool, 
     }
     let response = ui.add_sized([TILE, TILE], button).on_hover_text(tip);
     #[cfg(test)]
-    out.hit_targets.push((response.rect, action));
+    out.hit_targets.push((response.rect, action.clone()));
     if response.clicked() {
-        out.actions.push(action);
+        out.actions.push(action.clone());
     }
 }
 
-fn tool_matches_action(active: NakamaActiveTool, action: NakamaAction) -> bool {
+fn tool_matches_action(active: NakamaActiveTool, action: &NakamaAction) -> bool {
     matches!(
         (active, action),
         (NakamaActiveTool::Balloon, NakamaAction::SelectBalloon)
@@ -432,21 +449,21 @@ fn tool_matches_action(active: NakamaActiveTool, action: NakamaAction) -> bool {
 
 fn show_tools_in_rows(ui: &mut Ui, show_icons: bool, view: &NakamaView, out: &mut NakamaDockOutput, cols: Option<usize>) {
     ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
-    let draw_item = |ui: &mut Ui, label: &str, tip_fn: fn() -> &'static str, action: NakamaAction, out: &mut NakamaDockOutput| {
+    let draw_item = |ui: &mut Ui, label: &str, tip_fn: fn() -> &'static str, action: &NakamaAction, out: &mut NakamaDockOutput| {
         action_button(ui, show_icons, label, tip_fn(), tool_matches_action(view.active_tool, action), action, out);
     };
     match cols {
         None => {
-            for &(label, tip_fn, action) in &TOOLS_SPEC {
-                draw_item(ui, label, tip_fn, action, out);
+            for (label, tip_fn, action) in &TOOLS_SPEC {
+                draw_item(ui, label, *tip_fn, action, out);
             }
         }
         Some(per_row) => {
             for chunk in TOOLS_SPEC.chunks(per_row.max(1)) {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
-                    for &(label, tip_fn, action) in chunk {
-                        draw_item(ui, label, tip_fn, action, out);
+                    for (label, tip_fn, action) in chunk {
+                        draw_item(ui, label, *tip_fn, action, out);
                     }
                 });
             }
@@ -458,53 +475,61 @@ fn show_colors_in_row(ui: &mut Ui, view: &NakamaView, out: &mut NakamaDockOutput
     ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
     let black = view.foreground[0] < 0.25 && view.foreground[1] < 0.25 && view.foreground[2] < 0.25;
     let white = view.foreground[0] > 0.75 && view.foreground[1] > 0.75 && view.foreground[2] > 0.75;
-    color_tile(ui, Color32::BLACK, "K", tl!("Set black foreground"), black && !view.clear_active, NakamaAction::SetBlack, out);
-    color_tile(ui, Color32::WHITE, "W", tl!("Set white foreground"), white && !view.clear_active, NakamaAction::SetWhite, out);
+    color_tile(ui, Color32::BLACK, "K", tl!("Set black foreground"), black && !view.clear_active, &NakamaAction::SetBlack, out);
+    color_tile(ui, Color32::WHITE, "W", tl!("Set white foreground"), white && !view.clear_active, &NakamaAction::SetWhite, out);
     color_tile(
         ui,
         if view.clear_active { Color32::from_rgb(70, 130, 220) } else { Color32::from_gray(58) },
         "C",
         tl!("Erase (clear mode)"),
         view.clear_active,
-        NakamaAction::ToggleClear,
+        &NakamaAction::ToggleClear,
         out,
     );
 }
 
-const ROOMS_SPEC: [(MangaRoom, &str, fn() -> &'static str); 5] = [
-    (MangaRoom::Free, "Free", || tl!("Free room")),
-    (MangaRoom::Clean, "Clean", || tl!("Clean room")),
-    (MangaRoom::Typeset, "Typeset", || tl!("Typesetting room")),
-    (MangaRoom::SfxAndTones, "Sfx", || tl!("SFX and tones room")),
-    (MangaRoom::PrintPrep, "Prep", || tl!("Print preparation room")),
-];
+fn chip_label(chip: &NakamaWorkspaceChip) -> String {
+    match chip.id.as_str() {
+        FREE_WORKSPACE => tl!("Free").to_owned(),
+        CLEAN_WORKSPACE => tl!("Clean").to_owned(),
+        _ => chip.label.clone(),
+    }
+}
+
+fn chip_hint(chip: &NakamaWorkspaceChip) -> String {
+    match chip.id.as_str() {
+        FREE_WORKSPACE => tl!("Free room").to_owned(),
+        CLEAN_WORKSPACE => tl!("Clean room").to_owned(),
+        _ => format!("{}: {}", tl!("Workspace"), chip.label),
+    }
+}
 
 fn show_rooms_in_rows(ui: &mut Ui, view: &NakamaView, out: &mut NakamaDockOutput, cols: Option<usize>) {
     ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
-    let draw_chip = |ui: &mut Ui, room: MangaRoom, label: &str, tip: &str, out: &mut NakamaDockOutput| {
-        let mut button = Button::new(RichText::new(label).small());
-        if view.active_room == room {
+    let draw_chip = |ui: &mut Ui, chip: &NakamaWorkspaceChip, out: &mut NakamaDockOutput| {
+        let mut button = Button::new(RichText::new(chip_label(chip)).small());
+        if chip.active {
             button = button.fill(ui.visuals().selection.bg_fill);
         }
-        let response = ui.add_sized([CHIP, BUTTON], button).on_hover_text(tip);
+        let response = ui.add_sized([CHIP, BUTTON], button).on_hover_text(chip_hint(chip));
         #[cfg(test)]
-        out.hit_targets.push((response.rect, NakamaAction::SelectRoom(room)));
+        out.hit_targets.push((response.rect, NakamaAction::SelectWorkspace(chip.id.clone())));
         if response.clicked() {
-            out.actions.push(NakamaAction::SelectRoom(room));
+            out.actions.push(NakamaAction::SelectWorkspace(chip.id.clone()));
         }
     };
     match cols {
         None => {
-            for &(room, label, tip_fn) in &ROOMS_SPEC {
-                draw_chip(ui, room, label, tip_fn(), out);
+            for chip in &view.workspaces {
+                draw_chip(ui, chip, out);
             }
         }
         Some(per_row) => {
-            for chunk in ROOMS_SPEC.chunks(per_row.max(1)) {
+            for chunk in view.workspaces.chunks(per_row.max(1)) {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
-                    for &(room, label, tip_fn) in chunk {
-                        draw_chip(ui, room, label, tip_fn(), out);
+                    for chip in chunk {
+                        draw_chip(ui, chip, out);
                     }
                 });
             }
@@ -530,7 +555,7 @@ fn visible_sections(config: &NakamaDockConfig) -> Vec<NakamaDockSection> {
     config.section_order.iter().copied().filter(|section| config.show_rooms || *section != NakamaDockSection::Rooms).collect()
 }
 
-fn settings_menu(ui: &mut Ui, config: &mut NakamaDockConfig, active_room: MangaRoom, actions: &mut Vec<NakamaAction>) -> bool {
+fn settings_menu(ui: &mut Ui, config: &mut NakamaDockConfig, view: &NakamaView, actions: &mut Vec<NakamaAction>) -> bool {
     let mut changed = false;
     ui.set_min_width(240.0);
     ui.label(RichText::new(tl!("Nakama Dock")).strong());
@@ -571,11 +596,17 @@ fn settings_menu(ui: &mut Ui, config: &mut NakamaDockConfig, active_room: MangaR
     changed |= ui.add(Slider::new(&mut config.idle_opacity, 0.25..=1.0).text(tl!("Idle opacity"))).changed();
     changed |= ui.checkbox(&mut config.dim_during_stroke, tl!("Dim while drawing")).changed();
     changed |= ui.checkbox(&mut config.show_tool_icons, tl!("Show tool icons")).changed();
+    ui.separator();
+    ui.label(RichText::new(tl!("Gizmo size")).small());
+    for preset in GizmoSizePreset::ALL {
+        changed |= ui.radio_value(&mut config.gizmo_size, preset, preset.label()).clicked();
+    }
+    ui.separator();
     let rooms_were_shown = config.show_rooms;
     changed |= ui.checkbox(&mut config.show_rooms, tl!("Show rooms")).changed();
-    if rooms_were_shown && !config.show_rooms && active_room != MangaRoom::Free {
+    if rooms_were_shown && !config.show_rooms && view.preset_active {
         // Returning to Free restores the manual layout instead of locking the user in a preset.
-        actions.push(NakamaAction::SelectRoom(MangaRoom::Free));
+        actions.push(NakamaAction::SelectWorkspace(FREE_WORKSPACE.to_owned()));
     }
     ui.separator();
     if ui.button(tl!("Collapse to tab")).clicked() {
@@ -608,7 +639,7 @@ pub fn show_inline(ui: &mut Ui, config: &mut NakamaDockConfig, view: &NakamaView
         ui.separator();
         let mut menu_changed = false;
         ui.menu_button("⚙", |ui| {
-            menu_changed = settings_menu(ui, config, view.active_room, &mut out.actions);
+            menu_changed = settings_menu(ui, config, view, &mut out.actions);
         });
         out.config_changed |= menu_changed;
     });
@@ -726,7 +757,7 @@ pub fn show(
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 let mut menu_changed = false;
                                 ui.menu_button("⚙", |ui| {
-                                    menu_changed = settings_menu(ui, config, view.active_room, &mut inner.actions);
+                                    menu_changed = settings_menu(ui, config, view, &mut inner.actions);
                                 });
                                 inner.config_changed |= menu_changed;
                             });
@@ -791,7 +822,11 @@ mod tests {
             active_tool: NakamaActiveTool::Other,
             foreground: [0.0, 0.0, 0.0, 1.0],
             clear_active: false,
-            active_room: MangaRoom::Free,
+            workspaces: ["Free", "Clean", "Typeset", "Sfx", "Prep"]
+                .into_iter()
+                .map(|id| NakamaWorkspaceChip { id: id.to_owned(), label: id.to_owned(), active: id == "Free" })
+                .collect(),
+            preset_active: false,
         }
     }
 
@@ -935,7 +970,7 @@ mod tests {
         // pass so the widget ids and hit areas stay identical.
         let layout = frame(&ctx, &mut config, &view, Vec::new());
         assert_eq!(layout.hit_targets.len(), 13, "five tools, three colour tiles and five rooms");
-        assert_eq!(layout.hit_targets.iter().filter(|(_, action)| matches!(action, NakamaAction::SelectRoom(_))).count(), 5);
+        assert_eq!(layout.hit_targets.iter().filter(|(_, action)| matches!(action, NakamaAction::SelectWorkspace(_))).count(), 5);
         for (rect, expected) in layout.hit_targets.clone() {
             let out = click(&ctx, &mut config, &view, rect.center());
             assert!(out.actions.contains(&expected), "{expected:?} not emitted by a click at {:?}: {:?}", rect.center(), out.actions);
@@ -950,7 +985,7 @@ mod tests {
         let view = view();
         let layout = frame(&ctx, &mut config, &view, Vec::new());
         assert_eq!(layout.hit_targets.len(), 8, "five tools and three colour tiles");
-        assert!(!layout.hit_targets.iter().any(|(_, action)| matches!(action, NakamaAction::SelectRoom(_))));
+        assert!(!layout.hit_targets.iter().any(|(_, action)| matches!(action, NakamaAction::SelectWorkspace(_))));
     }
 
     /// ТЗ-2 Задача 3: the macOS-style pinned card keeps a safe 24 px bottom margin (the card

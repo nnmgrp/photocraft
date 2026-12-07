@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 use egui::{Color32, Pos2, Rect, Stroke, Vec2, vec2};
+use serde::{Deserialize, Serialize};
 
 /// Standard pen-friendly handle hit radius (`14.0..=16.0 px`).
 pub const HIT_RADIUS_PX: f32 = 15.0;
@@ -20,6 +21,117 @@ pub const HANDLE_R_DEFAULT: f32 = 8.5;
 pub const ORIGIN_R_DEFAULT: f32 = 9.0;
 /// Visual radius for Density Map endpoints.
 pub const DENSITY_R_DEFAULT: f32 = 8.0;
+
+/// Handle size preset offered in the Nakama Dock settings.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum GizmoSizePreset {
+    /// Smallest core with a hairline halo, for stylus work on dense art.
+    Compact,
+    /// Middle ground between the old small handles and the pen-friendly large ones.
+    Medium,
+    /// The pen-friendly handles the gizmos shipped with.
+    #[default]
+    Large,
+}
+
+impl GizmoSizePreset {
+    /// Every preset in settings order.
+    pub const ALL: [GizmoSizePreset; 3] = [GizmoSizePreset::Compact, GizmoSizePreset::Medium, GizmoSizePreset::Large];
+
+    /// Localised settings label.
+    pub fn label(self) -> &'static str {
+        match self {
+            GizmoSizePreset::Compact => tl!("Compact"),
+            GizmoSizePreset::Medium => tl!("Medium"),
+            GizmoSizePreset::Large => tl!("Large"),
+        }
+    }
+
+    /// The radii, hit targets and contrast widths this preset draws with.
+    pub fn metrics(self) -> GizmoMetrics {
+        match self {
+            GizmoSizePreset::Compact => GizmoMetrics {
+                handle_r: 4.8,
+                origin_r: 5.5,
+                density_r: 4.5,
+                hit_r: 11.0,
+                origin_hit_r: 11.5,
+                density_hit_r: 10.5,
+                line_w: 1.2,
+                halo_w: 1.2,
+                shadow_w: 1.0,
+            },
+            GizmoSizePreset::Medium => GizmoMetrics {
+                handle_r: 6.5,
+                origin_r: 7.0,
+                density_r: 6.2,
+                hit_r: 13.0,
+                origin_hit_r: 13.5,
+                density_hit_r: 12.5,
+                line_w: 1.4,
+                halo_w: 1.6,
+                shadow_w: 2.0,
+            },
+            GizmoSizePreset::Large => GizmoMetrics {
+                handle_r: HANDLE_R_DEFAULT,
+                origin_r: ORIGIN_R_DEFAULT,
+                density_r: DENSITY_R_DEFAULT,
+                hit_r: HIT_RADIUS_PX,
+                origin_hit_r: ORIGIN_HIT_RADIUS_PX,
+                density_hit_r: DENSITY_HIT_RADIUS_PX,
+                line_w: 1.6,
+                halo_w: 2.0,
+                shadow_w: 3.2,
+            },
+        }
+    }
+}
+
+/// Core radii, grab radii and contrast widths one gizmo size draws with. The core and the halo
+/// scale separately so `Compact` keeps a readable colour fill instead of a white ring.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GizmoMetrics {
+    pub handle_r: f32,
+    pub origin_r: f32,
+    pub density_r: f32,
+    pub hit_r: f32,
+    pub origin_hit_r: f32,
+    pub density_hit_r: f32,
+    /// Guide and outline stroke.
+    pub line_w: f32,
+    /// White halo added around the stroke.
+    pub halo_w: f32,
+    /// Drop shadow offset under a filled handle.
+    pub shadow_w: f32,
+}
+
+impl Default for GizmoMetrics {
+    fn default() -> Self {
+        GizmoSizePreset::Large.metrics()
+    }
+}
+
+/// Draws a double-contrast circle whose halo comes from `metrics`, so `Compact` does not let the
+/// white ring eat the colour core.
+pub fn draw_metric_circle(painter: &egui::Painter, center: Pos2, base_r: f32, fill: Color32, state: HandleVisualState, metrics: GizmoMetrics) {
+    let r = base_r.max(3.0) * state.scale();
+    let halo = metrics.halo_w;
+    match state {
+        HandleVisualState::Active => {
+            painter.circle_stroke(center, r + halo + 2.8, Stroke::new(2.2, ACTIVE_RING));
+        }
+        HandleVisualState::Hover => {
+            let glow = Color32::from_rgba_unmultiplied(fill.r(), fill.g(), fill.b(), 105);
+            painter.circle_stroke(center, r + halo + 2.4, Stroke::new(3.0, glow));
+        }
+        HandleVisualState::Idle => {}
+    }
+    painter.circle_filled(center + vec2(0.0, metrics.shadow_w * 0.3), r + halo + metrics.shadow_w, SOFT_SHADOW);
+    painter.circle_filled(center, r + halo, Color32::WHITE);
+    painter.circle_filled(center, r + halo * 0.45, DARK_OUTLINE);
+    painter.circle_filled(center, (r - halo * 0.35).max(2.0), opaque(fill));
+}
 
 const DARK_OUTLINE: Color32 = Color32::from_rgb(20, 24, 30);
 const HALO_LINE: Color32 = Color32::from_rgba_premultiplied(224, 224, 224, 224);

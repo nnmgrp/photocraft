@@ -947,6 +947,8 @@ pub fn apply_workspace(app: &mut PhotocraftApp) {
     if crate::workspace_ui::apply_custom(app) {
         return;
     }
+    // A built-in preset replaces the manual layout, so `Free` has nothing left to restore.
+    crate::manga_seam::reset_manga_workspace(app);
     // Presets use the default group order, heights and tabs (Reset brings everything back).
     app.ui.dock = Default::default();
     app.ui.docking_reveal = None;

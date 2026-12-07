@@ -25,7 +25,7 @@ use photocraft_text::TextEngine;
 use serde_json::json;
 
 use crate::gizmo_style::{
-    self, GizmoMetrics, HIT_RADIUS_PX, HandleVisualState, draw_contrast_circle, draw_contrast_closed_loop,
+    GizmoMetrics, HandleVisualState, draw_contrast_circle, draw_contrast_closed_loop,
     draw_contrast_dashed_line, draw_contrast_diamond, draw_contrast_line, draw_contrast_polyline, draw_contrast_square, draw_contrast_triangle,
     draw_hud_pill,
 };
@@ -34,7 +34,6 @@ use crate::theme::Tokens;
 use crate::view::{CanvasToolEvent, CanvasViewXform};
 use crate::{BridgeDocId, OutCommand};
 
-const HANDLE_HIT_PX: f32 = HIT_RADIUS_PX;
 const ARC_HIT_PX: f32 = 12.0;
 const ROTATE_STEM_PX: f32 = 24.0;
 const MIN_LIQUIFY_STEP_PX: f64 = 12.0;
@@ -383,14 +382,14 @@ fn halo_marker_scr(data: &SfxData, wc: [[f64; 2]; 4], xf: &CanvasViewXform) -> P
     mid + n * (data.line_effect.halo_width_px.max(0.0) * xf.zoom.max(0.05)).max(14.0)
 }
 
-fn halo_ring_dist(data: &SfxData, wc: [[f64; 2]; 4], xf: &CanvasViewXform, at_doc: [f64; 2]) -> Option<f32> {
+fn halo_ring_dist(data: &SfxData, wc: [[f64; 2]; 4], xf: &CanvasViewXform, at_doc: [f64; 2], hit_r: f32) -> Option<f32> {
     let p = xf.to_screen(at_doc[0] as f32, at_doc[1] as f32);
     let d = halo_marker_scr(data, wc, xf).distance(p);
-    (d <= HANDLE_HIT_PX).then_some(d)
+    (d <= hit_r).then_some(d)
 }
 
-fn hit_halo_ring(data: &SfxData, wc: [[f64; 2]; 4], xf: &CanvasViewXform, at_doc: [f64; 2]) -> bool {
-    halo_ring_dist(data, wc, xf, at_doc).is_some()
+fn hit_halo_ring(data: &SfxData, wc: [[f64; 2]; 4], xf: &CanvasViewXform, at_doc: [f64; 2], hit_r: f32) -> bool {
+    halo_ring_dist(data, wc, xf, at_doc, hit_r).is_some()
 }
 
 fn expressive_style(data: &SfxData) -> bool {
@@ -417,13 +416,13 @@ fn style_handle_scr(wc: [[f64; 2]; 4], xf: &CanvasViewXform) -> Pos2 {
     mid + n * 20.0
 }
 
-fn style_expressive_dist(data: &SfxData, wc: [[f64; 2]; 4], xf: &CanvasViewXform, at_doc: [f64; 2]) -> Option<f32> {
+fn style_expressive_dist(data: &SfxData, wc: [[f64; 2]; 4], xf: &CanvasViewXform, at_doc: [f64; 2], hit_r: f32) -> Option<f32> {
     if !expressive_style(data) {
         return None;
     }
     let p = xf.to_screen(at_doc[0] as f32, at_doc[1] as f32);
     let d = style_handle_scr(wc, xf).distance(p);
-    (d <= HANDLE_HIT_PX).then_some(d)
+    (d <= hit_r).then_some(d)
 }
 
 #[derive(Clone, Copy)]
@@ -463,17 +462,17 @@ fn kake_balance_knob_scr(data: &SfxData, wc: [[f64; 2]; 4], xf: &CanvasViewXform
 }
 
 /// `Some(true)` — gradient arrow endpoint, `Some(false)` — balance knob, `None` — no KakeEdge axis.
-fn hit_kake_axis(data: &SfxData, wc: [[f64; 2]; 4], xf: &CanvasViewXform, at_doc: [f64; 2]) -> Option<bool> {
+fn hit_kake_axis(data: &SfxData, wc: [[f64; 2]; 4], xf: &CanvasViewXform, at_doc: [f64; 2], hit_r: f32) -> Option<bool> {
     if !kake_edge_active(data) {
         return None;
     }
     let p = xf.to_screen(at_doc[0] as f32, at_doc[1] as f32);
     let g = kake_axis_geom(data, wc);
     let (_, _, arrow) = kake_axis_screen(&g, xf);
-    if arrow.distance(p) <= HANDLE_HIT_PX {
+    if arrow.distance(p) <= hit_r {
         return Some(true);
     }
-    if kake_balance_knob_scr(data, wc, xf).distance(p) <= HANDLE_HIT_PX {
+    if kake_balance_knob_scr(data, wc, xf).distance(p) <= hit_r {
         return Some(false);
     }
     None
@@ -541,7 +540,7 @@ fn flow_handle_screen(h: &SfxFlowNeedleHandle, xf: &CanvasViewXform) -> (Pos2, P
     (end_scr, knob_scr, dir_scr)
 }
 
-fn hit_flow_needle_handle(handles: &[SfxFlowNeedleHandle], xf: &CanvasViewXform, at_doc: [f64; 2]) -> Option<usize> {
+fn hit_flow_needle_handle(handles: &[SfxFlowNeedleHandle], xf: &CanvasViewXform, at_doc: [f64; 2], hit_r: f32) -> Option<usize> {
     if handles.is_empty() {
         return None;
     }
@@ -550,24 +549,24 @@ fn hit_flow_needle_handle(handles: &[SfxFlowNeedleHandle], xf: &CanvasViewXform,
     for (idx, h) in handles.iter().enumerate() {
         let (_, knob_scr, _) = flow_handle_screen(h, xf);
         let d = knob_scr.distance(p_scr);
-        if d <= HANDLE_HIT_PX && best.is_none_or(|(bd, _)| d < bd) {
+        if d <= hit_r && best.is_none_or(|(bd, _)| d < bd) {
             best = Some((d, idx));
         }
     }
     best.map(|(_, idx)| idx)
 }
 
-fn hit_shadow_knob(data: &SfxData, rb: [f64; 4], xf: &CanvasViewXform, at_doc: [f64; 2]) -> bool {
+fn hit_shadow_knob(data: &SfxData, rb: [f64; 4], xf: &CanvasViewXform, at_doc: [f64; 2], hit_r: f32) -> bool {
     if !data.vector_shadow.enabled {
         return false;
     }
     let (_, knob) = shadow_center_and_knob_doc(data, rb);
     let p_scr = xf.to_screen(at_doc[0] as f32, at_doc[1] as f32);
     let k_scr = xf.to_screen(knob[0] as f32, knob[1] as f32);
-    k_scr.distance(p_scr) <= HANDLE_HIT_PX + 2.0
+    k_scr.distance(p_scr) <= hit_r + 2.0
 }
 
-fn hit_spline_point(data: &SfxData, rb: [f64; 4], xf: &CanvasViewXform, at_doc: [f64; 2]) -> Option<usize> {
+fn hit_spline_point(data: &SfxData, rb: [f64; 4], xf: &CanvasViewXform, at_doc: [f64; 2], hit_r: f32) -> Option<usize> {
     if !data.spline.show_arc || data.spline.points.is_empty() {
         return None;
     }
@@ -576,7 +575,7 @@ fn hit_spline_point(data: &SfxData, rb: [f64; 4], xf: &CanvasViewXform, at_doc: 
     for (i, &lp) in data.spline.points.iter().enumerate() {
         let dp = spline_control_doc_pos(data, rb, lp);
         let d = xf.to_screen(dp[0] as f32, dp[1] as f32).distance(p_scr);
-        if d <= HANDLE_HIT_PX + 1.0 && best.is_none_or(|(bd, _)| d < bd) {
+        if d <= hit_r + 1.0 && best.is_none_or(|(bd, _)| d < bd) {
             best = Some((d, i));
         }
     }
@@ -650,9 +649,9 @@ fn point_in_quad(quad: [[f64; 2]; 4], p: [f64; 2]) -> bool {
 /// Real corner/edge handles and the rotation stem are tested first, so this only
 /// catches the empty ring surrounding a corner. Returning `Rotate` reuses the
 /// existing rotation drag logic in both `Resize` and `FreeTransform` modes.
-fn hit_corner_rotate_zone(world_corners: [[f64; 2]; 4], xf: &CanvasViewXform, p_scr: Pos2) -> bool {
-    let lo = HANDLE_HIT_PX;
-    let hi = HANDLE_HIT_PX + 18.0;
+fn hit_corner_rotate_zone(world_corners: [[f64; 2]; 4], xf: &CanvasViewXform, p_scr: Pos2, hit_r: f32) -> bool {
+    let lo = hit_r;
+    let hi = hit_r + 18.0;
     world_corners.iter().any(|&wc| {
         let c = xf.to_screen(wc[0] as f32, wc[1] as f32);
         let d = c.distance(p_scr);
@@ -667,29 +666,29 @@ enum FreeOrAccentHit {
     HaloRing,
 }
 
-fn hit_free_or_accent(data: &SfxData, rb: [f64; 4], world_corners: [[f64; 2]; 4], xf: &CanvasViewXform, at_doc: [f64; 2]) -> Option<FreeOrAccentHit> {
+fn hit_free_or_accent(data: &SfxData, rb: [f64; 4], world_corners: [[f64; 2]; 4], xf: &CanvasViewXform, at_doc: [f64; 2], hit_r: f32) -> Option<FreeOrAccentHit> {
     let p_scr = xf.to_screen(at_doc[0] as f32, at_doc[1] as f32);
     let mut best: Option<(f32, FreeOrAccentHit)> = None;
     let stem_doc = rotate_stem_doc(&data.free_transform, rb, xf);
     let stem_scr = xf.to_screen(stem_doc[0] as f32, stem_doc[1] as f32);
     let stem_d = stem_scr.distance(p_scr);
-    if stem_d <= HANDLE_HIT_PX {
+    if stem_d <= hit_r {
         best = Some((stem_d, FreeOrAccentHit::Free(FreeHandle::Rotate)));
     }
     for (pt, kind) in rest_box_points(rb) {
         let wp = apply_free_transform_point(&data.free_transform, rb, pt);
         let s = xf.to_screen(wp[0] as f32, wp[1] as f32);
         let d = s.distance(p_scr);
-        if d <= HANDLE_HIT_PX && best.is_none_or(|(bd, _)| d < bd) {
+        if d <= hit_r && best.is_none_or(|(bd, _)| d < bd) {
             best = Some((d, FreeOrAccentHit::Free(kind)));
         }
     }
-    if let Some(d) = style_expressive_dist(data, world_corners, xf, at_doc)
+    if let Some(d) = style_expressive_dist(data, world_corners, xf, at_doc, hit_r)
         && best.is_none_or(|(bd, _)| d <= bd)
     {
         best = Some((d, FreeOrAccentHit::StyleExpressive));
     }
-    if let Some(d) = halo_ring_dist(data, world_corners, xf, at_doc)
+    if let Some(d) = halo_ring_dist(data, world_corners, xf, at_doc, hit_r)
         && best.is_none_or(|(bd, _)| d <= bd)
     {
         best = Some((d, FreeOrAccentHit::HaloRing));
@@ -697,7 +696,7 @@ fn hit_free_or_accent(data: &SfxData, rb: [f64; 4], world_corners: [[f64; 2]; 4]
     if let Some((_, kind)) = best {
         return Some(kind);
     }
-    if hit_corner_rotate_zone(world_corners, xf, p_scr) {
+    if hit_corner_rotate_zone(world_corners, xf, p_scr, hit_r) {
         return Some(FreeOrAccentHit::Free(FreeHandle::Rotate));
     }
     if point_in_quad(world_corners, at_doc)
@@ -708,7 +707,7 @@ fn hit_free_or_accent(data: &SfxData, rb: [f64; 4], world_corners: [[f64; 2]; 4]
     None
 }
 
-fn hit_mesh_node(data: &SfxData, rb: [f64; 4], xf: &CanvasViewXform, at_doc: [f64; 2]) -> Option<(usize, usize)> {
+fn hit_mesh_node(data: &SfxData, rb: [f64; 4], xf: &CanvasViewXform, at_doc: [f64; 2], hit_r: f32) -> Option<(usize, usize)> {
     let p_scr = xf.to_screen(at_doc[0] as f32, at_doc[1] as f32);
     let rows = usize::from(data.mesh.rows.max(2));
     let cols = usize::from(data.mesh.cols.max(2));
@@ -717,7 +716,7 @@ fn hit_mesh_node(data: &SfxData, rb: [f64; 4], xf: &CanvasViewXform, at_doc: [f6
         for c in 0..cols {
             if let Some(np) = mesh_node_doc_pos(data, rb, r, c) {
                 let d = xf.to_screen(np[0] as f32, np[1] as f32).distance(p_scr);
-                if d <= HANDLE_HIT_PX && best.is_none_or(|(bd, _, _)| d < bd) {
+                if d <= hit_r && best.is_none_or(|(bd, _, _)| d < bd) {
                     best = Some((d, r, c));
                 }
             }
@@ -766,7 +765,7 @@ fn glyph_screen_gizmo(quad_doc: [[f64; 2]; 4], xf: &CanvasViewXform) -> GlyphScr
     }
 }
 
-fn hit_glyph(geom: &PreparedSfx, selected: Option<usize>, tool: SfxGlyphTool, xf: &CanvasViewXform, at_doc: [f64; 2]) -> Option<GlyphHandle> {
+fn hit_glyph(geom: &PreparedSfx, selected: Option<usize>, tool: SfxGlyphTool, xf: &CanvasViewXform, at_doc: [f64; 2], hit_r: f32) -> Option<GlyphHandle> {
     let p_scr = xf.to_screen(at_doc[0] as f32, at_doc[1] as f32);
     if let Some(idx) = selected
         && let Some(g) = geom.glyphs.iter().find(|g| g.glyph_index == idx)
@@ -775,7 +774,7 @@ fn hit_glyph(geom: &PreparedSfx, selected: Option<usize>, tool: SfxGlyphTool, xf
         let mut best: Option<(f32, GlyphHandle)> = None;
         let consider = |best: &mut Option<(f32, GlyphHandle)>, pt: Pos2, kind: GlyphHandle| {
             let d = pt.distance(p_scr);
-            if d <= HANDLE_HIT_PX && best.is_none_or(|(bd, _)| d < bd) {
+            if d <= hit_r && best.is_none_or(|(bd, _)| d < bd) {
                 *best = Some((d, kind));
             }
         };
@@ -1558,7 +1557,7 @@ pub fn pointer(gizmo: &mut SfxGizmoState, view: &SfxView<'_>, ev: CanvasToolEven
 
             // 1. Vector `☀ Shadow` knob has top hit priority in Resize / FreeTransform / PerGlyph.
             if matches!(sfx.warp_mode, SfxWarpMode::Resize | SfxWarpMode::FreeTransform | SfxWarpMode::PerGlyph)
-                && hit_shadow_knob(&sfx, rb, xf, [x, y])
+                && hit_shadow_knob(&sfx, rb, xf, [x, y], view.metrics.hit_r)
             {
                 gizmo.drag = Some(ActiveDrag {
                     doc_id,
@@ -1581,7 +1580,7 @@ pub fn pointer(gizmo: &mut SfxGizmoState, view: &SfxView<'_>, ev: CanvasToolEven
             //     - `Alt + Click`: reset endpoint to automatic default
             if matches!(sfx.warp_mode, SfxWarpMode::Resize | SfxWarpMode::FreeTransform | SfxWarpMode::PerGlyph) {
                 let flow_handles = gizmo.ensure_flow_handles(&sfx, dpi, &geom);
-                if let Some(h_idx) = hit_flow_needle_handle(&flow_handles, xf, [x, y]) {
+                if let Some(h_idx) = hit_flow_needle_handle(&flow_handles, xf, [x, y], view.metrics.hit_r) {
                     let h = flow_handles[h_idx];
                     if mods.alt {
                         if let Some(spec) = active_stroke_flow_spec_mut(&mut sfx)
@@ -1633,17 +1632,17 @@ pub fn pointer(gizmo: &mut SfxGizmoState, view: &SfxView<'_>, ev: CanvasToolEven
 
             let mode = match sfx.warp_mode {
                 SfxWarpMode::Resize => {
-                    if let Some(endpoint) = hit_kake_axis(&sfx, geom.world_corners, xf, [x, y]) {
+                    if let Some(endpoint) = hit_kake_axis(&sfx, geom.world_corners, xf, [x, y], view.metrics.hit_r) {
                         let g = kake_axis_geom(&sfx, geom.world_corners);
                         DragMode::KakeEdgeAxis { endpoint, center_doc: g.center_doc, dir_doc: g.dir_doc, half: g.half }
-                    } else if let Some(hit) = hit_free_or_accent(&sfx, rb, geom.world_corners, xf, [x, y]) {
+                    } else if let Some(hit) = hit_free_or_accent(&sfx, rb, geom.world_corners, xf, [x, y], view.metrics.hit_r) {
                         to_drag_mode(hit)
                     } else {
                         return out;
                     }
                 }
                 SfxWarpMode::FreeTransform => {
-                    if let Some(sp_idx) = hit_spline_point(&sfx, rb, xf, [x, y]) {
+                    if let Some(sp_idx) = hit_spline_point(&sfx, rb, xf, [x, y], view.metrics.hit_r) {
                         if mods.alt && sfx.spline.points.len() > 2 {
                             sfx.spline.points.remove(sp_idx);
                             sfx.validate();
@@ -1656,11 +1655,11 @@ pub fn pointer(gizmo: &mut SfxGizmoState, view: &SfxView<'_>, ev: CanvasToolEven
                             return out;
                         }
                         DragMode::SplinePoint { index: sp_idx }
-                    } else if let Some(endpoint) = hit_kake_axis(&sfx, geom.world_corners, xf, [x, y]) {
+                    } else if let Some(endpoint) = hit_kake_axis(&sfx, geom.world_corners, xf, [x, y], view.metrics.hit_r) {
                         let g = kake_axis_geom(&sfx, geom.world_corners);
                         DragMode::KakeEdgeAxis { endpoint, center_doc: g.center_doc, dir_doc: g.dir_doc, half: g.half }
                     } else {
-                        match hit_free_or_accent(&sfx, rb, geom.world_corners, xf, [x, y]) {
+                        match hit_free_or_accent(&sfx, rb, geom.world_corners, xf, [x, y], view.metrics.hit_r) {
                             Some(hit) if !matches!(hit, FreeOrAccentHit::Free(FreeHandle::Body)) => to_drag_mode(hit),
                             body_or_none => {
                                 // Allow clicking directly on the Catmull-Rom curve to insert a point when not on a frame/accent handle.
@@ -1689,14 +1688,14 @@ pub fn pointer(gizmo: &mut SfxGizmoState, view: &SfxView<'_>, ev: CanvasToolEven
                 SfxWarpMode::PerGlyph => {
                     // `[◈]` must win over `hit_glyph`: the marker sits next to the frame, but its
                     // hitbox may still overlap a wide glyph body.
-                    if hit_halo_ring(&sfx, geom.world_corners, xf, [x, y]) {
+                    if hit_halo_ring(&sfx, geom.world_corners, xf, [x, y], view.metrics.hit_r) {
                         DragMode::HaloRing {
                             start_halo: sfx.line_effect.halo_width_px,
                             normal_doc: edge_outward_dir_doc(geom.world_corners, 3, 2),
                         }
                     } else {
                         let tool = gizmo.current_glyph_tool();
-                        let Some(gh) = hit_glyph(&geom, gizmo.selected_glyph, tool, xf, [x, y]) else {
+                        let Some(gh) = hit_glyph(&geom, gizmo.selected_glyph, tool, xf, [x, y], view.metrics.hit_r) else {
                             gizmo.selected_glyph = None;
                             return out;
                         };
@@ -1718,7 +1717,7 @@ pub fn pointer(gizmo: &mut SfxGizmoState, view: &SfxView<'_>, ev: CanvasToolEven
                     }
                 }
                 SfxWarpMode::MeshLattice => {
-                    if let Some((row, col)) = hit_mesh_node(&sfx, rb, xf, [x, y]) {
+                    if let Some((row, col)) = hit_mesh_node(&sfx, rb, xf, [x, y], view.metrics.hit_r) {
                         if mods.shift {
                             if let Some(pos) = gizmo.selected_nodes.iter().position(|&n| n == (row, col)) {
                                 gizmo.selected_nodes.remove(pos);
@@ -1953,15 +1952,15 @@ pub fn cancel_drag(gizmo: &mut SfxGizmoState, view: &SfxView<'_>) -> SfxGizmoOut
 }
 
 /// Hover feedback over the shared `Resize` / `FreeTransform` frame gizmo.
-fn free_style_hover_cursor(data: &SfxData, rb: [f64; 4], world_corners: [[f64; 2]; 4], xf: &CanvasViewXform, at_doc: [f64; 2]) -> Option<CursorIcon> {
+fn free_style_hover_cursor(data: &SfxData, rb: [f64; 4], world_corners: [[f64; 2]; 4], xf: &CanvasViewXform, at_doc: [f64; 2], hit_r: f32) -> Option<CursorIcon> {
     let allow_spline = data.warp_mode == SfxWarpMode::FreeTransform;
-    if allow_spline && hit_spline_point(data, rb, xf, at_doc).is_some() {
+    if allow_spline && hit_spline_point(data, rb, xf, at_doc, hit_r).is_some() {
         return Some(CursorIcon::Grab);
     }
-    if let Some(endpoint) = hit_kake_axis(data, world_corners, xf, at_doc) {
+    if let Some(endpoint) = hit_kake_axis(data, world_corners, xf, at_doc, hit_r) {
         return Some(if endpoint { CursorIcon::Alias } else { CursorIcon::ResizeHorizontal });
     }
-    match hit_free_or_accent(data, rb, world_corners, xf, at_doc) {
+    match hit_free_or_accent(data, rb, world_corners, xf, at_doc, hit_r) {
         Some(FreeOrAccentHit::StyleExpressive) => Some(CursorIcon::ResizeHorizontal),
         Some(FreeOrAccentHit::HaloRing) => Some(CursorIcon::ResizeVertical),
         Some(FreeOrAccentHit::Free(FreeHandle::Body)) => {
@@ -2012,23 +2011,23 @@ pub fn hover_cursor(gizmo: &SfxGizmoState, view: &SfxView<'_>, cursor_scr: Pos2)
     let xf = &view.view_xform;
 
     if matches!(sfx.warp_mode, SfxWarpMode::Resize | SfxWarpMode::FreeTransform | SfxWarpMode::PerGlyph) {
-        if hit_shadow_knob(&sfx, rb, xf, at_doc) {
+        if hit_shadow_knob(&sfx, rb, xf, at_doc, view.metrics.hit_r) {
             return Some(CursorIcon::Grab);
         }
         let flow_handles = gizmo.ensure_flow_handles(&sfx, dpi, &geom);
-        if hit_flow_needle_handle(&flow_handles, xf, at_doc).is_some() {
+        if hit_flow_needle_handle(&flow_handles, xf, at_doc, view.metrics.hit_r).is_some() {
             return Some(CursorIcon::Grab);
         }
     }
 
     match sfx.warp_mode {
-        SfxWarpMode::Resize => free_style_hover_cursor(&sfx, rb, geom.world_corners, xf, at_doc),
-        SfxWarpMode::FreeTransform => free_style_hover_cursor(&sfx, rb, geom.world_corners, xf, at_doc),
+        SfxWarpMode::Resize => free_style_hover_cursor(&sfx, rb, geom.world_corners, xf, at_doc, view.metrics.hit_r),
+        SfxWarpMode::FreeTransform => free_style_hover_cursor(&sfx, rb, geom.world_corners, xf, at_doc, view.metrics.hit_r),
         SfxWarpMode::PerGlyph => {
-            if hit_halo_ring(&sfx, geom.world_corners, xf, at_doc) {
+            if hit_halo_ring(&sfx, geom.world_corners, xf, at_doc, view.metrics.hit_r) {
                 Some(CursorIcon::ResizeVertical)
             } else {
-                match hit_glyph(&geom, gizmo.selected_glyph, gizmo.current_glyph_tool(), xf, at_doc)? {
+                match hit_glyph(&geom, gizmo.selected_glyph, gizmo.current_glyph_tool(), xf, at_doc, view.metrics.hit_r)? {
                     GlyphHandle::Body(_) => Some(CursorIcon::Move),
                     GlyphHandle::Rotate(_) => Some(CursorIcon::Alias),
                     GlyphHandle::Scale(_) | GlyphHandle::Corner(_, _) => Some(CursorIcon::ResizeNwSe),
@@ -2038,7 +2037,7 @@ pub fn hover_cursor(gizmo: &SfxGizmoState, view: &SfxView<'_>, cursor_scr: Pos2)
             }
         }
         SfxWarpMode::MeshLattice => {
-            if hit_mesh_node(&sfx, rb, xf, at_doc).is_some() {
+            if hit_mesh_node(&sfx, rb, xf, at_doc, view.metrics.hit_r).is_some() {
                 Some(CursorIcon::Grab)
             } else if view.tool_is_sfx {
                 Some(CursorIcon::Crosshair)
@@ -2171,7 +2170,7 @@ pub fn draw(painter: &egui::Painter, gizmo: &SfxGizmoState, view: &SfxView<'_>) 
                 Some(DragMode::MeshNode { row, col, .. }) => Some((*row, *col)),
                 _ => None,
             };
-            draw_mesh_lattice(painter, &sfx, rb, xf, &gizmo.selected_nodes, accent, hover_scr, active_node);
+            draw_mesh_lattice(painter, &sfx, rb, xf, &gizmo.selected_nodes, accent, hover_scr, active_node, metrics);
             if let Some(ActiveDrag { mode: DragMode::MeshMarquee { start_doc, cur_doc, .. }, .. }) = &gizmo.drag {
                 let r = Rect::from_two_pos(xf.to_screen(start_doc[0] as f32, start_doc[1] as f32), xf.to_screen(cur_doc[0] as f32, cur_doc[1] as f32));
                 painter.rect_filled(r, 0.0, accent.gamma_multiply(0.14));
@@ -2485,6 +2484,7 @@ fn draw_mesh_lattice(
     accent: Color32,
     hover_scr: Option<Pos2>,
     active_node: Option<(usize, usize)>,
+    metrics: GizmoMetrics,
 ) {
     let rows = usize::from(data.mesh.rows.max(2));
     let cols = usize::from(data.mesh.cols.max(2));
@@ -2531,10 +2531,10 @@ fn draw_mesh_lattice(
             let Some(p) = mesh_node_doc_pos(data, rb, r, c) else { continue };
             let sp = xf.to_screen(p[0] as f32, p[1] as f32);
             let is_sel = selected.contains(&(r, c));
-            let hov = hover_scr.is_some_and(|hp| hp.distance(sp) <= HANDLE_HIT_PX);
+            let hov = hover_scr.is_some_and(|hp| hp.distance(sp) <= metrics.hit_r);
             let act = active_node == Some((r, c));
             let fill = if is_sel { COLOR_AMBER } else { COLOR_CYAN };
-            draw_contrast_circle(painter, sp, gizmo_style::DENSITY_R_DEFAULT, fill, HandleVisualState::from_flags(hov, act));
+            draw_contrast_circle(painter, sp, metrics.density_r, fill, HandleVisualState::from_flags(hov, act));
         }
     }
 }
@@ -2916,7 +2916,7 @@ mod tests {
             let rb = geom.rest_box;
             let center = [(rb[0] + rb[2]) * 0.5, (rb[1] + rb[3]) * 0.5];
             let br = geom.world_corners[2];
-            let offset = f64::from(HANDLE_HIT_PX + 6.0);
+            let offset = f64::from(GizmoMetrics::default().hit_r + 6.0);
             let outside = [br[0] + offset, br[1] + offset];
             let view = view_for(&doc, id);
 

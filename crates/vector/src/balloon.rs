@@ -1563,49 +1563,6 @@ struct UniflashNeedle {
     perp: [f64; 2],
 }
 
-/// Shortest signed angular difference `a - b` folded into `(-PI, PI]`.
-#[allow(dead_code)]
-fn angle_delta(a: f64, b: f64) -> f64 {
-    let d = (a - b).rem_euclid(TAU);
-    if d > std::f64::consts::PI { d - TAU } else { d }
-}
-
-#[allow(dead_code)]
-fn uniflash_needle_count(balloon: &LiveBalloon) -> u32 {
-    match &balloon.body {
-        LiveBalloonBody::Uniflash { needles, .. } => (*needles).clamp(24, 450),
-        _ => 160,
-    }
-}
-
-/// The angular cone (base direction plus relative min/max offsets) covered by one tail's mouth
-/// and tip, measured from the Uniflash centre. Using relative offsets makes the cone robust to
-/// the `[-PI, PI]` wrap-around at the left edge.
-#[allow(dead_code)]
-fn tail_wedge_range(balloon: &LiveBalloon, t: &LiveBalloonTail) -> Option<(f64, f64, f64)> {
-    if t.preset == TailPreset::None {
-        return None;
-    }
-    let r = balloon.body.rect();
-    let cx = r[0] + r[2] * 0.5;
-    let cy = r[1] + r[3] * 0.5;
-    let (mouth, normal) = balloon.point_and_normal_on_body(t.perimeter_t);
-    let base = (mouth[1] - cy).atan2(mouth[0] - cx);
-    let tangent = [-normal[1], normal[0]];
-    let min_half = (r[2].abs().min(r[3].abs()) * 0.5).max(4.0);
-    let half_w = t.mouth_width.clamp(4.0, min_half * 1.6) * 0.5;
-    let left = [mouth[0] - tangent[0] * half_w, mouth[1] - tangent[1] * half_w];
-    let right = [mouth[0] + tangent[0] * half_w, mouth[1] + tangent[1] * half_w];
-    let mut lo = 0.0f64;
-    let mut hi = 0.0f64;
-    for p in [left, right, t.tip] {
-        let d = angle_delta((p[1] - cy).atan2(p[0] - cx), base);
-        lo = lo.min(d);
-        hi = hi.max(d);
-    }
-    Some((base, lo, hi))
-}
-
 /// The needle geometry of a Uniflash body: straight rays from the outer rim to the inner mask
 /// ellipse, with bundles and jitter. Shared by the closed-polygon renderer
 /// ([`build_uniflash_paths`]) and the Linework bake ([`balloon_to_linework_strokes`]).
@@ -2506,8 +2463,13 @@ fn rebuild_double_outline(balloon: &LiveBalloon, rect: [f64; 4], squircle: f64, 
     Path::new(subpaths)
 }
 
-/// Offsets a closed polygon outward along its vertex normals by `distance` px (with miter clamp).
-fn offset_polygon_outward(pts: &[P], distance: f64) -> Vec<P> {
+/// Offsets a closed polygon inward (negative `distance` is outward) with a true edge/edge
+/// intersection at each vertex. Unlike a normal-miter pass, the offset boundary between the two
+/// neighbouring edges is exactly where those two *offset* edges cross, so a concave corner (tail
+/// seam) bevels naturally instead of growing a spike, and a convex corner keeps its miter without
+/// a hard `.min(1.8)` clip. The result can still self-intersect when the inset is deeper than the
+/// local width; callers clean with [`strip_self_intersections`].
+fn offset_polygon_inward(pts: &[P], distance: f64) -> Vec<P> {
     let n = pts.len();
     if n < 3 || distance.abs() < 1e-6 {
         return pts.to_vec();
@@ -2525,41 +2487,81 @@ fn offset_polygon_outward(pts: &[P], distance: f64) -> Vec<P> {
         let n2 = (d2.1 * sign, -d2.0 * sign);
         let bis = norm(add(n1, n2));
         let normal = if bis == (0.0, 0.0) { n1 } else { bis };
-        let dot = (n1.0 * normal.0 + n1.1 * normal.1).max(1.0 / 3.0);
-        // A concave corner (the tail/body seam) makes the two edge normals point away from each
-        // other: a full miter there crosses the neighbouring edges and grows a long spike. Clip
-        // the offset to one step there (a bevel), and keep sharp convex corners modest too.
-        let turn = d1.0 * d2.1 - d1.1 * d2.0;
-        let convex = if ccw { turn >= 0.0 } else { turn <= 0.0 };
-        let miter = if convex { (1.0 / dot).min(1.8) } else { 1.0 };
-        out.push(add(curr, mul(normal, distance * miter)));
+        let dot = (n1.0 * normal.0 + n1.1 * normal.1).clamp(-1.0, 1.0);
+        let cos_half = (0.5 * (1.0 + dot)).sqrt().max(1e-6);
+        let miter = (1.0 / cos_half).min(8.0);
+        // Inward means opposite to the outward normal: a positive `distance` shrinks the ring.
+        let d = -distance * miter;
+        let a0 = add(curr, mul(n1, d));
+        let a1 = add(curr, mul(n2, d));
+        let b0 = add(next, mul(n2, d));
+        let b1 = add(prev, mul(n1, d));
+        let fallback = add(curr, mul(normal, d));
+        out.push(seg_intersection(a0, a1, b0, b1).unwrap_or(fallback));
     }
     out
 }
 
-/// `BalloonLineStyle::Double`: welds tails to the base contour and adds a concentric outer echo
-/// `double_gap_px` away (`PathOp::Intersect` keeps the ring between the lines transparent).
+/// True crossing of two finite segments `a0-a1` and `b0-b1`, ignoring collinear overlaps.
+fn seg_intersection(a0: P, a1: P, b0: P, b1: P) -> Option<P> {
+    let r = sub(a1, a0);
+    let s = sub(b1, b0);
+    let denom = cross(r, s);
+    if denom.abs() < 1e-12 {
+        return None;
+    }
+    let qp = sub(b0, a0);
+    let ta = cross(qp, s) / denom;
+    let tb = cross(qp, r) / denom;
+    if ta >= -1e-9 && ta <= 1.0 + 1e-9 && tb >= -1e-9 && tb <= 1.0 + 1e-9 {
+        Some(add(a0, mul(r, ta)))
+    } else {
+        None
+    }
+}
+
+/// `BalloonLineStyle::Double`: welds tails to the base contour and carves a concentric inner
+/// contour `double_gap_px` inward. The **inner** path comes first with `PathOp::Combine` (it
+/// defines the fill area), the **outer** welded base second with `PathOp::Intersect` (it keeps
+/// the ring between the two lines transparent). Offsetting inward instead of inflating the outer
+/// contour keeps the echo inside the `TailTip` handle, and the shared intersection offset bevels
+/// the tail-seam corners instead of growing a spike. If a large gap collapses the inner contour
+/// (`< 3` knots), the welded base alone with `Combine` keeps the fill from disappearing.
 fn apply_double_line_style(balloon: &LiveBalloon, mut welded_base: Path, detached: Vec<Subpath>) -> Path {
     let gap = balloon.double_gap_px.clamp(0.5, 64.0);
-    let mut outer_subpaths = Vec::new();
+    let mut inner_subpaths = Vec::new();
     for sp in &mut welded_base.subpaths {
-        sp.op = PathOp::Combine;
-        if sp.closed && sp.knots.len() >= 3 {
+        if sp.closed && sp.knots.len() >= 3 && !matches!(balloon.body, LiveBalloonBody::DoubleOutline { .. }) {
             let flat = flatten_subpath(sp, UNION_TOL);
             let poly = clean(&flat.pts);
             if poly.len() >= 3 {
-                let expanded = clean(&strip_self_intersections(&offset_polygon_outward(&poly, gap)));
-                if expanded.len() >= 3 {
-                    let mut echo = Subpath::polygon(&expanded);
-                    echo.op = PathOp::Intersect;
-                    outer_subpaths.push(echo);
+                let mut inset = offset_polygon_inward(&poly, gap);
+                inset = clean(&strip_self_intersections(&inset));
+                if inset.len() >= 3 {
+                    let mut inner = Subpath::polygon(&inset);
+                    inner.op = PathOp::Combine;
+                    inner_subpaths.push(inner);
                 }
             }
         }
     }
-    welded_base.subpaths.extend(outer_subpaths);
-    welded_base.subpaths.extend(detached);
-    welded_base
+    if inner_subpaths.is_empty() {
+        // The inset collapsed (a large gap on a small balloon): keep the body fill alone.
+        for sp in &mut welded_base.subpaths {
+            sp.op = PathOp::Combine;
+        }
+        welded_base.subpaths.extend(detached);
+        return welded_base;
+    }
+    let mut subpaths = inner_subpaths;
+    // The inner contour describes the fill; the welded base (with `Intersect`) leaves the ring
+    // outside it transparent. Subpaths that did not carve (open or degenerate) stay Combine.
+    for sp in &mut welded_base.subpaths {
+        sp.op = PathOp::Intersect;
+    }
+    subpaths.extend(welded_base.subpaths);
+    subpaths.extend(detached);
+    Path::new(subpaths)
 }
 
 /// Bevel normals for the stations of one dash. The normal at a station comes from the chord
@@ -2584,6 +2586,26 @@ fn dash_station_normals(stations: &[P], orientation: f64) -> Vec<[f64; 2]> {
         .collect()
 }
 
+/// The widest stroke the balloon UI offers (sliders run `0.5 ..= stroke_width_max(ui_scale)`).
+/// The old hard `24 px` ceiling is gone; every line style must accept the honest range.
+const MAX_LINE_STROKE_PX: f64 = 200.0;
+
+/// The real stroke width for line styles, honouring the panel's UI range instead of the
+/// historical `1.0..24.0` clamp.
+fn style_stroke_width(balloon: &LiveBalloon) -> f64 {
+    balloon.stroke_width.clamp(0.5, MAX_LINE_STROKE_PX)
+}
+
+/// Sub-linear damping of a line style's internal dispersion (roughness amplitude, strand bias,
+/// nib anisotropy) once the stroke is wider than the old 24 px ceiling. A 200 px pencil must not
+/// smear a ~150 px-wide wobble across the whole balloon; the dispersion still grows, just slower
+/// than the width itself. Returns 1.0 for widths up to 24 px, then drops smoothly.
+fn style_dispersion_scale(balloon: &LiveBalloon) -> f64 {
+    let w = style_stroke_width(balloon);
+    let big = w.max(24.0);
+    (24.0 / big).powf(0.35)
+}
+
 /// `BalloonLineStyle::Whisper`: slices the actual welded body + tail contour into `whisper_dash_count`
 /// dashed capsule polygons with duty ratio `whisper_duty` (`0.20..=0.85`). Each dash follows every
 /// intermediate vertex of the flattened contour (no three-point chord) and is split at sharp
@@ -2592,7 +2614,7 @@ fn apply_whisper_line_style(balloon: &LiveBalloon, welded_base: Path, detached: 
     let table = ContourArcTable::from_paths(&welded_base, &detached);
     let count = balloon.whisper_dash_count.clamp(6, 96);
     let duty = balloon.whisper_duty.clamp(0.20, 0.85);
-    let half_thick = (balloon.stroke_width.clamp(1.0, 24.0) * 0.75).max(1.4);
+    let half_thick = (style_stroke_width(balloon) * 0.75).max(1.4);
     let seed = balloon.noise_seed() ^ 0x5748_4953;
 
     let mut subpaths = Vec::with_capacity(count as usize);
@@ -2709,10 +2731,11 @@ fn build_pencil_ink_subpaths(balloon: &LiveBalloon, welded_base: &Path, detached
     let roughness = preset.as_ref().map(|p| f64::from(p.coherent_roughness).clamp(0.0, 1.0)).unwrap_or_else(|| balloon.pencil_roughness.clamp(0.0, 1.0));
     let grain_freq = preset.as_ref().map(|p| f64::from(p.grain_frequency).clamp(2.0, 64.0)).unwrap_or(14.0);
 
-    let sw = balloon.stroke_width.clamp(1.0, 24.0);
+    let sw = style_stroke_width(balloon);
+    let disp_scale = style_dispersion_scale(balloon);
     let w0 = sw * (0.48 + 0.14 * (1.0 - ((strands as f64 - 2.0) / 5.0).clamp(0.0, 1.0)));
     let half_w0 = (w0 * 0.5).max(0.45);
-    let a_rough = sw * (0.25 + 1.1 * roughness);
+    let a_rough = sw * disp_scale * (0.25 + 1.1 * roughness);
     let seed = balloon.noise_seed() ^ 0x517C_C1B7;
     let h_thresh = 0.14 * half_w0;
     let grain_amp = 0.25 + 0.75 * roughness;
@@ -2733,7 +2756,7 @@ fn build_pencil_ink_subpaths(balloon: &LiveBalloon, welded_base: &Path, detached
 
         for k in 0..strands {
             let pass_seed = seed ^ (k.wrapping_mul(0x9E37_79B9) ^ (s_idx as u32).wrapping_mul(0x85EB_CA6B));
-            let bias_k = ((k as f64) - (strands as f64 - 1.0) * 0.5) * (0.38 * w0 + 0.55 * roughness);
+            let bias_k = ((k as f64) - (strands as f64 - 1.0) * 0.5) * disp_scale * (0.38 * w0 + 0.55 * roughness);
             let phi0 = hash_f64(pass_seed, 1) * TAU;
             let phi1 = hash_f64(pass_seed, 2) * TAU;
             let phi2 = hash_f64(pass_seed, 3) * TAU;
@@ -2741,23 +2764,52 @@ fn build_pencil_ink_subpaths(balloon: &LiveBalloon, welded_base: &Path, detached
 
             for (arc_idx, (u_a, u_b)) in arcs_per_pass(k, pass_seed).into_iter().enumerate() {
                 let arc_seed = pass_seed ^ (arc_idx as u32).wrapping_mul(0xC2B2_AE35);
-                let stations = 48usize;
                 let overshoot = 2.0 + 3.0 * hash_f64(arc_seed, 77);
+                let arc_frac = (u_b - u_a).abs().max(1e-6);
+                let arc_len = arc_frac * table.total_len;
+                // Adaptive resampling (~1.5 px per station, 120..320 points) keeps sharp
+                // tail-seam corners instead of a fixed 48-station sweep; capping the total
+                // keeps multi-strand passes cheap.
+                let stations: usize = ((arc_len / 1.5).round().clamp(120.0, 320.0)) as usize;
+                let step_px = (arc_len / stations as f64).max(0.5);
+                let taper_px = (half_w0 * 2.0).max(step_px * 2.0);
                 let mut raw_pts = Vec::with_capacity(stations + 1);
+                let mut gates = Vec::with_capacity(stations + 1);
 
                 for st in 0..=stations {
                     let t = (st as f64) / (stations as f64);
                     let u = (u_a + (u_b - u_a) * t).rem_euclid(1.0);
                     let (pos, normal, tangent) = table.sample_at_u(u, balloon);
-                    let disp = bias_k
-                        + a_rough * (0.55 * (TAU * (2.0 * u) + phi0).sin() + 0.30 * (TAU * (5.0 * u) + phi1).sin() + 0.15 * (TAU * (11.0 * u) + phi2).sin());
-                    let tang_shift = if t < 0.08 {
-                        -overshoot * (1.0 - t / 0.08)
-                    } else if t > 0.92 {
-                        overshoot * ((t - 0.92) / 0.08)
+                    // Base-contour turn at this station: sharp corners (tail tip, burst valley)
+                    // get their wobble and entry/exit overshoot damped so a strand cannot fly
+                    // out as a whisker or fold into a loop.
+                    let du = arc_frac / (stations as f64 + 1.0);
+                    let (pa, _, _) = table.sample_at_u((u - du).rem_euclid(1.0), balloon);
+                    let (pb, _, _) = table.sample_at_u((u + du).rem_euclid(1.0), balloon);
+                    let va = (pos[0] - pa[0], pos[1] - pa[1]);
+                    let vb = (pb[0] - pos[0], pb[1] - pos[1]);
+                    let al = va.0.hypot(va.1);
+                    let bl = vb.0.hypot(vb.1);
+                    let turn = if al > 1e-6 && bl > 1e-6 {
+                        ((va.0 * vb.0 + va.1 * vb.1) / (al * bl)).clamp(-1.0, 1.0).acos()
                     } else {
                         0.0
                     };
+                    // 1.0 on a straight run, ~0.1 at a hairpin.
+                    let gate = (1.0 - turn / std::f64::consts::PI).clamp(0.10, 1.0);
+                    gates.push(gate);
+                    let disp = bias_k
+                        + a_rough
+                            * gate
+                            * (0.55 * (TAU * (2.0 * u) + phi0).sin() + 0.30 * (TAU * (5.0 * u) + phi1).sin() + 0.15 * (TAU * (11.0 * u) + phi2).sin());
+                    let tang_shift = gate
+                        * if t < 0.08 {
+                            -overshoot * (1.0 - t / 0.08)
+                        } else if t > 0.92 {
+                            overshoot * ((t - 0.92) / 0.08)
+                        } else {
+                            0.0
+                        };
                     raw_pts.push((pos[0] + normal[0] * disp + tangent[0] * tang_shift, pos[1] + normal[1] * disp + tangent[1] * tang_shift));
                 }
 
@@ -2777,7 +2829,7 @@ fn build_pencil_ink_subpaths(balloon: &LiveBalloon, welded_base: &Path, detached
                     let tang = norm(sub(next, prev));
                     normals.push((-tang.1, tang.0));
 
-                    let taper = (t / 0.10).clamp(0.0, 1.0).min(((1.0 - t) / 0.10).clamp(0.0, 1.0)).max(0.18);
+                    let taper = (t / 0.10).clamp(0.0, 1.0).min(((1.0 - t) / 0.10).clamp(0.0, 1.0));
                     let prof = preset.as_ref().map(|p| f64::from(p.width_at(t as f32))).unwrap_or(1.0);
                     let grain = 0.6 * (TAU * grain_freq * u + psi_k).cos() + 0.4 * (TAU * (grain_freq * 0.5 + 3.0) * u + psi_k * 1.7).sin();
                     let factor = (0.45 + 0.55 * grain * grain_amp).clamp(0.08, 1.0);
@@ -2794,7 +2846,10 @@ fn build_pencil_ink_subpaths(balloon: &LiveBalloon, welded_base: &Path, detached
                     let mut left = Vec::with_capacity(run_len);
                     let mut right = Vec::with_capacity(run_len);
                     for j in start..=end {
-                        let tip_scale = if j == start || j == end { 0.30 } else { 1.0 };
+                        // Smooth taper to a point over ~2 widths of arc instead of a blunt 0.30 cut.
+                        let to_start = (j - start) as f64 * step_px;
+                        let to_end = (end - j) as f64 * step_px;
+                        let tip_scale = (to_start / taper_px).clamp(0.0, 1.0).min((to_end / taper_px).clamp(0.0, 1.0));
                         let w = widths[j] * tip_scale;
                         let n = normals[j];
                         let p = smooth_pts[j];
@@ -2812,7 +2867,10 @@ fn build_pencil_ink_subpaths(balloon: &LiveBalloon, welded_base: &Path, detached
                 };
 
                 for (i, &h) in widths.iter().enumerate() {
-                    if h >= h_thresh {
+                    // A sharp (>~45°) bend folds the two sides of a ribbon onto each other;
+                    // start a fresh piece there instead of letting it cross into a loop.
+                    let sharp_turn = i > 0 && i + 1 < gates.len() && gates[i] < 0.75;
+                    if h >= h_thresh && !sharp_turn {
                         if run_start.is_none() {
                             run_start = Some(i);
                         }
@@ -2955,7 +3013,8 @@ fn build_ukiyo_ink_subpaths(balloon: &LiveBalloon, welded_base: &Path, detached:
     let alpha_nib = preset.as_ref().map(|p| f64::from(p.nib_angle_deg).to_radians()).unwrap_or_else(|| 35.0_f64.to_radians());
     let nib_anis = preset.as_ref().map(|p| (1.0 - f64::from(p.nib_roundness).clamp(0.1, 1.0)).max(0.25)).unwrap_or(0.55);
     let contrast = balloon.ukiyo_contrast.clamp(0.0, 1.0);
-    let w_base = balloon.stroke_width.clamp(1.0, 24.0);
+    let w_base = style_stroke_width(balloon);
+    let disp_scale = style_dispersion_scale(balloon);
     let seed = balloon.noise_seed() ^ 0xB7E1_5163;
 
     let mut out_subpaths = Vec::new();
@@ -3013,9 +3072,9 @@ fn build_ukiyo_ink_subpaths(balloon: &LiveBalloon, welded_base: &Path, detached:
             let w_i = (w_base
                 * profile_mult
                 * (0.85
-                    + nib_anis * contrast * (2.0 * (theta_i - alpha_nib)).sin()
-                    + 0.35 * contrast * (TAU * 3.0 * u_i + psi).cos()
-                    + 0.25 * contrast * s_dry))
+                    + disp_scale * nib_anis * contrast * (2.0 * (theta_i - alpha_nib)).sin()
+                    + disp_scale * 0.35 * contrast * (TAU * 3.0 * u_i + psi).cos()
+                    + disp_scale * 0.25 * contrast * s_dry))
                 .max(0.35);
 
             outer_pts.push(add(curr, mul(bis, 0.5 * w_i * miter_out)));
@@ -3618,7 +3677,7 @@ impl LiveBalloonGeom for LiveBalloon {
         // uneven on concave / asymmetric bodies). Then remove the self-intersections a deep
         // inset on a wavy contour leaves behind.
         if inset > 0.0 {
-            ring = offset_polygon_outward(&ring, -inset);
+            ring = offset_polygon_inward(&ring, inset);
             ring = strip_self_intersections(&ring);
             ring = clean(&ring);
         }
@@ -5924,8 +5983,10 @@ mod tests {
         assert!(crate::flatten::validate_shape(&baked, None).is_ok());
     }
 
-    /// `Double` on a tailed ellipse must not throw a long triangular spike out of the concave
-    /// tail/body seam: the miter is clipped there and the expanded ring is de-self-intersected.
+    /// `Double` on a tailed ellipse carves the echo *inward*: the inner (`Combine`) contour is a
+    /// concentric inset of the welded base, so it never extends past the outer (`Intersect`)
+    /// contour and never throws a spike out of the concave tail/body seam. Verify the two
+    /// contours stay nested and the seam keeps a bevel instead of a spike.
     #[test]
     fn double_line_has_no_long_spike_at_the_tail_seam() {
         let b = LiveBalloon {
@@ -5952,9 +6013,12 @@ mod tests {
         let inner = bbox_of(PathOp::Combine);
         let outer = bbox_of(PathOp::Intersect);
         assert!(inner[0].is_finite() && outer[0].is_finite(), "both contours exist");
-        let pad = 6.0 * 1.6;
-        assert!(outer[0] >= inner[0] - pad && outer[1] >= inner[1] - pad, "no left/top spike: {outer:?} vs {inner:?}");
-        assert!(outer[2] <= inner[2] + pad && outer[3] <= inner[3] + pad, "no right/bottom spike: {outer:?} vs {inner:?}");
+        // The inner echo is strictly inside the outer welded contour: no outward spike exists.
+        let pad = 1.0;
+        assert!(inner[0] >= outer[0] - pad && inner[1] >= outer[1] - pad, "inner must not jump outside left/top: {inner:?} vs {outer:?}");
+        assert!(inner[2] <= outer[2] + pad && inner[3] <= outer[3] + pad, "inner must not jump outside right/bottom: {inner:?} vs {outer:?}");
+        // And the inset is actually visible: the inner contour is smaller by roughly the gap.
+        assert!(inner[2] - inner[0] < outer[2] - outer[0] - 4.0, "the echo is a real inset: {inner:?} vs {outer:?}");
     }
 
     #[test]

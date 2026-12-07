@@ -34,6 +34,9 @@ type P = (f64, f64);
 
 /// Tolerance used when a curved balloon body is flattened for a boolean union (px).
 const UNION_TOL: f64 = 0.05;
+/// The largest vertex count the linked-text Area sync can absorb; a contour
+/// denser than this is re-sampled so the sync never drops the update silently.
+const TEXT_AREA_MAX_KNOTS: usize = 4096;
 /// Points this close are treated as the same node when stitching a union boundary.
 const JOIN_EPS: f64 = 1e-6;
 
@@ -1561,11 +1564,13 @@ struct UniflashNeedle {
 }
 
 /// Shortest signed angular difference `a - b` folded into `(-PI, PI]`.
+#[allow(dead_code)]
 fn angle_delta(a: f64, b: f64) -> f64 {
     let d = (a - b).rem_euclid(TAU);
     if d > std::f64::consts::PI { d - TAU } else { d }
 }
 
+#[allow(dead_code)]
 fn uniflash_needle_count(balloon: &LiveBalloon) -> u32 {
     match &balloon.body {
         LiveBalloonBody::Uniflash { needles, .. } => (*needles).clamp(24, 450),
@@ -1576,6 +1581,7 @@ fn uniflash_needle_count(balloon: &LiveBalloon) -> u32 {
 /// The angular cone (base direction plus relative min/max offsets) covered by one tail's mouth
 /// and tip, measured from the Uniflash centre. Using relative offsets makes the cone robust to
 /// the `[-PI, PI]` wrap-around at the left edge.
+#[allow(dead_code)]
 fn tail_wedge_range(balloon: &LiveBalloon, t: &LiveBalloonTail) -> Option<(f64, f64, f64)> {
     if t.preset == TailPreset::None {
         return None;
@@ -1598,41 +1604,6 @@ fn tail_wedge_range(balloon: &LiveBalloon, t: &LiveBalloonTail) -> Option<(f64, 
         hi = hi.max(d);
     }
     Some((base, lo, hi))
-}
-
-/// Whether a radial needle at `theta` sits inside an active tail's angular cone. Needles in the
-/// cone are dropped so they part around the tail opening instead of stabbing through its walls.
-fn needle_angle_in_tail(balloon: &LiveBalloon, theta: f64) -> bool {
-    let margin = (TAU / (uniflash_needle_count(balloon) as f64)).clamp(0.06, 0.6);
-    balloon.tails.iter().filter(|t| t.preset != TailPreset::None).any(|t| {
-        tail_wedge_range(balloon, t).is_some_and(|(base, lo, hi)| {
-            let d = angle_delta(theta, base);
-            d >= lo - margin && d <= hi + margin
-        })
-    })
-}
-
-/// Test hook: how many of a Uniflash body's radial needles still cross an explicit tail's cone.
-/// A correctly carved flash reports zero.
-#[cfg(test)]
-fn needle_intersects_tail(balloon: &LiveBalloon, tail: &LiveBalloonTail) -> usize {
-    let Some((base, lo, hi)) = tail_wedge_range(balloon, tail) else {
-        return 0;
-    };
-    let r = balloon.body.rect();
-    let cx = r[0] + r[2] * 0.5;
-    let cy = r[1] + r[3] * 0.5;
-    let margin = (TAU / (uniflash_needle_count(balloon) as f64)).clamp(0.06, 0.6);
-    uniflash_needles(balloon).map_or(0, |needles| {
-        needles
-            .iter()
-            .filter(|n| {
-                let theta = (n.outer.y - cy).atan2(n.outer.x - cx);
-                let d = angle_delta(theta, base);
-                d >= lo - margin && d <= hi + margin
-            })
-            .count()
-    })
 }
 
 /// The needle geometry of a Uniflash body: straight rays from the outer rim to the inner mask
@@ -1686,11 +1657,6 @@ fn uniflash_needles(balloon: &LiveBalloon) -> Option<Vec<UniflashNeedle>> {
         let bundle_shift = bundle_phase * step * 0.35 * bundle_group.clamp(0.0, 1.0);
 
         let theta = (i as f64) * step + bundle_shift + rand_a * step * angle_jitter.clamp(0.0, 1.0);
-        // Carve the tail opening out of the ray fan: needles whose angle falls inside an explicit
-        // tail's cone are omitted so they part around the tail instead of crossing its walls.
-        if needle_angle_in_tail(balloon, theta) {
-            continue;
-        }
         let cos = theta.cos();
         let sin = theta.sin();
 
@@ -1783,60 +1749,6 @@ fn hollow_ring(cx: f64, cy: f64, r_outer: f64, r_inner: f64) -> Subpath {
 
 /// The Uniflash tail geometry: the two wall segments (each `[start, tip]`) and the thought
 /// bubbles as `(center, outer radius)`.
-type UniflashTailGeoms = (Vec<[[f64; 2]; 2]>, Vec<(Point, f64)>);
-
-/// The Uniflash tail geometry: the two wall centerlines (the left and the right mouth edge to the
-/// tip) of a solid tail and the (center, outer radius) of every thought bubble. The whole
-/// Uniflash layer is filled with the stroke colour (the needles are closed polygons, the white
-/// mask is gone), so a solid tail wedge would become a black blob: the walls are thin wedges of
-/// the balloon's stroke width and the bubbles are hollow rings (TZ v5.0, Нюанс №3).
-fn uniflash_tail_geoms(balloon: &LiveBalloon, t: &LiveBalloonTail) -> UniflashTailGeoms {
-    let (mouth_center, normal) = balloon.point_and_normal_on_body(t.perimeter_t);
-    let tangent = [-normal[1], normal[0]];
-    let r = balloon.body.rect();
-    let min_half = (r[2].abs().min(r[3].abs()) * 0.5).max(4.0);
-    let half_w = t.mouth_width.clamp(4.0, min_half * 1.6) * 0.5;
-
-    let min_outward = (min_half * 0.12).max(4.0);
-    let rel_mouth = [t.tip[0] - mouth_center[0], t.tip[1] - mouth_center[1]];
-    let outward_proj = rel_mouth[0] * normal[0] + rel_mouth[1] * normal[1];
-    let tang_proj = rel_mouth[0] * tangent[0] + rel_mouth[1] * tangent[1];
-    let eff_tip = if outward_proj < min_outward {
-        [mouth_center[0] + normal[0] * min_outward + tangent[0] * tang_proj, mouth_center[1] + normal[1] * min_outward + tangent[1] * tang_proj]
-    } else {
-        t.tip
-    };
-
-    let chord = [eff_tip[0] - mouth_center[0], eff_tip[1] - mouth_center[1]];
-    let chord_len = (chord[0] * chord[0] + chord[1] * chord[1]).sqrt().max(1.0);
-    let chord_dir = [chord[0] / chord_len, chord[1] / chord_len];
-    let mut chord_perp = [-chord_dir[1], chord_dir[0]];
-    if chord_perp[0] * tangent[0] + chord_perp[1] * tangent[1] < 0.0 {
-        chord_perp = [-chord_perp[0], -chord_perp[1]];
-    }
-    let bend_scale = (outward_proj.max(min_outward) / (half_w * 0.6).max(1.0)).clamp(0.15, 1.0);
-    let bend_px = t.bend.clamp(-1.0, 1.0) * (chord_len * 0.42) * bend_scale;
-    let ctrl = [(mouth_center[0] + eff_tip[0]) * 0.5 + chord_perp[0] * bend_px, (mouth_center[1] + eff_tip[1]) * 0.5 + chord_perp[1] * bend_px];
-
-    if t.preset == TailPreset::Thought {
-        let count = t.bubbles.clamp(1, 8);
-        let mut bubbles = Vec::with_capacity(count as usize);
-        for i in 0..count {
-            let s = if count == 1 { 1.0 } else { 0.22 + 0.78 * ((i as f64) / ((count - 1) as f64)) };
-            let omt = 1.0 - s;
-            let bx = omt * omt * mouth_center[0] + 2.0 * omt * s * ctrl[0] + s * s * eff_tip[0];
-            let by = omt * omt * mouth_center[1] + 2.0 * omt * s * ctrl[1] + s * s * eff_tip[1];
-            let rad = (t.bubble_radius * (1.0 - 0.65 * ((i as f64) / (count.max(1) as f64)))).max(2.0);
-            bubbles.push((Point::new(bx, by), rad));
-        }
-        (Vec::new(), bubbles)
-    } else {
-        let mouth_left = [mouth_center[0] - tangent[0] * half_w, mouth_center[1] - tangent[1] * half_w];
-        let mouth_right = [mouth_center[0] + tangent[0] * half_w, mouth_center[1] + tangent[1] * half_w];
-        (vec![[[mouth_left[0], mouth_left[1]], [eff_tip[0], eff_tip[1]]], [[mouth_right[0], mouth_right[1]], [eff_tip[0], eff_tip[1]]]], Vec::new())
-    }
-}
-
 /// How far a tail's base is buried inside the body, proportional to the balloon's smaller half
 /// side. The old fixed `min(32.0)` cap made 600-DPI tails detach from large bodies.
 fn tail_base_inset(balloon: &LiveBalloon) -> f64 {
@@ -1919,79 +1831,20 @@ fn arc_tail_handles(base_l: Point, base_r: Point, tip: Point, ctrl: Point, half_
 /// One tail's geometry: the outline welded to the body (if any) and the detached thought
 /// bubbles (if any).
 fn build_single_tail_path(balloon: &LiveBalloon, t: &LiveBalloonTail) -> (Option<Path>, Option<Path>) {
-    // An explicitly disabled tail (`⊘ Нет`): no geometry at all.
+    // An explicitly disabled tail (`вЉ РќРµС‚`): no geometry at all.
     if t.preset == TailPreset::None {
         return (None, None);
     }
-    let (analytic_center, analytic_normal) = balloon.point_and_normal_on_body(t.perimeter_t);
-    // The wobble moves the body's edge by a few px, so the mouth is re-seated on the contour that
-    // is actually drawn; otherwise the tail would float off the noisy body at its own mouth.
-    let (eff_fine, eff_warp, _) = effective_noise_params(balloon);
-    let (mouth_center, normal) = if (eff_fine > 0.0 || eff_warp > 0.0) && noise_applies(&balloon.body) {
-        nearest_mouth_on_noisy_body(balloon, analytic_center, analytic_normal)
-    } else {
-        (analytic_center, analytic_normal)
-    };
-    let tangent = [-normal[1], normal[0]];
-    let r = balloon.body.rect();
-    let min_half = (r[2].abs().min(r[3].abs()) * 0.5).max(4.0);
-    let mut half_w = t.mouth_width.clamp(4.0, min_half * 1.6) * 0.5;
-    // On Rect / ChamferRect the mouth must stay on its straight wall. Near a corner the raw
-    // mouth width would push an anchor around the corner and grow a backward "ear" outside the
-    // wall; clamping to the wall's usable half-length keeps the base on the wall.
-    if let Some(wall_half) = tail_wall_half_extent(balloon, mouth_center, normal) {
-        half_w = half_w.min((wall_half * 0.92).max(1.0));
-    }
-
-    // Keep the effective tip strictly in front of the mouth along `normal` so drags
-    // inside the balloon body cannot invert `chord_perp` against `tangent` (figure-8 cross).
-    let min_outward = (min_half * 0.12).max(4.0);
-    let rel_mouth = [t.tip[0] - mouth_center[0], t.tip[1] - mouth_center[1]];
-    let outward_proj = rel_mouth[0] * normal[0] + rel_mouth[1] * normal[1];
-    let tang_proj = rel_mouth[0] * tangent[0] + rel_mouth[1] * tangent[1];
-    let eff_tip = if outward_proj < min_outward {
-        [mouth_center[0] + normal[0] * min_outward + tangent[0] * tang_proj, mouth_center[1] + normal[1] * min_outward + tangent[1] * tang_proj]
-    } else {
-        t.tip
-    };
-
-    let chord = [eff_tip[0] - mouth_center[0], eff_tip[1] - mouth_center[1]];
-    let chord_len = (chord[0] * chord[0] + chord[1] * chord[1]).sqrt().max(1.0);
-    let chord_dir = [chord[0] / chord_len, chord[1] / chord_len];
-    let mut chord_perp = [-chord_dir[1], chord_dir[0]];
-    if chord_perp[0] * tangent[0] + chord_perp[1] * tangent[1] < 0.0 {
-        chord_perp = [-chord_perp[0], -chord_perp[1]];
-    }
-
-    let bend_scale = (outward_proj.max(min_outward) / (half_w * 0.6).max(1.0)).clamp(0.15, 1.0);
-    let bend_px = t.bend.clamp(-1.0, 1.0) * (chord_len * 0.42) * bend_scale;
-    let ctrl = [(mouth_center[0] + eff_tip[0]) * 0.5 + chord_perp[0] * bend_px, (mouth_center[1] + eff_tip[1]) * 0.5 + chord_perp[1] * bend_px];
-
-    // On a Uniflash body the whole layer is filled with the stroke colour (the needles are closed
-    // polygons and the white mask is gone), so a solid tail wedge would turn into a black blob:
-    // build the tail as two thin wedge walls (the left and the right mouth edge to the tip) of
-    // the stroke width, and the thought bubbles as hollow rings (TZ v5.0, Нюанс №3).
+    // Uniflash has no tails: the flash burst floats on its own (arrow tails would either vanish
+    // behind the needle fan or read as solid ink). Old documents keep their `tails` fields and
+    // deserialize cleanly; the renderer simply ignores them.
     if matches!(balloon.body, LiveBalloonBody::Uniflash { .. }) {
-        let (walls, bubbles) = uniflash_tail_geoms(balloon, t);
-        if !bubbles.is_empty() {
-            let subpaths =
-                bubbles.into_iter().map(|(center, rad)| hollow_ring(center.x, center.y, rad, (rad - balloon.stroke_width).max(rad * 0.35).max(1.0))).collect();
-            return (None, Some(Path::new(subpaths)));
-        }
-        let w = balloon.stroke_width.clamp(0.5, 64.0) * 0.5;
-        let subpaths = walls
-            .into_iter()
-            .map(|seg| {
-                let (a, b) = (seg[0], seg[1]);
-                let dx = b[0] - a[0];
-                let dy = b[1] - a[1];
-                let len = (dx * dx + dy * dy).sqrt().max(1e-6);
-                let (px, py) = (-dy / len * w, dx / len * w);
-                Subpath::polygon(&[(a[0] + px, a[1] + py), (b[0] + px, b[1] + py), (b[0] - px, b[1] - py), (a[0] - px, a[1] - py)])
-            })
-            .collect();
-        return (None, Some(Path::new(subpaths)));
+        return (None, None);
     }
+    let g = resolve_tail_geometry(balloon, t);
+    let (mouth_center, normal, tangent) = (g.mouth_center, g.normal, g.tangent);
+    let (half_w, eff_tip) = (g.half_w, g.eff_tip);
+    let (chord, chord_perp, bend_px, ctrl) = (g.chord, g.chord_perp, g.bend_px, g.ctrl);
 
     if t.preset == TailPreset::Thought {
         let count = t.bubbles.clamp(1, 8);
@@ -2104,9 +1957,8 @@ fn build_single_tail_path(balloon: &LiveBalloon, t: &LiveBalloonTail) -> (Option
 /// wobble moves every knot by a few px, so the tail is welded to the nearest point of the contour
 /// that is actually drawn. The normal keeps the analytic orientation (outward), so the tip-side
 /// logic in [`build_single_tail_path`] is unchanged.
-fn nearest_mouth_on_noisy_body(balloon: &LiveBalloon, fallback: [f64; 2], fallback_normal: [f64; 2]) -> ([f64; 2], [f64; 2]) {
-    let path = body_outline_with_noise(balloon);
-    let rings = crate::flatten::flatten_path(&path, UNION_TOL);
+fn nearest_mouth_on_noisy_body(path: &Path, fallback: [f64; 2], fallback_normal: [f64; 2]) -> ([f64; 2], [f64; 2]) {
+    let rings = crate::flatten::flatten_path(path, UNION_TOL);
     let Some(ring) = rings.first() else { return (fallback, fallback_normal) };
     let pts = &ring.pts;
     let n = pts.len();
@@ -2137,6 +1989,147 @@ fn nearest_mouth_on_noisy_body(balloon: &LiveBalloon, fallback: [f64; 2], fallba
         }
     }
     result
+}
+
+/// The complete tail geometry both the renderer and the gizmo derive from the same source.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TailGeometry {
+    /// The mouth re-seated on the deformed body contour that is actually drawn.
+    pub mouth_center: [f64; 2],
+    /// Outward contour normal at the mouth.
+    pub normal: [f64; 2],
+    pub tangent: [f64; 2],
+    /// Half of the clamped mouth width (renderer and gizmo share the same cap).
+    pub half_w: f64,
+    pub mouth_left: [f64; 2],
+    pub mouth_right: [f64; 2],
+    /// The tip pushed in front of the mouth by `min_outward`, like the renderer.
+    pub eff_tip: [f64; 2],
+    pub chord: [f64; 2],
+    pub chord_len: f64,
+    pub chord_perp: [f64; 2],
+    pub bend_scale: f64,
+    pub bend_px: f64,
+    pub ctrl: [f64; 2],
+    /// Chord midpoint; the yellow bend rhombus sits at `bend_handle`, like the rendered control.
+    pub mid: [f64; 2],
+    /// The bend handle position the renderer's control point is drawn at.
+    pub bend_handle: [f64; 2],
+}
+
+/// The perimeter parameter `t` in `[0.0, 1.0)` of the point on the deformed body outline
+/// (vertex overrides, squircle, spikes, cloud lobes and hand-drawn noise) nearest to `pt`.
+/// Unlike [`LiveBalloonGeom::closest_perimeter_t`] this walks the real flattened contour.
+pub fn closest_t_on_deformed_body(balloon: &LiveBalloon, pt: [f64; 2]) -> f64 {
+    closest_t_on_deformed_body_with(balloon, pt, &body_outline_with_noise(balloon))
+}
+
+/// [`closest_t_on_deformed_body`] with a contour the caller already computed this frame.
+pub fn closest_t_on_deformed_body_with(_balloon: &LiveBalloon, pt: [f64; 2], path: &Path) -> f64 {
+    let rings = crate::flatten::flatten_path(path, UNION_TOL);
+    let mut best = f64::INFINITY;
+    let mut best_t = 0.0;
+    let mut lengths: Vec<f64> = Vec::new();
+    for ring in &rings {
+        let pts = &ring.pts;
+        let n = pts.len();
+        if n < 2 {
+            continue;
+        }
+        lengths.clear();
+        let mut total = 0.0;
+        for i in 0..n {
+            let a = pts[i];
+            let b = pts[(i + 1) % n];
+            let d = ((b.0 - a.0).powi(2) + (b.1 - a.1).powi(2)).sqrt();
+            lengths.push(d);
+            total += d;
+        }
+        if total <= 1e-9 {
+            continue;
+        }
+        let mut acc = 0.0;
+        for i in 0..n {
+            let a = pts[i];
+            let b = pts[(i + 1) % n];
+            let d = lengths[i];
+            if d <= 1e-12 {
+                continue;
+            }
+            let seg_t = (((pt[0] - a.0) * (b.0 - a.0) + (pt[1] - a.1) * (b.1 - a.1)) / (d * d)).clamp(0.0, 1.0);
+            let p = (a.0 + (b.0 - a.0) * seg_t, a.1 + (b.1 - a.1) * seg_t);
+            let dist = (p.0 - pt[0]).powi(2) + (p.1 - pt[1]).powi(2);
+            if dist < best {
+                best = dist;
+                best_t = ((acc + d * seg_t) / total).rem_euclid(1.0);
+            }
+            acc += d;
+        }
+    }
+    best_t
+}
+
+/// Shared mouth/geometry resolver for a tail. Always seats the mouth on the deformed contour
+/// (with or without noise), so the gizmo and the rendered tail agree on `mouth_center`,
+/// `half_w`, `eff_tip`, the sign of `chord_perp` and `0.42 * bend_scale`.
+pub fn resolve_tail_geometry(balloon: &LiveBalloon, t: &LiveBalloonTail) -> TailGeometry {
+    resolve_tail_geometry_with(balloon, t, &body_outline_with_noise(balloon))
+}
+
+/// [`resolve_tail_geometry`] with the already-flattened contour passed in, so one frame's worth
+/// of tails shares a single `body_outline_with_noise` reconstruction.
+pub fn resolve_tail_geometry_with(balloon: &LiveBalloon, t: &LiveBalloonTail, _contour: &Path) -> TailGeometry {
+    let (analytic_center, analytic_normal) = balloon.point_and_normal_on_body(t.perimeter_t);
+    // The wobble and every vertex override move the edge the tail welds to; always re-seat on
+    // the drawn contour instead of the clean primitive.
+    let (mouth_center, normal) = nearest_mouth_on_noisy_body(_contour, analytic_center, analytic_normal);
+    let tangent = [-normal[1], normal[0]];
+    let r = balloon.body.rect();
+    let min_half = (r[2].abs().min(r[3].abs()) * 0.5).max(4.0);
+    let mut half_w = t.mouth_width.clamp(4.0, min_half * 1.6) * 0.5;
+    if let Some(wall_half) = tail_wall_half_extent(balloon, mouth_center, normal) {
+        half_w = half_w.min((wall_half * 0.92).max(1.0));
+    }
+    let min_outward = (min_half * 0.12).max(4.0);
+    let rel_mouth = [t.tip[0] - mouth_center[0], t.tip[1] - mouth_center[1]];
+    let outward_proj = rel_mouth[0] * normal[0] + rel_mouth[1] * normal[1];
+    let tang_proj = rel_mouth[0] * tangent[0] + rel_mouth[1] * tangent[1];
+    let eff_tip = if outward_proj < min_outward {
+        [mouth_center[0] + normal[0] * min_outward + tangent[0] * tang_proj, mouth_center[1] + normal[1] * min_outward + tangent[1] * tang_proj]
+    } else {
+        t.tip
+    };
+    let chord = [eff_tip[0] - mouth_center[0], eff_tip[1] - mouth_center[1]];
+    let chord_len = (chord[0] * chord[0] + chord[1] * chord[1]).sqrt().max(1.0);
+    let chord_dir = [chord[0] / chord_len, chord[1] / chord_len];
+    let mut chord_perp = [-chord_dir[1], chord_dir[0]];
+    if chord_perp[0] * tangent[0] + chord_perp[1] * tangent[1] < 0.0 {
+        chord_perp = [-chord_perp[0], -chord_perp[1]];
+    }
+    let bend_scale = (outward_proj.max(min_outward) / (half_w * 0.6).max(1.0)).clamp(0.15, 1.0);
+    let bend_px = t.bend.clamp(-1.0, 1.0) * (chord_len * 0.42) * bend_scale;
+    let ctrl = [(mouth_center[0] + eff_tip[0]) * 0.5 + chord_perp[0] * bend_px, (mouth_center[1] + eff_tip[1]) * 0.5 + chord_perp[1] * bend_px];
+    let mouth_left = [mouth_center[0] - tangent[0] * half_w, mouth_center[1] - tangent[1] * half_w];
+    let mouth_right = [mouth_center[0] + tangent[0] * half_w, mouth_center[1] + tangent[1] * half_w];
+    let mid = [(mouth_center[0] + eff_tip[0]) * 0.5, (mouth_center[1] + eff_tip[1]) * 0.5];
+    let bend_handle = [mid[0] + chord_perp[0] * bend_px, mid[1] + chord_perp[1] * bend_px];
+    TailGeometry {
+        mouth_center,
+        normal,
+        tangent,
+        half_w,
+        mouth_left,
+        mouth_right,
+        eff_tip,
+        chord,
+        chord_len,
+        chord_perp,
+        bend_scale,
+        bend_px,
+        ctrl,
+        mid,
+        bend_handle,
+    }
 }
 
 /// A rectangle whose four corners were dragged individually, with each corner rounded by
@@ -2181,6 +2174,12 @@ fn build_dragged_rect(balloon: &LiveBalloon, rect: [f64; 4], corner_radius: f64)
         knots.push(Knot { anchor: to_point(arc_end), in_ctrl: to_point(c_end), out_ctrl: to_point(arc_end), smooth: false });
     }
     Path::new(vec![Subpath { knots, closed: true, op: PathOp::Combine }])
+}
+
+/** The body's deformed outline (vertex overrides, bulge, noise) as a `Path`. Exposed for the
+ * gizmo so one frame's hit-test/draw/drag share a single reconstruction. */
+pub fn balloon_body_contour(balloon: &LiveBalloon) -> Path {
+    body_outline_with_noise(balloon)
 }
 
 /// The body outline alone (no tails), with the hand-drawn wobble applied where it is allowed.
@@ -3411,6 +3410,58 @@ pub fn build_underlay_path(balloon: &LiveBalloon) -> Option<Path> {
     Some(p)
 }
 
+/// The closed inner-ring polygon a `Uniflash` text fits (the needle fan is not a text area).
+fn uniflash_inner_ring(balloon: &LiveBalloon, cx: f64, cy: f64, rx: f64, ry: f64, ratio: f64, segs: u32) -> Vec<P> {
+    let mut pts: Vec<P> = Vec::with_capacity(segs as usize);
+    for k in 0..segs {
+        let theta = TAU * f64::from(k) / f64::from(segs);
+        let off = oval_bulge_offset(balloon, theta);
+        pts.push((cx + rx * ratio * theta.cos() + off[0], cy + ry * ratio * theta.sin() + off[1]));
+    }
+    pts
+}
+
+
+
+/// The ring of a body the Contour text wraps, before the inward inset.
+fn text_area_source_ring(balloon: &LiveBalloon) -> Vec<P> {
+    match &balloon.body {
+        LiveBalloonBody::Uniflash { rect, inner_ratio, .. } => {
+            let cx = rect[0] + rect[2] * 0.5;
+            let cy = rect[1] + rect[3] * 0.5;
+            let rx = (rect[2] * 0.5).abs().max(4.0);
+            let ry = (rect[3] * 0.5).abs().max(4.0);
+            uniflash_inner_ring(balloon, cx, cy, rx, ry, inner_ratio.clamp(0.30, 0.90), 48)
+        }
+        _ => {
+            let path = body_outline_with_noise(balloon);
+            let rings = crate::flatten::flatten_path(&path, UNION_TOL);
+            let mut best: Option<(f64, Vec<P>)> = None;
+            for ring in &rings {
+                let pts = &ring.pts;
+                if pts.len() < 3 {
+                    continue;
+                }
+                let mut b = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+                for p in pts {
+                    b[0] = b[0].min(p.0);
+                    b[1] = b[1].min(p.1);
+                    b[2] = b[2].max(p.0);
+                    b[3] = b[3].max(p.1);
+                }
+                let area = if b[2] >= b[0] { (b[2] - b[0]) * (b[3] - b[1]) } else { 0.0 };
+                let better = best.as_ref().is_none_or(|(best_area, _)| area < *best_area);
+                if better {
+                    best = Some((area, pts.to_vec()));
+                }
+            }
+            best.map_or_else(Vec::new, |(_, pts)| pts)
+        }
+    }
+}
+
+
+
 impl LiveBalloonGeom for LiveBalloon {
     fn safe_text_rect(&self) -> [f64; 4] {
         // Dragging a blue bulge handle changes the body's bounds, and the lettering follows.
@@ -3462,14 +3513,16 @@ impl LiveBalloonGeom for LiveBalloon {
 
     fn deformed_body_bounds(&self) -> [f64; 4] {
         let base = self.body.rect();
-        // Undeformed balloons keep their exact rect: this is the compatibility path used by the
-        // existing safe-rect tests and by every document saved before manual vertex editing.
-        if self.vertex_overrides.is_empty() || !base.iter().all(|v| v.is_finite()) {
+        if !base.iter().all(|v| v.is_finite()) {
             return base;
         }
-        let x0 = base[0].min(base[0] + base[2]);
-        let y0 = base[1].min(base[1] + base[3]);
-        let mut b = [x0, y0, (base[0] + base[2]).max(x0), (base[1] + base[3]).max(y0)];
+        // Undeformed balloons keep their exact rect: this is the compatibility path used by the
+        // existing safe-rect tests and by every document saved before manual vertex editing.
+        let (eff_fine, eff_warp, _) = effective_noise_params(self);
+        if self.vertex_overrides.is_empty() && eff_fine <= 0.0 && eff_warp <= 0.0 {
+            return base;
+        }
+        let mut b = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
         let mut include = |p: P| {
             if !p.0.is_finite() || !p.1.is_finite() {
                 return;
@@ -3480,16 +3533,6 @@ impl LiveBalloonGeom for LiveBalloon {
             b[3] = b[3].max(p.1);
         };
         match &self.body {
-            LiveBalloonBody::Ellipse { rect, squircle } => {
-                let cx = rect[0] + rect[2] * 0.5;
-                let cy = rect[1] + rect[3] * 0.5;
-                let rx = (rect[2] * 0.5).abs();
-                let ry = (rect[3] * 0.5).abs();
-                for (i, p) in oval_bulge_points(cx, cy, rx, ry, *squircle).into_iter().enumerate() {
-                    let off = self.get_vertex_offset(i as u32);
-                    include((p.0 + off[0], p.1 + off[1]));
-                }
-            }
             LiveBalloonBody::Uniflash { rect, .. } => {
                 // A Uniflash's silhouette is the shared deformed oval, not its needle fan.
                 let cx = rect[0] + rect[2] * 0.5;
@@ -3502,14 +3545,19 @@ impl LiveBalloonGeom for LiveBalloon {
                     include((cx + rx * theta.cos() + off[0], cy + ry * theta.sin() + off[1]));
                 }
             }
-            // Every other body's contour builder already folds its vertex overrides in.
+            // Every body's contour builder folds its vertex overrides in; walk the actual
+            // flattened approximation so a spline overshoot or an inward push is reflected.
             _ => {
                 let path = body_outline_with_noise(self);
-                if let Some((x0, y0, x1, y1)) = path.control_bounds() {
-                    include((x0, y0));
-                    include((x1, y1));
+                for ring in crate::flatten::flatten_path(&path, UNION_TOL) {
+                    for p in ring.pts {
+                        include(p);
+                    }
                 }
             }
+        }
+        if !b[0].is_finite() {
+            return base;
         }
         [b[0], b[1], b[2] - b[0], b[3] - b[1]]
     }
@@ -3527,11 +3575,9 @@ impl LiveBalloonGeom for LiveBalloon {
             // Fit inside the needles' inner ring, deformed by the same smooth oval bulge so a
             // dragged handle moves the text with it.
             let ratio = inner_ratio.clamp(0.30, 0.90);
+            let pts = uniflash_inner_ring(self, cx, cy, rx, ry, ratio, 64);
             let mut b = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
-            for k in 0..64u32 {
-                let theta = -std::f64::consts::FRAC_PI_2 + TAU * f64::from(k) / 64.0;
-                let off = oval_bulge_offset(self, theta);
-                let p = (cx + rx * ratio * theta.cos() + off[0], cy + ry * ratio * theta.sin() + off[1]);
+            for p in pts {
                 if p.0.is_finite() && p.1.is_finite() {
                     b[0] = b[0].min(p.0);
                     b[1] = b[1].min(p.1);
@@ -3551,94 +3597,77 @@ impl LiveBalloonGeom for LiveBalloon {
         let bounds = self.deformed_body_bounds();
         let cx = bounds[0] + bounds[2] * 0.5;
         let cy = bounds[1] + bounds[3] * 0.5;
-        let rx = (bounds[2] * 0.5).abs().max(4.0);
-        let ry = (bounds[3] * 0.5).abs().max(4.0);
-        // Scale inward toward the centroid, never inverting or shrinking any axis below 8 px.
-        let sx = ((rx - inset).max(4.0)) / rx;
-        let sy = ((ry - inset).max(4.0)) / ry;
-        let scale = |p: Point| Point::new(cx + (p.x - cx) * sx, cy + (p.y - cy) * sy);
-
-        let source = match &self.body {
-            LiveBalloonBody::Uniflash { inner_ratio, .. } => {
-                // Smooth closed inner ring (not the needle fan), following inner_ratio and the
-                // same bulge field the needles use.
-                let ratio = inner_ratio.clamp(0.30, 0.90);
-                const SEGS: u32 = 48;
-                let mut pts: Vec<P> = Vec::with_capacity(SEGS as usize);
-                for k in 0..SEGS {
-                    let theta = TAU * f64::from(k) / f64::from(SEGS);
-                    let off = oval_bulge_offset(self, theta);
-                    pts.push((cx + rx * ratio * theta.cos() + off[0], cy + ry * ratio * theta.sin() + off[1]));
-                }
-                Path::new(vec![Subpath::polygon(&pts)])
-            }
-            // The body helper ignores tails entirely and keeps every vertex override.
-            _ => body_outline_with_noise(self),
+        let safe_box = || {
+            let safe = self.safe_text_rect();
+            let sx = safe[0];
+            let sy = safe[1];
+            Path::new(vec![Subpath::polygon(&[(sx, sy), (sx + safe[2], sy), (sx + safe[2], sy + safe[3]), (sx, sy + safe[3])])])
+        };
+        let fallback = || {
+            let rx = (bounds[2] * 0.5).abs().max(4.0);
+            let ry = (bounds[3] * 0.5).abs().max(4.0);
+            let s = 8.0_f64.min(rx).min(ry).max(4.0);
+            Path::new(vec![Subpath::polygon(&[(cx - s, cy - s), (cx + s, cy - s), (cx + s, cy + s), (cx - s, cy + s)])])
         };
 
-        // Pick the largest closed contour (the body itself for DoubleOutline and friends), then
-        // inset its anchors and handles together so its curves keep their shape.
-        let mut best: Option<Subpath> = None;
-        let mut best_area = f64::NEG_INFINITY;
-        for sub in &source.subpaths {
-            if !sub.closed || sub.knots.len() < 3 {
-                continue;
-            }
-            let knots: Vec<Knot> = sub
-                .knots
-                .iter()
-                .map(|k| Knot {
-                    anchor: scale(k.anchor),
-                    in_ctrl: scale(k.in_ctrl),
-                    out_ctrl: scale(k.out_ctrl),
-                    smooth: k.smooth,
-                })
-                .collect();
-            let area = Path::new(vec![Subpath { knots: knots.clone(), closed: true, op: PathOp::Combine }])
-                .control_bounds()
-                .map_or(f64::NEG_INFINITY, |(x0, y0, x1, y1)| (x1 - x0) * (y1 - y0));
-            if area > best_area {
-                best_area = area;
-                best = Some(Subpath { knots, closed: true, op: PathOp::Combine });
+        let mut ring = text_area_source_ring(self);
+        if ring.len() < 3 {
+            return fallback();
+        }
+        // Geometric inward offset along the contour normals (the old affine centroid scale is
+        // uneven on concave / asymmetric bodies). Then remove the self-intersections a deep
+        // inset on a wavy contour leaves behind.
+        if inset > 0.0 {
+            ring = offset_polygon_outward(&ring, -inset);
+            ring = strip_self_intersections(&ring);
+            ring = clean(&ring);
+        }
+        let mut b = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+        for p in &ring {
+            b[0] = b[0].min(p.0);
+            b[1] = b[1].min(p.1);
+            b[2] = b[2].max(p.0);
+            b[3] = b[3].max(p.1);
+        }
+        // A pathological inset (or a spiky body) must never make the text vanish: fall back to
+        // the safe rectangle when the lettering ring collapses below a readable minimum.
+        let safe = self.safe_text_rect();
+        let min_w = safe[2].min(bounds[2]).max(8.0);
+        let min_h = safe[3].min(bounds[3]).max(8.0);
+        if ring.len() < 3 || b[2] - b[0] < min_w * 0.25 || b[3] - b[1] < min_h * 0.25 {
+            // The safe rectangle always keeps this body's lettering visible.
+            return safe_box();
+        }
+        // Area text cannot represent arbitrary bezier islands: cap the vertex count so the
+        // linked-text sync never silently drops an update.
+        let max = TEXT_AREA_MAX_KNOTS.min(ring.len());
+        if max < ring.len() {
+            let stride = (ring.len() / max).max(1);
+            ring = ring.iter().step_by(stride).copied().collect();
+            if ring.len() < 3 {
+                return fallback();
             }
         }
-        if let Some(sub) = best {
-            return Path::new(vec![sub]);
-        }
-        // A degenerate body still yields a small, finite closed contour instead of no area.
-        let s = 8.0_f64.min(rx).min(ry).max(4.0);
-        Path::new(vec![Subpath::polygon(&[(cx - s, cy - s), (cx + s, cy - s), (cx + s, cy + s), (cx - s, cy + s)])])
+        Path::new(vec![Subpath::polygon(&ring)])
     }
 
     fn contains_body_point(&self, pt: [f64; 2]) -> bool {
-        let r = self.body.rect();
-        let cx = r[0] + r[2] * 0.5;
-        let cy = r[1] + r[3] * 0.5;
-        let rx = (r[2] * 0.5).abs().max(1.0);
-        let ry = (r[3] * 0.5).abs().max(1.0);
-        let dx = pt[0] - cx;
-        let dy = pt[1] - cy;
-        if !dx.is_finite() || !dy.is_finite() {
+        if !pt[0].is_finite() || !pt[1].is_finite() {
             return false;
         }
-        let inside_ellipse = |rx: f64, ry: f64| (dx * dx) / (rx * rx) + (dy * dy) / (ry * ry) <= 1.0;
-        match &self.body {
-            LiveBalloonBody::Rect { .. } | LiveBalloonBody::ChamferRect { .. } => dx.abs() <= rx && dy.abs() <= ry,
-            // Undo the shared smooth oval bulge at this angle before testing the base ellipse.
-            LiveBalloonBody::Ellipse { .. } | LiveBalloonBody::DoubleOutline { .. } | LiveBalloonBody::Uniflash { .. } => {
-                let theta = (dy / ry).atan2(dx / rx);
-                let off = oval_bulge_offset(self, theta);
-                let ox = dx - off[0];
-                let oy = dy - off[1];
-                inside_ellipse(rx, ry) || (ox * ox) / (rx * rx) + (oy * oy) / (ry * ry) <= 1.0
+        // Test against the real flattened contour: pushed-in regions of the base ellipse are no
+        // longer reported as inside, and spikes/cloud lobes participate in the test.
+        let path = match &self.body {
+            LiveBalloonBody::Uniflash { rect, inner_ratio, .. } => {
+                let cx = rect[0] + rect[2] * 0.5;
+                let cy = rect[1] + rect[3] * 0.5;
+                let rx = (rect[2] * 0.5).abs().max(1.0);
+                let ry = (rect[3] * 0.5).abs().max(1.0);
+                Path::new(vec![Subpath::polygon(&uniflash_inner_ring(self, cx, cy, rx, ry, inner_ratio.clamp(0.30, 0.90), 64))])
             }
-            LiveBalloonBody::Cloud { amplitude, cusp_bite, .. } => {
-                let f = (1.0 - amplitude.clamp(0.0, 1.0) * 0.45 - cusp_bite.clamp(0.0, 0.5) * 0.25).clamp(0.4, 0.9);
-                inside_ellipse(rx * f, ry * f)
-            }
-            LiveBalloonBody::Spiky { concavity, .. } => inside_ellipse(rx * (1.0 - concavity.clamp(0.0, 1.0) * 0.28).clamp(0.55, 1.0), ry * (1.0 - concavity.clamp(0.0, 1.0) * 0.28).clamp(0.55, 1.0)),
-            LiveBalloonBody::Burst { depth, .. } => inside_ellipse(rx * (1.0 - depth.clamp(0.0, 0.6) * 0.85).clamp(0.32, 1.0), ry * (1.0 - depth.clamp(0.0, 0.6) * 0.85).clamp(0.32, 1.0)),
-        }
+            _ => body_outline_with_noise(self),
+        };
+        crate::flatten::flatten_path(&path, UNION_TOL).iter().any(|ring| inside((pt[0], pt[1]), &ring.pts))
     }
 
     fn closest_perimeter_t(&self, pt: [f64; 2]) -> f64 {
@@ -4382,51 +4411,7 @@ pub fn balloon_to_linework_strokes(b: &LiveBalloon) -> Vec<LiveVectorStroke> {
             })
             .collect();
 
-        // The active tails: the wedge walls become straight strokes of the stroke width, the
-        // thought bubbles become closed ring strokes around each bubble.
-        for t in &b.tails {
-            if t.preset == TailPreset::None {
-                continue;
-            }
-            let (walls, bubbles) = uniflash_tail_geoms(b, t);
-            for seg in walls {
-                let (a, c) = (seg[0], seg[1]);
-                strokes.push(LiveVectorStroke {
-                    nodes: vec![
-                        SaiPoint { p: (a[0], a[1]), pressure: 1.0, density: 1.0, corner: true },
-                        SaiPoint { p: (c[0], c[1]), pressure: 1.0, density: 1.0, corner: true },
-                    ],
-                    base_width: b.stroke_width,
-                    min_ratio: 0.0,
-                    base_density: 1.0,
-                    min_density_ratio: 0.0,
-                    curve_type: SaiCurveType::Normal,
-                    tapered: true,
-                    closed: false,
-                    tension: SAI_DEFAULT_TENSION,
-                });
-            }
-            for (center, rad) in bubbles {
-                let ring_r = (rad - b.stroke_width * 0.5).max(1.0);
-                let nodes = (0..12)
-                    .map(|k| {
-                        let a = std::f64::consts::TAU * (k as f64) / 12.0;
-                        SaiPoint { p: (center.x + ring_r * a.cos(), center.y + ring_r * a.sin()), pressure: 1.0, density: 1.0, corner: false }
-                    })
-                    .collect();
-                strokes.push(LiveVectorStroke {
-                    nodes,
-                    base_width: b.stroke_width,
-                    min_ratio: 0.0,
-                    base_density: 1.0,
-                    min_density_ratio: 0.0,
-                    curve_type: SaiCurveType::Normal,
-                    tapered: true,
-                    closed: true,
-                    tension: SAI_DEFAULT_TENSION,
-                });
-            }
-        }
+        // Uniflash has no tails: old documents may still carry them; the renderer ignores them.
         // `Uniflash + StippleDots`: the needles and tails stay as ink, and the dots are baked as
         // individual filled strokes so each one remains selectable in SAI.
         if b.line_style == BalloonLineStyle::StippleDots {
@@ -4886,11 +4871,13 @@ mod tests {
             bubbles: 0,
             bubble_radius: 10.0,
         };
+        // Uniflash ignores tails outright: the needle fan is complete and the linework bake
+        // carries no tail strokes.
         let with_tail = LiveBalloon { id: 1, body: body(), tails: vec![tail.clone()], stroke_width: 4.0, ..LiveBalloon::default() };
         let remaining = uniflash_needles(&with_tail).map_or(0, |v| v.len());
-        assert!(remaining < 160, "needles inside the tail cone were omitted, got {remaining}");
-        assert_eq!(needle_intersects_tail(&with_tail, &tail), 0, "no needle crosses the tail cone");
-        assert!(balloon_to_linework_strokes(&with_tail).len() < 162, "linework bake also omits the carved needles");
+        assert_eq!(remaining, 160, "a Uniflash needle fan never gets carved for a tail");
+        assert_eq!(build_single_tail_path(&with_tail, &tail), (None, None), "Uniflash builds no tail geometry");
+        assert_eq!(balloon_to_linework_strokes(&with_tail).len(), balloon_to_linework_strokes(&plain).len(), "a leftover tail adds no linework strokes");
     }
 
     #[test]
@@ -5461,7 +5448,8 @@ mod tests {
 
             // The mouth really is read from the perturbed contour, not from the clean one.
             let (analytic, normal) = balloon.point_and_normal_on_body(0.5);
-            let (mouth, mouth_normal) = nearest_mouth_on_noisy_body(&balloon, analytic, normal);
+            let contour = body_outline_with_noise(&balloon);
+            let (mouth, mouth_normal) = nearest_mouth_on_noisy_body(&contour, analytic, normal);
             assert!((mouth[0] - analytic[0]).hypot(mouth[1] - analytic[1]) > 0.02, "the noise must move the mouth: {mouth:?} vs {analytic:?}");
             assert!(mouth_normal[0] * normal[0] + mouth_normal[1] * normal[1] > 0.0, "the mouth normal stays outward");
         }

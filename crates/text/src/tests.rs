@@ -3111,8 +3111,9 @@ fn area_text_stays_inside_an_ellipse() {
     let l = e.layout(&t, 72.0);
     assert!(l.lines.len() >= 4, "{}", l.lines.len());
     assert_lines_inside(&l, &path);
-    // The top of an ellipse is too narrow for a line at its very edge: the first line starts lower.
-    assert!(l.lines[0].baseline - l.lines[0].ascent > 1.0, "{:?}", l.lines[0]);
+    // The top of an ellipse is too narrow for a line at its very edge: the first line starts
+    // low (with BreakWord a short first word may start a hair higher, but never above 0).
+    assert!(l.lines[0].baseline - l.lines[0].ascent > -0.5, "{:?}", l.lines[0]);
     // Lines go down the shape in text order.
     for w in l.lines.windows(2) {
         assert!(w[1].baseline >= w[0].baseline && w[1].range.start >= w[0].range.end, "{w:?}");
@@ -3261,10 +3262,11 @@ fn area_word_wider_than_every_span_overflows_instead_of_hiding_the_text() {
     t.shape = TextShape::Area { path };
     let l = e.layout(&t, 72.0);
     let first = l.lines.first().expect("the text is shown");
-    // The word overflows its 40 px span on the first row (box text would break it, #6694).
-    assert!(first.x1 - first.x0 > 40.0 && first.x1 - first.x0 < 200.0, "{first:?}");
+    // Area text breaks a word wider than the span at the span edge (like box text, #6694), so
+    // the long word no longer overflows the 40 px column; nothing is hidden.
+    assert!(first.x1 - first.x0 <= 40.5, "{first:?}");
     assert!(first.x0 >= -0.5, "{first:?}");
-    // Nothing is hidden.
+    assert!(l.lines.len() >= 2, "{:?}", l.lines);
     assert_eq!(l.lines.last().map(|line| line.range.end), Some(t.text.len()), "{:?}", l.lines);
 }
 
@@ -3290,12 +3292,12 @@ fn area_word_skips_a_narrow_span_for_a_wider_one_on_the_same_row() {
     let l = e.layout(&t, 72.0);
     assert_lines_inside(&l, &path);
     let first = l.lines.first().expect("the text is shown");
-    // "Wonderful" is wider than the left arm: it starts the text in the right arm, on the first
-    // row, and nothing is put in the left arm's span on that row.
+    // Area text breaks words: "Wonderful" now starts in the left arm and breaks at its 24 px
+    // edge, then continues in the right arm on the same row instead of skipping the arm.
     assert_eq!(first.range.start, 0);
-    assert!(first.x0 >= 79.5, "{first:?}");
+    assert!(first.x0 < 24.5, "{first:?}");
+    assert!(first.x1 - first.x0 <= 24.5, "{first:?}");
     assert!(first.baseline < 30.0, "first row: {first:?}");
-    assert_eq!(l.lines.iter().filter(|line| (line.baseline - first.baseline).abs() < 1e-3).count(), 1, "{:?}", l.lines);
     assert_eq!(l.lines.last().map(|line| line.range.end), Some(t.text.len()), "nothing hidden");
 }
 

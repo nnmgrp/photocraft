@@ -68,16 +68,6 @@ pub fn needle_width_max(ui_scale: f64) -> f64 {
     (12.0 * ui_scale).min(200.0)
 }
 
-/// Whether a tail is still the untouched default the panel itself creates. Switching a balloon to
-/// UniFlash drops such a tail (flash bursts float) but preserves a deliberately authored one.
-fn is_default_unmodified_tail(t: &LiveBalloonTail, rect: [f64; 4], doc_scale: f64) -> bool {
-    t.preset == TailPreset::Arc
-        && (t.mouth_width - 28.0 * doc_scale).abs() <= 1e-3
-        && (t.bubble_radius - 10.0 * doc_scale).abs() <= 1e-3
-        && (t.tip[0] - (rect[0] + rect[2] * 0.25)).abs() <= 1e-3
-        && (t.tip[1] - (rect[1] + rect[3] + 48.0 * doc_scale)).abs() <= 1e-3
-}
-
 /// The document scale plus a UI scale based on the active balloon's rect (or the document's min
 /// side when nothing is selected, so sliders are already usable before a balloon exists).
 fn panel_scales(host: &BalloonHostContext<'_>) -> (f64, f64) {
@@ -780,8 +770,9 @@ fn apply_panel_to_active_layer(state: &BalloonPanelUi, prev: &BalloonPanelUi, ho
     }
     apply_geometry_to_balloon(state, &mut balloon, scale);
     if body_became_uniflash {
-        let rect = balloon.body.rect();
-        balloon.tails.retain(|t| !is_default_unmodified_tail(t, rect, doc_scale));
+        // Uniflash ignores tails outright (the flash burst floats); the doc copy is cleared and
+        // the panel's own preset is reset for Uniflash in `panel()` before the frame snapshot.
+        balloon.tails.clear();
     }
     if state.tail_preset != TailPreset::None && !is_uniflash && balloon.tails.is_empty() {
         let rect = balloon.body.rect();
@@ -1128,6 +1119,10 @@ fn create_balloon_on_canvas_commands(st: &BalloonPanelUi, host: &BalloonHostCont
 }
 
 fn add_tail_commands(st: &BalloonPanelUi, host: &BalloonHostContext<'_>) -> Vec<OutCommand> {
+    // Uniflash has no tails; the button is hidden too, this is the safety net.
+    if st.body_choice == BalloonBodyKindChoice::Uniflash {
+        return Vec::new();
+    }
     let Some(layer_id) = host.active_layer else {
         return Vec::new();
     };
@@ -1688,7 +1683,9 @@ fn draw_action_buttons(ui: &mut Ui, state: &mut BalloonPanelUi, host: &BalloonHo
 
     ui.add_space(4.0);
     ui.horizontal_wrapped(|ui| {
-        if ui.button(tl!("+ Add tail")).on_hover_text(tl!("Add a tail to the selected balloon")).clicked() {
+        if state.body_choice != BalloonBodyKindChoice::Uniflash
+            && ui.button(tl!("+ Add tail")).on_hover_text(tl!("Add a tail to the selected balloon")).clicked()
+        {
             output.commands.extend(add_tail_commands(state, host));
             output.switch_to_balloon_tool = !host.tool_is_balloon;
         }
@@ -1765,6 +1762,11 @@ pub fn panel(ui: &mut Ui, state: &mut BalloonPanelUi, host: &BalloonHostContext<
     let mut output = BalloonPanelOutput::default();
     let t = Tokens::get(ui.ctx());
     hydrate_active_target(ui, state, host);
+    // Uniflash has no tails: forget any panel tail preset so an undo back to a previous shape
+    // re-hydrates `tail_preset` from the restored `balloon.tails` instead of staying `None`.
+    if state.body_choice == BalloonBodyKindChoice::Uniflash {
+        state.tail_preset = TailPreset::None;
+    }
     let initial_state = state.clone();
 
     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
@@ -1778,9 +1780,12 @@ pub fn panel(ui: &mut Ui, state: &mut BalloonPanelUi, host: &BalloonHostContext<
         ui.separator();
 
         let (_, scale) = panel_scales(host);
-        draw_tail_section(ui, state, scale);
-        ui.add_space(6.0);
-        ui.separator();
+        // Uniflash has no tails: the needles already burst in place.
+        if state.body_choice != BalloonBodyKindChoice::Uniflash {
+            draw_tail_section(ui, state, scale);
+            ui.add_space(6.0);
+            ui.separator();
+        }
 
         draw_stroke_fill_section(ui, state, host, &mut output);
         ui.add_space(6.0);
@@ -2018,7 +2023,7 @@ mod tests {
     }
 
     #[test]
-    fn uniflash_explicit_add_tail_still_works() {
+    fn uniflash_never_adds_a_tail() {
         let st = BalloonPanelUi { body_choice: BalloonBodyKindChoice::Uniflash, ..BalloonPanelUi::default() };
         let cmds = super::add_tail_commands(&st, &super::BalloonHostContext {
             doc: None,
@@ -2068,11 +2073,7 @@ mod tests {
             tool_is_balloon: true,
         };
         let cmds = super::add_tail_commands(&st, &host);
-        assert_eq!(cmds.len(), 1, "an explicit + Add tail still dispatches a tail command for UniFlash");
-        assert_eq!(cmds[0].id, "shape.balloon.tail.add");
-        let tip = cmds[0].params["tip"].as_array().expect("tip array");
-        assert_eq!(tip[0].as_f64(), Some(40.0 + 200.0 * 0.25));
-        assert_eq!(tip[1].as_f64(), Some(40.0 + 140.0 + 48.0));
+        assert!(cmds.is_empty(), "a UniFlash never gets a tail command, even with an active layer");
     }
 
     #[test]

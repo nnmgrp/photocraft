@@ -558,7 +558,14 @@ fn balloon_update(s: &mut Session, p: &Value) -> Result<Value> {
                         let shape_or_fit_changed = slot.text_fit_mode != updated.text_fit_mode
                             || (slot.text_inset_px - updated.text_inset_px).abs() > 1e-6
                             || slot.body != updated.body
-                            || slot.vertex_overrides != updated.vertex_overrides;
+                            || slot.vertex_overrides != updated.vertex_overrides
+                            || (slot.hand_drawn_noise - updated.hand_drawn_noise).abs() > 1e-6
+                            || (slot.hand_drawn_warp - updated.hand_drawn_warp).abs() > 1e-6
+                            || (slot.noise_scale - updated.noise_scale).abs() > 1e-6
+                            || (slot.double_gap_px - updated.double_gap_px).abs() > 1e-6
+                            || slot.voice != updated.voice
+                            || (slot.voice_intensity - updated.voice_intensity).abs() > 1e-6
+                            || slot.custom_svg_contour != updated.custom_svg_contour;
                         let link_changed = slot.linked_text_layer != updated.linked_text_layer;
                         let follow_enabled = !slot.auto_follow_text && updated.auto_follow_text;
                         *slot = updated;

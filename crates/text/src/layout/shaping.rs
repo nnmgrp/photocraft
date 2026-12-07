@@ -330,7 +330,9 @@ impl<'a> Para<'a> {
         // Paragraph text breaks a word wider than the box at the box edge, as Photoshop
         // does (#6694): parley's default only breaks at UAX #14 opportunities and lets the
         // word run out of the box. Point text has no width to overflow.
-        if env.is_box {
+        // Box and Area text break a word wider than the frame at the frame edge (Area includes
+        // balloon Contour lettering, which wraps inside the deformed outline).
+        if env.is_box || env.area.is_some() {
             b.push_default(StyleProperty::OverflowWrap(parley::style::OverflowWrap::BreakWord));
         }
         for ri in self.si0..self.si_end {

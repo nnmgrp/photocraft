@@ -18,7 +18,7 @@
 use egui::{Color32, Pos2, Rect, Stroke, vec2};
 use photocraft_doc::vector::{LiveBalloon, LiveBalloonBody, LiveBalloonTail, StippleDotOverride, TailPreset, VertexOverride};
 use photocraft_doc::{Document, LayerId};
-use photocraft_vector::balloon::LiveBalloonGeom;
+use photocraft_vector::balloon::{LiveBalloonGeom, TailGeometry, balloon_body_contour, closest_t_on_deformed_body_with, resolve_tail_geometry_with};
 use serde_json::json;
 
 use crate::theme::Tokens;
@@ -128,23 +128,14 @@ pub struct BalloonGizmoOutput {
 
 /// The document positions of a tail's handles.
 #[allow(clippy::type_complexity)]
-fn tail_handle_positions_doc(balloon: &LiveBalloon, tail: &LiveBalloonTail) -> ([f64; 2], [f64; 2], [f64; 2], [f64; 2], [f64; 2], [f64; 2], f64) {
-    let (mouth_center, normal) = balloon.point_and_normal_on_body(tail.perimeter_t);
-    let tangent = [-normal[1], normal[0]];
-    let half_w = tail.mouth_width * 0.5;
-    let mouth_left = [mouth_center[0] - tangent[0] * half_w, mouth_center[1] - tangent[1] * half_w];
-    let mouth_right = [mouth_center[0] + tangent[0] * half_w, mouth_center[1] + tangent[1] * half_w];
+fn tail_handle_positions_doc(balloon: &LiveBalloon, tail: &LiveBalloonTail) -> TailGeometry {
+    tail_handle_positions_doc_with(balloon, tail, &balloon_body_contour(balloon))
+}
 
-    let dx = tail.tip[0] - mouth_center[0];
-    let dy = tail.tip[1] - mouth_center[1];
-    let chord_len = (dx * dx + dy * dy).sqrt().max(1.0);
-    let chord_perp = [-dy / chord_len, dx / chord_len];
-
-    let mid = [(mouth_center[0] + tail.tip[0]) * 0.5, (mouth_center[1] + tail.tip[1]) * 0.5];
-    let bend_dist = tail.bend * (chord_len * 0.35);
-    let bend_handle = [mid[0] + chord_perp[0] * bend_dist, mid[1] + chord_perp[1] * bend_dist];
-
-    (mouth_center, mouth_left, mouth_right, mid, bend_handle, chord_perp, chord_len)
+/// [`tail_handle_positions_doc`] sharing this frame's contour, so tails cannot generate a fresh
+/// `body_outline_with_noise` per handle.
+fn tail_handle_positions_doc_with(balloon: &LiveBalloon, tail: &LiveBalloonTail, contour: &photocraft_doc::vector::Path) -> TailGeometry {
+    resolve_tail_geometry_with(balloon, tail, contour)
 }
 
 /// The two handles the special bodies carry: the radial parameter and the count dial.
@@ -209,12 +200,14 @@ pub fn hit_test_balloon_gizmo_with(
         }
     };
 
+    let hit_contour = balloon_body_contour(balloon);
     for tail in &balloon.tails {
-        if tail.preset == TailPreset::None {
+        if matches!(balloon.body, LiveBalloonBody::Uniflash { .. }) || tail.preset == TailPreset::None {
             // A disabled tail (`⊘ Нет`) has no geometry and no handles.
             continue;
         }
-        let (m_center, m_left, m_right, _, bend_pt, _, _) = tail_handle_positions_doc(balloon, tail);
+        let g = tail_handle_positions_doc_with(balloon, tail, &hit_contour);
+        let (m_center, m_left, m_right, bend_pt) = (g.mouth_center, g.mouth_left, g.mouth_right, g.bend_handle);
 
         let tip_scr = xf.to_screen(tail.tip[0] as f32, tail.tip[1] as f32);
         consider(&mut best, tip_scr, hit_r, GizmoHit::TailTip { balloon_id: bid, tail_id: tail.id });
@@ -262,10 +255,15 @@ pub fn hit_test_balloon_gizmo_with(
     }
 
     let cur_doc = xf.to_doc(cursor_scr);
-    // Uniflash takes tails too (TZ v5.0): the mouth welds to the flash's inner ellipse.
-    let t = balloon.closest_perimeter_t(cur_doc);
-    let (on_perim, _) = balloon.point_and_normal_on_body(t);
+    // Uniflash has no tails, so no spawn point on its perimeter either.
+    if matches!(balloon.body, LiveBalloonBody::Uniflash { .. }) {
+        return None;
+    }
+    let contour = balloon_body_contour(balloon);
+    let t = closest_t_on_deformed_body_with(balloon, cur_doc, &contour);
+    let (on_perim, normal) = balloon.point_and_normal_on_body(t);
     let perim_scr = xf.to_screen(on_perim[0] as f32, on_perim[1] as f32);
+    let _ = (normal, contour);
     if cursor_scr.distance(perim_scr) <= 8.0 {
         return Some(GizmoHit::PerimeterSpawnTail { balloon_id: bid, t_param: (t * 10000.0).round() as u32 });
     }
@@ -318,11 +316,34 @@ pub fn draw_balloon_gizmo(
         draw_contrast_square(painter, c_scr, metrics.handle_r - 1.0, if st == HandleVisualState::Idle { cyan } else { accent }, st);
     }
 
-    // 2. The area a text is laid out in.
-    let safe = balloon.safe_text_rect();
-    let s_tl = xf.to_screen(safe[0] as f32, safe[1] as f32);
-    let s_br = xf.to_screen((safe[0] + safe[2]) as f32, (safe[1] + safe[3]) as f32);
-    painter.rect_stroke(Rect::from_two_pos(s_tl, s_br), 2.0, Stroke::new(1.0, Color32::from_rgba_unmultiplied(120, 200, 255, 95)), egui::StrokeKind::Inside);
+    // 2. The area a text is laid out in: the active fit mode of the linked text.
+    let text_tint = Color32::from_rgba_unmultiplied(120, 200, 255, 95);
+    match balloon.text_fit_mode {
+        photocraft_doc::vector::BalloonTextFitMode::Contour => {
+            let path = balloon.text_area_path();
+            for ring in photocraft_vector::flatten::flatten_path(&path, 0.5) {
+                if ring.pts.is_empty() {
+                    continue;
+                }
+                let scr: Vec<Pos2> = ring.pts.iter().map(|p| xf.to_screen(p.0 as f32, p.1 as f32)).collect();
+                for i in 0..scr.len() {
+                    painter.line_segment([scr[i], scr[(i + 1) % scr.len()]], Stroke::new(1.0, text_tint));
+                }
+            }
+        }
+        photocraft_doc::vector::BalloonTextFitMode::Outer => {
+            let outer = balloon.outer_text_rect();
+            let o_tl = xf.to_screen(outer[0] as f32, outer[1] as f32);
+            let o_br = xf.to_screen((outer[0] + outer[2]) as f32, (outer[1] + outer[3]) as f32);
+            painter.rect_stroke(Rect::from_two_pos(o_tl, o_br), 2.0, Stroke::new(1.4, text_tint), egui::StrokeKind::Inside);
+        }
+        _ => {
+            let safe = balloon.safe_text_rect();
+            let s_tl = xf.to_screen(safe[0] as f32, safe[1] as f32);
+            let s_br = xf.to_screen((safe[0] + safe[2]) as f32, (safe[1] + safe[3]) as f32);
+            painter.rect_stroke(Rect::from_two_pos(s_tl, s_br), 2.0, Stroke::new(1.0, text_tint), egui::StrokeKind::Inside);
+        }
+    }
 
     // 3. The "+" that spawns a new tail.
     if let Some(GizmoHit::PerimeterSpawnTail { balloon_id, t_param }) = state.hovered
@@ -335,36 +356,41 @@ pub fn draw_balloon_gizmo(
         painter.line_segment([p_scr - vec2(0.0, 4.0), p_scr + vec2(0.0, 4.0)], Stroke::new(1.8, white));
     }
 
-    // 4. The tail manipulators (a disabled tail is skipped: it has no geometry).
-    for tail in &balloon.tails {
-        if tail.preset == TailPreset::None {
-            continue;
-        }
-        let (m_center, m_left, m_right, mid, bend_pt, _, _) = tail_handle_positions_doc(balloon, tail);
-        let tip_scr = xf.to_screen(tail.tip[0] as f32, tail.tip[1] as f32);
-        let mc_scr = xf.to_screen(m_center[0] as f32, m_center[1] as f32);
-        let mid_scr = xf.to_screen(mid[0] as f32, mid[1] as f32);
-        let bend_scr = xf.to_screen(bend_pt[0] as f32, bend_pt[1] as f32);
-
-        draw_contrast_line(painter, mc_scr, tip_scr, 1.6, accent.gamma_multiply(0.85));
-        draw_contrast_line(painter, mid_scr, bend_scr, 1.6, yellow);
-
-        if tail.preset != TailPreset::Thought {
-            for (pt, sign) in [(m_left, -1.0), (m_right, 1.0)] {
-                let p_scr = xf.to_screen(pt[0] as f32, pt[1] as f32);
-                let st = vis(GizmoHit::TailMouthWidth { balloon_id: bid, tail_id: tail.id, sign });
-                draw_metric_circle(painter, p_scr, metrics.handle_r - 1.0, mouth_col, st, metrics);
+    // 4. The tail manipulators (a disabled tail is skipped: it has no geometry). Uniflash has
+    // no tails at all.
+    if !matches!(balloon.body, LiveBalloonBody::Uniflash { .. }) {
+        let draw_contour = balloon_body_contour(balloon);
+        for tail in &balloon.tails {
+            if tail.preset == TailPreset::None {
+                continue;
             }
+            let g = tail_handle_positions_doc_with(balloon, tail, &draw_contour);
+            let (m_center, m_left, m_right, mid, bend_pt) = (g.mouth_center, g.mouth_left, g.mouth_right, g.mid, g.bend_handle);
+            let tip_scr = xf.to_screen(tail.tip[0] as f32, tail.tip[1] as f32);
+            let mc_scr = xf.to_screen(m_center[0] as f32, m_center[1] as f32);
+            let mid_scr = xf.to_screen(mid[0] as f32, mid[1] as f32);
+            let bend_scr = xf.to_screen(bend_pt[0] as f32, bend_pt[1] as f32);
+
+            draw_contrast_line(painter, mc_scr, tip_scr, 1.6, accent.gamma_multiply(0.85));
+            draw_contrast_line(painter, mid_scr, bend_scr, 1.6, yellow);
+
+            if tail.preset != TailPreset::Thought {
+                for (pt, sign) in [(m_left, -1.0), (m_right, 1.0)] {
+                    let p_scr = xf.to_screen(pt[0] as f32, pt[1] as f32);
+                    let st = vis(GizmoHit::TailMouthWidth { balloon_id: bid, tail_id: tail.id, sign });
+                    draw_metric_circle(painter, p_scr, metrics.handle_r - 1.0, mouth_col, st, metrics);
+                }
+            }
+
+            let bend_st = vis(GizmoHit::TailBend { balloon_id: bid, tail_id: tail.id });
+            draw_contrast_diamond(painter, bend_scr, metrics.handle_r - 0.5, yellow, bend_st);
+
+            let tip_st = vis(GizmoHit::TailTip { balloon_id: bid, tail_id: tail.id });
+            draw_metric_circle(painter, tip_scr, metrics.handle_r, accent, tip_st, metrics);
+
+            let mc_st = vis(GizmoHit::TailMouthCenter { balloon_id: bid, tail_id: tail.id });
+            draw_contrast_square(painter, mc_scr, metrics.handle_r - 1.0, cyan, mc_st);
         }
-
-        let bend_st = vis(GizmoHit::TailBend { balloon_id: bid, tail_id: tail.id });
-        draw_contrast_diamond(painter, bend_scr, metrics.handle_r - 0.5, yellow, bend_st);
-
-        let tip_st = vis(GizmoHit::TailTip { balloon_id: bid, tail_id: tail.id });
-        draw_metric_circle(painter, tip_scr, metrics.handle_r, accent, tip_st, metrics);
-
-        let mc_st = vis(GizmoHit::TailMouthCenter { balloon_id: bid, tail_id: tail.id });
-        draw_contrast_square(painter, mc_scr, metrics.handle_r - 1.0, cyan, mc_st);
     }
 
     // 5. The handles of the cloud, spike and uniflash bodies.
@@ -490,17 +516,18 @@ fn apply_tail_drag(updated: &mut LiveBalloon, drag: &BalloonGizmoDrag, dx: f64, 
         }
         GizmoHit::TailBend { tail_id, .. } => {
             if let Some(init_t) = drag.initial_balloon.tails.iter().find(|t| t.id == tail_id) {
-                let (_, _, _, mid, _, chord_perp, chord_len) = tail_handle_positions_doc(&drag.initial_balloon, init_t);
+                let g = tail_handle_positions_doc(&drag.initial_balloon, init_t);
+                let (mid, chord_perp, chord_len, bend_scale) = (g.mid, g.chord_perp, g.chord_len, g.bend_scale);
                 let rel_x = cur_doc[0] - mid[0];
                 let rel_y = cur_doc[1] - mid[1];
                 let proj = rel_x * chord_perp[0] + rel_y * chord_perp[1];
                 if let Some(t) = updated.tails.iter_mut().find(|t| t.id == tail_id) {
-                    t.bend = (proj / (chord_len * 0.35).max(8.0)).clamp(-1.0, 1.0);
+                    t.bend = (proj / (chord_len * 0.42 * bend_scale).max(8.0)).clamp(-1.0, 1.0);
                 }
             }
         }
         GizmoHit::TailMouthCenter { tail_id, .. } => {
-            let new_t = updated.closest_perimeter_t(cur_doc);
+            let new_t = closest_t_on_deformed_body_with(&updated, cur_doc, &balloon_body_contour(&updated));
             if let Some(t) = updated.tails.iter_mut().find(|t| t.id == tail_id) {
                 t.perimeter_t = new_t;
             }

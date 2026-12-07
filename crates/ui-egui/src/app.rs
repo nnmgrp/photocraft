@@ -210,7 +210,6 @@ impl PhotocraftApp {
             render_path: Default::default(),
             slow_frames: Default::default(),
             prefs_rt: Default::default(),
-            updates_rt: Default::default(),
             discard: None,
             file_dialog: None,
             tiff_options: None,

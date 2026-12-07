@@ -486,8 +486,22 @@ pub(crate) fn clear_area(doc: &mut Document, id: LayerId, area: Rect, sel: Optio
     Ok(())
 }
 
-/// Paste as a new layer (or into the targeted mask or channel: [`paste_to_target`]). `in_place` keeps the original position; otherwise the pixels are centred
-/// on `center` (the view centre from the UI) or the canvas, unless they already overlap the canvas.
+/// Returns `Some(params)` with `"center"` injected at the active selection's bounds center when
+/// `!in_place`, no explicit `"center"` was provided, and `doc.selection` has non-empty bounds.
+fn selection_centered_params(doc: &Document, p: &Value, in_place: bool) -> Option<Value> {
+    if in_place || p.get("center").is_some() {
+        return None;
+    }
+    let b = doc.selection.as_ref().map(Surface::content_bounds).filter(|b| !b.is_empty())?;
+    let mut merged = if p.is_null() { json!({}) } else { p.clone() };
+    merged.as_object_mut()?.insert("center".into(), json!([mid(b.x0, b.x1), mid(b.y0, b.y1)]));
+    Some(merged)
+}
+
+/// Paste the clipboard: as a new layer above the active one, or into the targeted channel/mask,
+/// dropping the selection. Unless `in_place`, non-empty active selection bounds center the paste;
+/// otherwise pixels copied in the same document land back in place while other clips center on
+/// `center` (the view centre from the UI) or the canvas, unless they fall outside the canvas.
 fn paste(s: &mut Session, p: &Value, in_place: bool) -> Result<Value> {
     let mode = super::vector_clipboard::mode(p)?;
     if let Some(mode) = mode {
@@ -503,6 +517,8 @@ fn paste(s: &mut Session, p: &Value, in_place: bool) -> Result<Value> {
         // Nothing open to paste into: the clipboard becomes a document of its own (#368).
         return new_from_clipboard(s);
     };
+    let p_sel = selection_centered_params(&d.doc, p, in_place);
+    let p = p_sel.as_ref().unwrap_or(p);
     if mode.is_none() && crate::channel_cmds::target_of(p) != crate::channel_cmds::Target::Pixels {
         return paste_to_target(s, p, in_place, None, "Paste");
     }

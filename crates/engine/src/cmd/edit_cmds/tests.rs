@@ -1977,3 +1977,57 @@ fn paste_into_a_position_locked_artboards_own_mask_keeps_the_place_on_the_board(
     assert_eq!(r["offset"], json!([190, 10]), "moved by B's origin minus A's");
     assert!((mask_at(&s, b, 205, 25) - lum).abs() < 2.0 / 255.0, "the same spot on B");
 }
+
+#[test]
+fn paste_centers_on_active_selection_bounds() {
+    let mut s = Session::new();
+    s.execute("file.new", json!({"width": 600, "height": 600, "background": "white"})).unwrap();
+    let mut surface = Surface::new(PixelFormat::RGBA8);
+    surface.fill_rect(Rect::new(0, 0, 100, 100), &[0.2, 0.4, 0.8, 1.0]);
+    s.clipboard = Some(Clip {
+        svg: None,
+        components: None,
+        surface,
+        bounds: Rect::new(0, 0, 100, 100),
+        layers: None,
+        resolution: None,
+        source: None,
+        board: None,
+    });
+    s.execute("select.rect", json!({"x": 200, "y": 150, "width": 100, "height": 100})).unwrap();
+    assert_eq!(s.active().unwrap().doc.selection.as_ref().unwrap().content_bounds(), Rect::new(200, 150, 300, 250));
+
+    let r = s.execute("edit.paste", json!({})).unwrap();
+    assert_eq!(r["offset"], json!([200, 150]));
+    let id = LayerId(r["layer"].as_u64().unwrap());
+    let doc = &s.active().unwrap().doc;
+    assert_eq!(doc.layer(id).unwrap().surface().unwrap().content_bounds(), Rect::new(200, 150, 300, 250));
+    assert!(doc.selection.is_none());
+
+    // Copying from this same document also centers on an active selection (`clip.source == Some(doc)`),
+    // while Paste in Place still ignores the selection and lands at `(0, 0)`.
+    let doc_id = doc.id;
+    let mut same_surf = Surface::new(PixelFormat::RGBA8);
+    same_surf.fill_rect(Rect::new(0, 0, 100, 100), &[0.8, 0.1, 0.1, 1.0]);
+    s.clipboard = Some(Clip {
+        svg: None,
+        components: None,
+        surface: same_surf,
+        bounds: Rect::new(0, 0, 100, 100),
+        layers: None,
+        resolution: None,
+        source: Some(doc_id),
+        board: None,
+    });
+    s.execute("select.rect", json!({"x": 200, "y": 150, "width": 100, "height": 100})).unwrap();
+    let r2 = s.execute("edit.paste", json!({})).unwrap();
+    assert_eq!(r2["offset"], json!([200, 150]));
+    let id2 = LayerId(r2["layer"].as_u64().unwrap());
+    assert_eq!(s.active().unwrap().doc.layer(id2).unwrap().surface().unwrap().content_bounds(), Rect::new(200, 150, 300, 250));
+
+    s.execute("select.rect", json!({"x": 200, "y": 150, "width": 100, "height": 100})).unwrap();
+    let r3 = s.execute("edit.pasteSpecial.pasteInPlace", json!({})).unwrap();
+    assert_eq!(r3["offset"], json!([0, 0]));
+    let id3 = LayerId(r3["layer"].as_u64().unwrap());
+    assert_eq!(s.active().unwrap().doc.layer(id3).unwrap().surface().unwrap().content_bounds(), Rect::new(0, 0, 100, 100));
+}

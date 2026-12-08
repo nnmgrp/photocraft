@@ -797,6 +797,12 @@ fn tool_specific_options(app: &mut PhotocraftApp, ui: &mut egui::Ui, t: Tokens, 
                 &[("group".to_string(), tl!("Group")), ("layer".to_string(), tl!("Layer"))],
                 76.0,
             );
+            // Pick From %: a click goes through layers that show below this opacity.
+            ui.label(tl!("Pick From:"));
+            let mut pct = o.move_pick_opacity;
+            if ui.add(egui::DragValue::new(&mut pct).range(0.0..=100.0).max_decimals(0).suffix(" %")).changed() {
+                o.move_pick_opacity = pct;
+            }
             widgets::vline(ui, 22.0);
             widgets::checkbox(ui, &mut o.move_show_transform, tl!("Show Transform Controls"));
             widgets::vline(ui, 22.0);

@@ -217,6 +217,8 @@ pub struct ToolOptions {
     /// (measured for #11380; #4056 had asked for "group"); ⌘/Ctrl-click inverts it.
     #[serde(default = "yes")]
     pub move_auto_select: bool,
+    /// Pick From %: a click goes through layers that show below this opacity (0: any).
+    pub move_pick_opacity: f32,
     #[serde(default = "default_move_target")]
     pub move_target: String,
     #[serde(default)]
@@ -680,6 +682,7 @@ impl Default for ToolOptions {
             slice_width: 1.0,
             slice_height: 1.0,
             move_auto_select: true,
+            move_pick_opacity: 0.0,
             move_target: default_move_target(),
             move_show_transform: false,
             move_show_hover_bounds: true,

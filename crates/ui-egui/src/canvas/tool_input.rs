@@ -314,7 +314,7 @@ fn handle_move_pointer(app: &mut PhotocraftApp, raw: ToolEvent, ev: ToolEvent, t
                 } else {
                     "add"
                 };
-                let probe = app.run("layer.pickAt", json!({"x": x, "y": y, "target": target, "select": false, "moveAutoSelect": move_auto_select}));
+                let probe = app.run("layer.pickAt", json!({"x": x, "y": y, "target": target, "select": false, "moveAutoSelect": move_auto_select, "minOpacity": app.ui.tool_options.move_pick_opacity}));
                 if probe.as_ref().is_ok_and(|v| v["layer"].is_null()) {
                     let empty = crate::move_box::empty_at(app, [x, y]);
                     if empty || move_auto_select {
@@ -344,7 +344,7 @@ fn handle_move_pointer(app: &mut PhotocraftApp, raw: ToolEvent, ev: ToolEvent, t
                         });
                     let before = app.session.active().map(|st| st.selected_layers());
                     let active_before = app.session.active().and_then(|st| st.active_layer);
-                    let _ = app.run("layer.pickAt", json!({"x": x, "y": y, "target": target, "mode": mode, "moveAutoSelect": move_auto_select}));
+                    let _ = app.run("layer.pickAt", json!({"x": x, "y": y, "target": target, "mode": mode, "moveAutoSelect": move_auto_select, "minOpacity": app.ui.tool_options.move_pick_opacity}));
                     note_move_pick(app, active_before);
                     if locked_hit {
                         crate::move_box::begin(app, [x, y], mods.shift, false, false);

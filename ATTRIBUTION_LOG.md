@@ -17,9 +17,10 @@ Ports from `wilwal2020/photocraft`, branch `photoshop-parity-0.23`, into this re
 
 | Pick | Точность `Ctrl+ЛКМ`: видимость, альфа, clipping base, `selection`-замок, `minOpacity` | `wilwal2020/photocraft@22a206c49`, `2cd950798` | wilwal2020 | MIT OR Apache-2.0 | `crates/engine/src/cmd/pick_cmds.rs`, `crates/engine/src/cmd/layer_multi_cmds/structure.rs` |
 
+| Pick | `Pick From %` в панели Move: слайдер, `minOpacity` в `layer.pickAt` | `wilwal2020/photocraft@22a206c49` | wilwal2020 | MIT OR Apache-2.0 | `crates/ui-egui/src/state/tool_options.rs`, `crates/ui-egui/src/panels/options_bar.rs`, `crates/ui-egui/src/canvas/{quick_pick,tool_input}.rs`, `crates/manga-ui/src/i18n/ru.tsv` |
+
 ## Не перенесено
 
-- `Pick From %` в интерфейсе (слайдер/удержание `Ctrl`) ещё не подключён к `minOpacity`.
 - `DeviceLossRestart` (TDR-перезапуск) и idle/minimized автосейв (`3ee1f3181`, `0bf3fcbf6`): требуют
   `window_gpu` и обвязки перезапуска в `main.rs`.
 - Коммит 2 (`486a6b5e0` без timelapse, `193b07cf2`, `9bba20756`, `2cd950798`): GPU-путь кистей,

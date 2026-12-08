@@ -605,11 +605,13 @@ fn apply_drag(drag: &Drag, at: [f64; 2], shift: bool, bounds: Rect, st: &mut Scr
             spec.angle = ((f64::from(drag.spec.angle) + delta + 180.0).rem_euclid(360.0) - 180.0) as f32;
         }
         Handle::GradRotate => {
-            // Non-radial gradient rotation handle around `GradMid`; Radial never moves the center.
+            // Non-radial gradient rotation handle around the real `GradMid`; Radial never moves
+            // the center. The endpoints keep their true arms around that midpoint, so a
+            // `grad_midpoint` other than 0.5 does not jump when the axis is rotated.
             let bw = bounds.width().max(1) as f32;
             let bh = bounds.height().max(1) as f32;
             let (s0, e0) = drag.spec.resolved_grad_segment(bw, bh);
-            let mid = [s0[0] + (e0[0] - s0[0]) * 0.5, s0[1] + (e0[1] - s0[1]) * 0.5];
+            let mid = grad_mid_local(&drag.spec, bw, bh);
             let md = local_to_doc(&drag.spec, bounds, mid);
             let start_ang = (drag.start_doc[1] - md[1]).atan2(drag.start_doc[0] - md[0]).to_degrees();
             let cur_ang = (at[1] - md[1]).atan2(at[0] - md[0]).to_degrees();
@@ -621,9 +623,9 @@ fn apply_drag(drag: &Drag, at: [f64; 2], shift: bool, bounds: Rect, st: &mut Scr
             spec.grad_angle = ((cur + delta + 180.0).rem_euclid(360.0) - 180.0) as f32;
             let ang = spec.grad_angle.to_radians();
             let len = (e0[0] - s0[0]).hypot(e0[1] - s0[1]).max(2.0);
-            let half = len * 0.5;
-            spec.grad_start = Some([mid[0] - ang.cos() * half, mid[1] - ang.sin() * half]);
-            spec.grad_end = Some([mid[0] + ang.cos() * half, mid[1] + ang.sin() * half]);
+            let t_mid = if drag.spec.grad_reverse { 1.0 - drag.spec.grad_midpoint } else { drag.spec.grad_midpoint }.clamp(0.05, 0.95);
+            spec.grad_start = Some([mid[0] - ang.cos() * (len * t_mid), mid[1] - ang.sin() * (len * t_mid)]);
+            spec.grad_end = Some([mid[0] + ang.cos() * (len * (1.0 - t_mid)), mid[1] + ang.sin() * (len * (1.0 - t_mid))]);
         }
         Handle::GradStart | Handle::GradMid | Handle::GradEnd => {
             let bw = bounds.width().max(1) as f32;
@@ -1011,13 +1013,17 @@ pub fn hover_cursor(view: &GizmoView<'_>, st: &ScreentoneUi, gizmo: &ScreentoneG
         return Some(cursor_of(kind));
     }
     let bounds = sheet_bounds(view, gizmo)?;
+    // Same priority as `pointer(Down)`: a handle always wins; the pill only answers when no
+    // handle is under the cursor.
+    if let Some(kind) = hit_with(&st.spec, bounds, view.xf, at, view.metrics, effective_mode(st), st.link_spacing_xy) {
+        return Some(cursor_of(kind));
+    }
     let hs = handles(&st.spec, bounds, view.xf);
     let p = view.xf.to_screen(at[0] as f32, at[1] as f32);
     if st.spec.grad_type != photocraft_algo::ScreentoneGradientType::None && mode_toggle_rect(&hs).contains(p) {
         return Some(egui::CursorIcon::PointingHand);
     }
-    let kind = hit_with(&st.spec, bounds, view.xf, at, view.metrics, effective_mode(st), st.link_spacing_xy)?;
-    Some(cursor_of(kind))
+    None
 }
 
 fn cursor_of(kind: Handle) -> egui::CursorIcon {
@@ -1567,6 +1573,45 @@ mod tests {
         assert!((st.spec.angle - 90.0).abs() < 1e-2, "got {}", st.spec.angle);
         assert_eq!(st.spec.spacing_x, 30.0, "ring rotation never moves the spacing");
         assert_eq!(st.spec.spacing_y, 30.0);
+    }
+
+    #[test]
+    fn grad_rotate_keeps_the_real_arms_around_a_70_percent_midpoint() {
+        use photocraft_algo::ScreentoneGradientType;
+        let bounds = DocRect::new(0, 0, 400, 400);
+        let xf = CanvasViewXform {
+            rect: Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 400.0)),
+            zoom: 1.0,
+            center: [200.0, 200.0],
+            flip: false,
+            rotation: 0.0,
+            aspect: 1.0,
+        };
+        let mut st = ScreentoneUi {
+            spec: ScreentoneSpec {
+                grad_type: ScreentoneGradientType::Linear,
+                grad_start: Some([-120.0, 0.0]),
+                grad_end: Some([120.0, 0.0]),
+                grad_midpoint: 0.7,
+                grad_angle: 0.0,
+                ..spec()
+            },
+            ..Default::default()
+        };
+        // Mid at 70% of [-120..120] is local x = 48, i.e. doc (248, 200); its rotate knob is
+        // 20 px along the axis normal, so the press sits at (248, 220).
+        let drag = Drag::new(Handle::GradRotate, [248.0, 220.0], st.spec.clone(), false);
+        // Drag to (268, 200): the knob sweeps from +90° to 0°, i.e. a −90° rotation.
+        apply_drag(&drag, [268.0, 200.0], false, bounds, &mut st);
+        assert!((st.spec.grad_angle + 90.0).abs() < 1e-2, "got {}", st.spec.grad_angle);
+        let start = st.spec.grad_start.expect("start kept");
+        let end = st.spec.grad_end.expect("end kept");
+        // dir = (0, -1), len = 240: the start arm is 240*0.7 = 168 and the end arm 240*0.3 = 72.
+        assert!((start[0] - 48.0).abs() < 0.05 && (start[1] - 168.0).abs() < 0.05, "start arm: {start:?}");
+        assert!((end[0] - 48.0).abs() < 0.05 && (end[1] + 72.0).abs() < 0.05, "end arm: {end:?}");
+        // The midpoint itself did not jump: 70% along the rebuilt segment is still (48, 0).
+        let mid = [start[0] + (end[0] - start[0]) * 0.7, start[1] + (end[1] - start[1]) * 0.7];
+        assert!((mid[0] - 48.0).abs() < 0.05 && mid[1].abs() < 0.05, "mid midpoint: {mid:?}");
     }
 
     #[test]

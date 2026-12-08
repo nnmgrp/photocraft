@@ -2002,17 +2002,10 @@ mod native {
         // `[0..1]` frame coordinates; a short click (solid) drops any previously placed axis.
         if dragging {
             if let Some(st) = app.session.active() {
-                // Normalize against the same sheet frame the gizmo uses (`fill_frame` clipped to
-                // the canvas), never the raw document size.
-                let canvas = photocraft_doc::Rect::new(0, 0, st.doc.size.width.max(1) as i32, st.doc.size.height.max(1) as i32);
-                let frame = st
-                    .active_layer
-                    .and_then(|id| st.doc.layer(id))
-                    .and_then(|l| match &l.content {
-                        LayerContent::Kakeami(k) => Some(kakeami_gizmo::sheet_frame(&st.doc, k)),
-                        _ => None,
-                    })
-                    .unwrap_or(canvas);
+                // The `layer.kakeami.create` command carries no `fill_frame`, so the new layer
+                // renders into the full canvas. Normalize against that frame — never against a
+                // previous active layer's `fill_frame`, which the new layer does not inherit.
+                let frame = photocraft_doc::Rect::new(0, 0, st.doc.size.width.max(1) as i32, st.doc.size.height.max(1) as i32);
                 let w = f64::from(frame.width()).max(1.0);
                 let h = f64::from(frame.height()).max(1.0);
                 let norm = |p: [f64; 2]| -> [f32; 2] {

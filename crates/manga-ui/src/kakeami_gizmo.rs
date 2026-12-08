@@ -497,8 +497,6 @@ pub fn pointer(gizmo: &mut KakeamiGizmoState, view: &KakeamiView<'_>, ev: Canvas
                     initial.config.grad_axis_end = Some(d1);
                 }
             }
-            // Writing the defaults itself is a change worth committing on release.
-            let wrote_defaults = initial.config != layer_k.config;
             let coalesce = format!("kakeami-gizmo:{}:{}", doc_id.0, layer_id.0);
             gizmo.drag = Some(ActiveDrag {
                 doc_id,
@@ -509,7 +507,9 @@ pub fn pointer(gizmo: &mut KakeamiGizmoState, view: &KakeamiView<'_>, ev: Canvas
                 preview: initial,
                 handle,
                 last_emit_s: 0.0,
-                dirty: wrote_defaults,
+                // A press alone is not an edit: `Move` sets `dirty` only when the value changes,
+                // so a click without dragging never rewrites the layer's config.
+                dirty: false,
             });
             out.handled = true;
             out
@@ -541,7 +541,7 @@ pub fn pointer(gizmo: &mut KakeamiGizmoState, view: &KakeamiView<'_>, ev: Canvas
                 return out;
             }
             let final_k = apply_handle_drag(doc, &drag, [x, y], mods.shift, &view.view_xform, &mut gizmo.ray_sign);
-            if drag.dirty || final_k != drag.initial {
+            if drag.dirty {
                 out.commands.push(build_update_cmd(layer_id, &final_k, Some(&drag.coalesce), false));
                 out.updated_kakeami = Some(final_k);
             }
@@ -852,15 +852,29 @@ mod tests {
         assert_eq!(hit_test(&doc, k, &xf, 1.0, gs), Some(KakeamiHandle::GradStart));
         assert_eq!(hit_test(&doc, k, &xf, 1.0, ge), Some(KakeamiHandle::GradEnd));
 
-        // A press on the default end writes both endpoints; the release commits them even
-        // without movement.
+        // A press+release without movement must not rewrite the layer config.
         let mut gizmo = KakeamiGizmoState::default();
         let view = view_for(&doc, id, true, true, 1.0);
         let down = pointer(&mut gizmo, &view, CanvasToolEvent::Down { x: f64::from(ge.x), y: f64::from(ge.y), pressure: 1.0 }, Modifiers::NONE);
         assert!(down.handled);
         let up = pointer(&mut gizmo, &view, CanvasToolEvent::Up { x: f64::from(ge.x), y: f64::from(ge.y) }, Modifiers::NONE);
         assert!(up.handled);
-        let released = up.updated_kakeami.expect("the written defaults are committed");
+        assert!(up.updated_kakeami.is_none(), "a click without dragging changes nothing");
+        assert!(up.commands.is_empty(), "no config command on a click");
+
+        // A real drag writes both endpoints and commits them on release.
+        let down = pointer(&mut gizmo, &view, CanvasToolEvent::Down { x: f64::from(ge.x), y: f64::from(ge.y), pressure: 1.0 }, Modifiers::NONE);
+        assert!(down.handled);
+        let moved = pointer(
+            &mut gizmo,
+            &view_for(&doc, id, true, true, 1.1),
+            CanvasToolEvent::Move { x: f64::from(ge.x) - 40.0, y: f64::from(ge.y) - 30.0, pressure: 1.0 },
+            Modifiers::NONE,
+        );
+        assert!(moved.handled);
+        let up = pointer(&mut gizmo, &view, CanvasToolEvent::Up { x: f64::from(ge.x) - 40.0, y: f64::from(ge.y) - 30.0 }, Modifiers::NONE);
+        assert!(up.handled);
+        let released = up.updated_kakeami.expect("the drag commits the axis");
         assert!(released.config.grad_axis_start.is_some(), "start written");
         assert!(released.config.grad_axis_end.is_some(), "end written");
     }

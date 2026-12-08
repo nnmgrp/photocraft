@@ -53,7 +53,7 @@ pub(super) fn link_layers(s: &mut Session, p: &Value) -> Result<Value> {
 
 pub(super) fn lock_layers(s: &mut Session, p: &Value) -> Result<Value> {
     let sel = selected(s);
-    let keys = ["transparency", "pixels", "position", "artboard", "all"];
+    let keys = ["transparency", "pixels", "position", "artboard", "all", "selection"];
     let given: Vec<(&str, bool)> = keys.iter().filter_map(|k| Some((*k, p.get(*k)?.as_bool()?))).collect();
     s.edit("Lock Layers", |doc, _| {
         // No explicit locks: toggle "lock all" (on unless every selected layer is already locked).

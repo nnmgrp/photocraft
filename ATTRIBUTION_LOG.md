@@ -15,11 +15,11 @@ Ports from `wilwal2020/photocraft`, branch `photoshop-parity-0.23`, into this re
 
 | 240 Hz | Отключение raw mouse input winit на Windows (`stop_raw_mouse_input`) | `wilwal2020/photocraft@e2db77349` | wilwal2020 | MIT OR Apache-2.0 | `crates/tablet/src/windows.rs`, `apps/photocraft/src/tablet.rs`, `apps/photocraft/src/main.rs`, `crates/tablet/Cargo.toml` |
 
+| Pick | Точность `Ctrl+ЛКМ`: видимость, альфа, clipping base, `selection`-замок, `minOpacity` | `wilwal2020/photocraft@22a206c49`, `2cd950798` | wilwal2020 | MIT OR Apache-2.0 | `crates/engine/src/cmd/pick_cmds.rs`, `crates/engine/src/cmd/layer_multi_cmds/structure.rs` |
+
 ## Не перенесено
 
-- `Ctrl+ЛКМ` / `Pick From %` (`22a206c49`, `2cd950798`): полный `pick_cmds.rs` компилируется, но
-  меняет поведение запертых групп (`a_selection_locked_layer_or_group_is_clicked_through`), поэтому
-  не включён до отдельного разбора семантики блокировок.
+- `Pick From %` в интерфейсе (слайдер/удержание `Ctrl`) ещё не подключён к `minOpacity`.
 - `DeviceLossRestart` (TDR-перезапуск) и idle/minimized автосейв (`3ee1f3181`, `0bf3fcbf6`): требуют
   `window_gpu` и обвязки перезапуска в `main.rs`.
 - Коммит 2 (`486a6b5e0` без timelapse, `193b07cf2`, `9bba20756`, `2cd950798`): GPU-путь кистей,

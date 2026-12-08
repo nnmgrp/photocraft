@@ -91,6 +91,17 @@ impl Tokens {
         ctx.data_mut(|d| d.insert_temp(egui::Id::unique(TOKENS_KEY), tokens));
     }
 
+    /// Whether the installed tokens belong to a light theme (Pro Light / Studio Light).
+    ///
+    /// Decided from the brightness of `dock` + `card` rather than a new ABI field, so
+    /// [`Tokens::install`] keeps its signature and every host keeps working unchanged.
+    pub fn is_light(&self) -> bool {
+        fn luma(c: Color32) -> f32 {
+            0.2126 * c.r() as f32 + 0.7152 * c.g() as f32 + 0.0722 * c.b() as f32
+        }
+        (luma(self.dock) + luma(self.card)) * 0.5 > 140.0
+    }
+
     /// Contrast outline colours for canvas overlays/cursors.
     pub fn cursor_outline() -> [Color32; 2] {
         [Color32::from_black_alpha(160), Color32::from_white_alpha(235)]

@@ -1315,6 +1315,8 @@ impl SfxShtackFillSpec {
 }
 
 /// Fill paint for either the base SFX face, a secondary blended fill, or a Blending effect pass.
+// Big variants are inherent to the serialized document format; boxing would change the JSON shape.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum SfxFillSource {
@@ -2270,13 +2272,8 @@ impl SfxData {
         let preset_line_cap = (f64::from(kept_size) * 0.15).clamp(64.0, 140.0);
         self.line_effect.line_width_px = (f64::from(preset_line) * scale.powf(0.65)).clamp(0.0, preset_line_cap) as f32;
         for (index, width) in preset_pass_widths {
-            if let Some(pass) = self.styles.get_mut(index) {
-                match pass {
-                    SfxStylePass::Stroke { width_px, .. } | SfxStylePass::InnerGlow { width_px, .. } => {
-                        *width_px = (f64::from(width) * scale.powf(0.65)).clamp(0.0, preset_line_cap) as f32;
-                    }
-                    _ => {}
-                }
+            if let Some(SfxStylePass::Stroke { width_px, .. } | SfxStylePass::InnerGlow { width_px, .. }) = self.styles.get_mut(index) {
+                *width_px = (f64::from(width) * scale.powf(0.65)).clamp(0.0, preset_line_cap) as f32;
             }
         }
         self.validate();

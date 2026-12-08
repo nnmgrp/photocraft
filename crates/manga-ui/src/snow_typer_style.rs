@@ -6,6 +6,8 @@
 
 use egui::Color32;
 
+use crate::theme::Tokens;
+
 /// Colours and metrics of TypeR's panels.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TyperStyle {
@@ -67,9 +69,30 @@ impl Default for TyperStyle {
 }
 
 impl TyperStyle {
-    /// The TypeR palette (independent of the editor theme: TypeR's panels are always dark).
-    pub fn get(_ctx: &egui::Context) -> Self {
-        Self::default()
+    /// The TypeR palette for the active editor theme: TypeR's original dark root palette stays
+    /// the default, while light themes get a light counterpart built from the editor tokens.
+    pub fn get(ctx: &egui::Context) -> Self {
+        let t = Tokens::get(ctx);
+        if t.is_light() { Self::light(t) } else { Self::default() }
+    }
+
+    /// Light counterpart of [`Self::default`]; metrics stay identical, only colours change.
+    pub fn light(t: Tokens) -> Self {
+        Self {
+            ui: t.card,
+            ui_2: t.field,
+            ui_3: t.hover,
+            ui_dark: t.chrome,
+            ui_darker: t.dock,
+            line: t.separator,
+            text: t.text,
+            muted: t.text_dim,
+            // Darker than the raw accent/warning tokens: 4.5:1 on light cards.
+            blue: Color32::from_rgb(0x1d, 0x5f, 0xb8),
+            blue_dark: Color32::from_rgb(0x17, 0x4a, 0x8f),
+            warn: Color32::from_rgb(0x8a, 0x4b, 0x00),
+            ..Self::default()
+        }
     }
 
     /// Height of the body row for the given font size, following the original 1.35 line height.

@@ -290,7 +290,6 @@ pub struct TypesetterUi {
     multi_bubble_capture_requested: bool,
     multi_bubble_fill_requested: bool,
     align_requested: bool,
-    create_sfx_requested: bool,
     /// Style to apply to the text layer already selected on the page.
     apply_style_requested: Option<TextStylePreset>,
     /// Pass number in which the auxiliary windows were last drawn.
@@ -355,7 +354,6 @@ impl Default for TypesetterUi {
             multi_bubble_capture_requested: false,
             multi_bubble_fill_requested: false,
             align_requested: false,
-            create_sfx_requested: false,
             apply_style_requested: None,
             aux_pass: u64::MAX,
             legacy_merged: false,
@@ -563,10 +561,6 @@ impl TypesetterUi {
 
     pub fn take_align_request(&mut self) -> bool {
         std::mem::take(&mut self.align_requested)
-    }
-
-    pub fn take_create_sfx_request(&mut self) -> bool {
-        std::mem::take(&mut self.create_sfx_requested)
     }
 
     pub fn take_multi_bubble_capture_request(&mut self) -> bool {
@@ -1294,8 +1288,7 @@ impl TypesetterUi {
             let avail = ui.available_width();
             let stepper_w = 68.0f32;
             let gap = 6.0f32;
-            let sfx_w = 46.0f32;
-            let rem = (avail - stepper_w - sfx_w - gap * 3.0).max(10.0);
+            let rem = (avail - stepper_w - gap * 2.0).max(10.0);
             let insert_w = (rem * 0.56).floor().max(10.0);
             let align_w = (rem - insert_w).floor().max(10.0);
 
@@ -1310,11 +1303,6 @@ impl TypesetterUi {
             let align = egui::Button::new(RichText::new(format!("▪ {}", tl!("Align"))).size(12.0).color(ty.text)).truncate().fill(ty.ui).corner_radius(2.0);
             if ui.add_sized(vec2(align_w, 26.0), align).clicked() {
                 self.align_requested = true;
-            }
-
-            let sfx_btn = egui::Button::new(RichText::new(tl!("SFX")).size(12.0).strong().color(ty.text)).truncate().fill(ty.ui).corner_radius(2.0);
-            if ui.add_sized(vec2(sfx_w, 26.0), sfx_btn).on_hover_text(tl!("Create active text/line as non-destructive SFX layer")).clicked() {
-                self.create_sfx_requested = true;
             }
 
             let (stepper_rect, _) = ui.allocate_exact_size(vec2(stepper_w, 26.0), Sense::hover());
@@ -1570,7 +1558,7 @@ impl TypesetterUi {
             self.script_list_height = (self.script_list_height + res_resp.drag_delta().y).clamp(80.0, 600.0);
             self.auto_save();
         }
-        let color = if is_hover { t.accent } else { Color32::from_rgb(205, 210, 220) };
+        let color = if is_hover { t.accent } else { t.text_faint };
         ui.painter().hline(res_rect.x_range(), res_rect.center().y, Stroke::new(1.0, color));
         let center = res_rect.center();
         for offset in [-12.0, -6.0, 0.0, 6.0, 12.0] {
@@ -1679,8 +1667,8 @@ impl TypesetterUi {
         let current_text = self.state.active_line().map(|line| line.text.as_str()).unwrap_or("");
         let box_h = (ui.available_height() - 32.0).max(40.0);
         Frame::NONE
-            .fill(Color32::WHITE)
-            .stroke(Stroke::new(1.0, Color32::from_rgb(170, 175, 185)))
+            .fill(if t.is_light() { Color32::WHITE } else { t.field })
+            .stroke(Stroke::new(1.0, t.field_border))
             .corner_radius(CornerRadius::same(3))
             .inner_margin(Margin::symmetric(6, 4))
             .show(ui, |ui| {
@@ -1689,7 +1677,7 @@ impl TypesetterUi {
                 } else {
                     current_text
                 };
-                let text_color = if current_text.is_empty() { Color32::from_rgb(140, 145, 155) } else { Color32::from_rgb(20, 25, 35) };
+                let text_color = if current_text.is_empty() { t.text_faint } else { t.text };
                 ScrollArea::vertical().id_salt("horizontal_current_text_scroll").max_height(box_h).show(ui, |ui| {
                     ui.add(egui::Label::new(RichText::new(display).color(text_color).size(12.0).strong()).wrap_mode(egui::TextWrapMode::Wrap));
                 });
@@ -1791,10 +1779,11 @@ impl TypesetterUi {
             ui.spacing_mut().extra_text_line_spacing = SCRIPT_LINE_SPACING;
             let row_h = (ui.text_style_height(&egui::TextStyle::Body) + SCRIPT_LINE_SPACING).max(1.0);
             let desired_rows = (((max_height - 8.0) / row_h).floor() as usize).max(1);
+            let script_tokens = Tokens::get(ui.ctx());
             let edit = egui::TextEdit::multiline(&mut self.script_buffer)
                 .id(edit_id)
                 .font(egui::TextStyle::Body)
-                .text_color(Color32::from_rgb(18, 18, 18))
+                .text_color(script_tokens.text)
                 .frame(egui::Frame::NONE.inner_margin(egui::Margin { left: gutter_w as i8, right: (action_w + right_pad) as i8, top: 4, bottom: 4 }))
                 .desired_rows(desired_rows)
                 .desired_width(avail_w);
@@ -2594,13 +2583,14 @@ impl TypesetterUi {
 }
 
 fn paint_script_editor_background(ui: &mut egui::Ui, rect: egui::Rect, gutter_w: f32, action_w: f32) {
+    let t = Tokens::get(ui.ctx());
     let left_gutter = egui::Rect::from_min_max(rect.min, egui::pos2(rect.left() + gutter_w, rect.bottom()));
-    ui.painter().rect_filled(left_gutter, CornerRadius { nw: 2, sw: 2, ne: 0, se: 0 }, Color32::from_rgb(228, 230, 235));
-    ui.painter().vline(rect.left() + gutter_w, rect.top()..=rect.bottom(), Stroke::new(1.0, Color32::from_rgb(205, 208, 215)));
+    ui.painter().rect_filled(left_gutter, CornerRadius { nw: 2, sw: 2, ne: 0, se: 0 }, t.field);
+    ui.painter().vline(rect.left() + gutter_w, rect.top()..=rect.bottom(), Stroke::new(1.0, t.separator));
     let right_gutter = egui::Rect::from_min_max(egui::pos2(rect.right() - action_w, rect.top()), rect.max);
-    ui.painter().rect_filled(right_gutter, CornerRadius { ne: 2, se: 2, nw: 0, sw: 0 }, Color32::from_rgb(245, 245, 247));
-    ui.painter().vline(rect.right() - action_w, rect.top()..=rect.bottom(), Stroke::new(1.0, Color32::from_rgb(220, 222, 228)));
-    ui.painter().rect_stroke(rect, CornerRadius::same(2), Stroke::new(1.0, Color32::from_rgb(195, 198, 205)), egui::StrokeKind::Inside);
+    ui.painter().rect_filled(right_gutter, CornerRadius { ne: 2, se: 2, nw: 0, sw: 0 }, t.card);
+    ui.painter().vline(rect.right() - action_w, rect.top()..=rect.bottom(), Stroke::new(1.0, t.separator));
+    ui.painter().rect_stroke(rect, CornerRadius::same(2), Stroke::new(1.0, t.field_border), egui::StrokeKind::Inside);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2874,7 +2864,7 @@ fn paint_apply_layer_icon(painter: &egui::Painter, rect: egui::Rect, color: Colo
 
 fn paint_full_text_row(
     ui: &mut egui::Ui,
-    _t: Tokens,
+    t: Tokens,
     idx: usize,
     line: &mut photocraft_manga_core::snow_typesetter::ScriptLine,
     is_active: bool,
@@ -2882,11 +2872,11 @@ fn paint_full_text_row(
 ) -> FullTextRow {
     let mut result = FullTextRow::default();
     let (card_bg, card_border, text_color, num_color) = if is_active {
-        (Color32::from_rgb(204, 232, 255), Color32::from_rgb(0, 120, 215), Color32::from_rgb(10, 25, 50), Color32::from_rgb(0, 90, 180))
+        (t.row_selected, t.accent, t.text, t.accent)
     } else if line.is_applied {
-        (Color32::from_rgb(250, 250, 252), Color32::TRANSPARENT, Color32::from_rgb(150, 155, 165), Color32::from_rgb(170, 175, 185))
+        (t.card, Color32::TRANSPARENT, t.text_faint, t.text_faint)
     } else {
-        (Color32::WHITE, Color32::TRANSPARENT, Color32::from_rgb(20, 25, 35), Color32::from_rgb(110, 115, 125))
+        (t.field, Color32::TRANSPARENT, t.text, t.text_dim)
     };
     let card_frame = Frame::NONE
         .fill(card_bg)

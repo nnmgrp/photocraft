@@ -1530,6 +1530,7 @@ fn push_update(drag: &mut ActiveDrag, next: SfxData, out: &mut SfxGizmoOutcome, 
 }
 
 /// Handles canvas pointer events (`Down`, `Move`, `Up`) for the active SFX layer gizmo.
+#[allow(clippy::cognitive_complexity)]
 pub fn pointer(gizmo: &mut SfxGizmoState, view: &SfxView<'_>, ev: CanvasToolEvent, mods: egui::Modifiers) -> SfxGizmoOutcome {
     let mut out = SfxGizmoOutcome::default();
     if !is_active_on_canvas(gizmo, view) {
@@ -2384,6 +2385,7 @@ fn draw_flow_needle_handles(
 }
 
 /// Dashed halo contour expanded outward by `halo_width_px` plus the `[◈]` bottom marker.
+#[allow(clippy::too_many_arguments)]
 fn draw_halo_ring(
     painter: &egui::Painter,
     data: &SfxData,

@@ -194,11 +194,11 @@ pub struct KakeamiTargetInfo {
     pub clipped: bool,
 }
 
-/// ТЗ-2 headless-test hook: rects of the widgets [`panel`] drew in the last frame. Tests clear
-/// it before a frame and assert the widgets stay inside the narrow dock width.
+// ТЗ-2 headless-test hook: rects of the widgets `panel` drew in the last frame. Tests clear it
+// before a frame and assert the widgets stay inside the narrow dock width.
 #[cfg(test)]
 std::thread_local! {
-    pub(crate) static TEST_WIDGET_RECTS: std::cell::RefCell<Vec<(&'static str, egui::Rect)>> = std::cell::RefCell::new(Vec::new());
+    pub(crate) static TEST_WIDGET_RECTS: std::cell::RefCell<Vec<(&'static str, egui::Rect)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 #[cfg(test)]
@@ -213,7 +213,7 @@ fn row_label(ui: &mut egui::Ui, t: Tokens, text: &str) {
 fn combo_str(ui: &mut egui::Ui, id: &str, value: &mut String, options: &[(&str, &str)]) -> bool {
     let mut changed = false;
     let current = options.iter().find(|(k, _)| *k == value.as_str()).map_or(value.as_str(), |(_, l)| *l);
-    egui::ComboBox::from_id_salt(id).selected_text(current).width(ui.available_width()).show_ui(ui, |ui| {
+    craft_ui::ComboBox::from_id_salt(id).selected_text(current).width(ui.available_width()).show_ui(ui, |ui| {
         for &(k, label) in options {
             if ui.selectable_label(value.as_str() == k, label).clicked() && value.as_str() != k {
                 *value = k.to_string();
@@ -629,6 +629,8 @@ fn params_grid(ui: &mut egui::Ui, st: &mut KakeamiPanelUi, t: Tokens) -> bool {
 /// Renders the starter Kakeami / Nawa-ami panel and returns commands to dispatch.
 pub fn panel(ui: &mut egui::Ui, st: &mut KakeamiPanelUi, target: Option<&KakeamiTargetInfo>) -> Vec<crate::OutCommand> {
     let t = Tokens::get(ui.ctx());
+    // Collapsible sections stay flush on a ~250 px dock instead of eating width with indents.
+    ui.spacing_mut().indent = 0.0;
     let mut cmds = Vec::new();
     let mut edited = false;
 
@@ -640,58 +642,86 @@ pub fn panel(ui: &mut egui::Ui, st: &mut KakeamiPanelUi, target: Option<&Kakeami
         // 1. Starter Presets (6 curated presets): on a narrow dock one full-width column per
         // preset — long names must never widen the `ScrollArea` past the dock edge
         // (ТЗ-2 Задача 2).
-        ui.label(egui::RichText::new("Presets").strong().size(12.0));
-        if narrow {
-            for pr in PRESETS.iter() {
-                let selected = st.preset_id == pr.id;
-                let btn = egui::Button::new(egui::RichText::new(pr.label).size(11.0))
-                    .selected(selected)
-                    .truncate()
-                    .min_size(egui::vec2(avail_w, 24.0));
-                let resp = ui.add(btn).on_hover_text(pr.label);
-                #[cfg(test)]
-                capture("preset", resp.rect);
-                if resp.clicked() {
-                    st.preset_id = pr.id.to_string();
-                    st.config = preset_config(pr.id);
-                    edited = true;
-                }
-            }
-        } else {
-            egui::Grid::new("kakeami_presets_grid").num_columns(2).spacing([6.0, 5.0]).show(ui, |ui| {
-                let btn_w = ((ui.available_width() - 6.0) * 0.5).max(80.0);
-                for (idx, pr) in PRESETS.iter().enumerate() {
-                    let selected = st.preset_id == pr.id;
-                    let btn = egui::Button::new(egui::RichText::new(pr.label).size(11.0))
-                        .selected(selected)
-                        .truncate()
-                        .min_size(egui::vec2(btn_w, 24.0));
-                    let resp = ui.add(btn).on_hover_text(pr.label);
-                    if idx == 0 || idx == PRESETS.len() - 1 {
+        egui::CollapsingHeader::new(egui::RichText::new("Presets").strong().size(12.0))
+            .id_salt("kakeami_presets")
+            .default_open(true)
+            .show(ui, |ui| {
+                if narrow {
+                    for pr in PRESETS.iter() {
+                        let selected = st.preset_id == pr.id;
+                        let btn = egui::Button::new(egui::RichText::new(pr.label).size(11.0))
+                            .selected(selected)
+                            .truncate()
+                            .min_size(egui::vec2(ui.available_width(), 24.0));
+                        let resp = ui.add(btn).on_hover_text(pr.label);
                         #[cfg(test)]
                         capture("preset", resp.rect);
+                        if resp.clicked() {
+                            st.preset_id = pr.id.to_string();
+                            st.config = preset_config(pr.id);
+                            edited = true;
+                        }
                     }
-                    if resp.clicked() {
-                        st.preset_id = pr.id.to_string();
-                        st.config = preset_config(pr.id);
-                        edited = true;
-                    }
-                    if idx % 2 == 1 {
-                        ui.end_row();
-                    }
+                } else {
+                    egui::Grid::new("kakeami_presets_grid").num_columns(2).spacing([6.0, 5.0]).show(ui, |ui| {
+                        let btn_w = ((ui.available_width() - 6.0) * 0.5).max(80.0);
+                        for (idx, pr) in PRESETS.iter().enumerate() {
+                            let selected = st.preset_id == pr.id;
+                            let btn = egui::Button::new(egui::RichText::new(pr.label).size(11.0))
+                                .selected(selected)
+                                .truncate()
+                                .min_size(egui::vec2(btn_w, 24.0));
+                            let resp = ui.add(btn).on_hover_text(pr.label);
+                            if idx == 0 || idx == PRESETS.len() - 1 {
+                                #[cfg(test)]
+                                capture("preset", resp.rect);
+                            }
+                            if resp.clicked() {
+                                st.preset_id = pr.id.to_string();
+                                st.config = preset_config(pr.id);
+                                edited = true;
+                            }
+                            if idx % 2 == 1 {
+                                ui.end_row();
+                            }
+                        }
+                    });
                 }
             });
-        }
 
         ui.separator();
 
         // 2. Core parameters: narrow docks switch from the 2-column grid to the vertical
         // "label above + control below" layout (ТЗ-2 Задача 2).
-        if avail_w < 295.0 {
-            edited |= params_compact(ui, st, t);
-        } else {
-            edited |= params_grid(ui, st, t);
-        }
+        egui::CollapsingHeader::new(egui::RichText::new("Parameters").strong().size(12.0))
+            .id_salt("kakeami_parameters")
+            .default_open(true)
+            .show(ui, |ui| {
+                if ui.available_width() < 295.0 {
+                    edited |= params_compact(ui, st, t);
+                } else {
+                    edited |= params_grid(ui, st, t);
+                }
+
+                ui.horizontal_wrapped(|ui| {
+                    let mut pencil = st.config.finish_mode == "pencil";
+                    if ui.checkbox(&mut pencil, "Shibufude Pencil").changed() {
+                        st.config.finish_mode = if pencil { "pencil".into() } else { "clean".into() };
+                        edited = true;
+                    }
+                    if ui.checkbox(&mut st.config.one_bit_mode, "1-bit B&W").changed() {
+                        edited = true;
+                    }
+                    if ui.checkbox(&mut st.dpi_sync, "DPI Sync").changed() {
+                        edited = true;
+                    }
+                    if ui.checkbox(&mut st.clipped, "Clip").changed() {
+                        edited = true;
+                    }
+                });
+            });
+
+        ui.separator();
 
         ui.horizontal_wrapped(|ui| {
             let mut pencil = st.config.finish_mode == "pencil";

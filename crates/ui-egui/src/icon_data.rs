@@ -82,6 +82,8 @@ pub static ICONS: &[(&str, &[u8])] = &[
     ("gradient", include_bytes!("../../../assets/icons/gradient.svg")),
     ("grid-2x2", include_bytes!("../../../assets/icons/grid-2x2.svg")),
     ("grid-3x3", include_bytes!("../../../assets/icons/grid-3x3.svg")),
+    // PhotoCraft original: Screentone is a dense 45° halftone dot screen, not a generic grid.
+    ("halftone", include_bytes!("../../../assets/icons/halftone.svg")),
     ("hand", include_bytes!("../../../assets/icons/hand.svg")),
     ("history-brush", include_bytes!("../../../assets/icons/history-brush.svg")),
     ("house", include_bytes!("../../../assets/icons/house.svg")),
@@ -148,6 +150,8 @@ pub static ICONS: &[(&str, &[u8])] = &[
     ("scissors", include_bytes!("../../../assets/icons/scissors.svg")),
     ("search", include_bytes!("../../../assets/icons/search.svg")),
     ("settings", include_bytes!("../../../assets/icons/settings.svg")),
+    // PhotoCraft original: SFX is the cascading キラキラ onomatopoeia, not a star sparkle.
+    ("sfx-kirakira", include_bytes!("../../../assets/icons/sfx-kirakira.svg")),
     ("slash", include_bytes!("../../../assets/icons/slash.svg")),
     ("slice-knife", include_bytes!("../../../assets/icons/slice-knife.svg")),
     ("slice-select", include_bytes!("../../../assets/icons/slice-select.svg")),

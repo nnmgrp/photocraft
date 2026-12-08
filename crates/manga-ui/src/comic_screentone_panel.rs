@@ -412,14 +412,13 @@ fn draw_core_grid(ui: &mut egui::Ui, st: &mut ScreentoneUi, t: Tokens) {
             st.spec.dot_shape = s;
         }
         let is_eucl = st.spec.pattern_type == PatternType::Dots && st.spec.dot_shape == DotShape::Euclidean;
-        if !narrow_grid {
-            if ui
+        if !narrow_grid
+            && ui
                 .selectable_label(is_eucl, tl!("Euclidean"))
                 .on_hover_text(tl!("Euclidean halftone: smooth gradient transition through 50% checkerboard (black dots → checkerboard → white dots)"))
                 .clicked()
-            {
-                crate::comic_canvas_capsule::toggle_euclidean_dot_shape(&mut st.spec);
-            }
+        {
+            crate::comic_canvas_capsule::toggle_euclidean_dot_shape(&mut st.spec);
         }
         ui.end_row();
         if narrow_grid {
@@ -1067,6 +1066,9 @@ pub fn panel_for_sfx(ui: &mut egui::Ui, st: &mut ScreentoneUi, banner: &SfxScree
 pub fn panel(ui: &mut egui::Ui, st: &mut ScreentoneUi, active_tone: Option<&ScreentoneTargetInfo>) -> ScreentonePanelOutput {
     // Headings here are labels, not selectable prose; TextEdit keeps its own selection.
     ui.style_mut().interaction.selectable_labels = false;
+    // Collapsible sections must not indent their body on a ~250 px dock: the tone grid already
+    // spends the width on a label column + control.
+    ui.spacing_mut().indent = 0.0;
     let mut out = ScreentonePanelOutput { commands: Vec::new(), detach_gizmo: false, expect_new_layer_bind: false };
     // The dock does not always wrap a manga panel in a scroll area, so own one here: the tone
     // controls are taller than most docks and must always remain reachable.
@@ -1075,7 +1077,10 @@ pub fn panel(ui: &mut egui::Ui, st: &mut ScreentoneUi, active_tone: Option<&Scre
         draw_mode_row(ui, st, t);
         draw_engine_row(ui, st, t);
         ui.add_space(4.0);
-        draw_core_grid(ui, st, t);
+        egui::CollapsingHeader::new(egui::RichText::new(tl!("Preset & Grid")).strong())
+            .id_salt("screentone-core-grid")
+            .default_open(true)
+            .show(ui, |ui| draw_core_grid(ui, st, t));
         ui.add_space(4.0);
         draw_satellites(ui, st, t);
         draw_distortion(ui, st, t);
@@ -1317,8 +1322,7 @@ mod tests {
 
     #[test]
     fn block_c_controls_roundtrip_and_sfx_panel_excludes_block_c() {
-        let mut st = ScreentoneUi::default();
-        st.available_patterns = vec![("pat-1".into(), "Paper Grain".into())];
+        let mut st = ScreentoneUi { available_patterns: vec![("pat-1".into(), "Paper Grain".into())], ..Default::default() };
         st.spec.pattern_type = PatternType::SandNoise;
         st.spec.dot_shape = DotShape::Euclidean;
         st.spec.sand_aspect_x = 3.2;
@@ -1408,8 +1412,7 @@ mod tests {
     #[test]
     fn euclid_preset_recalibrates_to_the_document_dpi() {
         let preset = photocraft_algo::screentone::built_in_presets().into_iter().find(|p| p.id == "euclid-60").unwrap();
-        let mut st = ScreentoneUi::default();
-        st.doc_dpi = 1200.0;
+        let mut st = ScreentoneUi { doc_dpi: 1200.0, ..Default::default() };
         apply_preset(&mut st, &preset);
         assert_eq!(st.spec.dot_shape, DotShape::Euclidean);
         assert!(st.spec.auto_dot_size);
@@ -1446,8 +1449,7 @@ mod tests {
     fn panel_renders_every_pattern_including_focus_lines() {
         let ctx = egui::Context::default();
         let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(420.0, 1200.0))), ..Default::default() };
-        let mut st = ScreentoneUi::default();
-        st.doc_dpi = 72.0;
+        let mut st = ScreentoneUi { doc_dpi: 72.0, ..Default::default() };
         for id in super::PATTERNS {
             st.spec.pattern_type = from_id::<PatternType>(id).unwrap();
             let mut out = ctx.run_ui(input.clone(), |ui| {

@@ -6532,7 +6532,7 @@ mod tests {
         ] {
             let plain = LiveBalloon { id: 1, body: body.clone(), text_inset_px: 0.0, ..LiveBalloon::default() };
             let padded = LiveBalloon { text_inset_px: 12.0, ..plain.clone() };
-            let tailed = LiveBalloon { tails: vec![plain.tails.first().cloned().unwrap_or_else(|| LiveBalloonTail {
+            let tailed = LiveBalloon { tails: vec![plain.tails.first().cloned().unwrap_or(LiveBalloonTail {
                 id: 1,
                 preset: TailPreset::Wedge,
                 perimeter_t: 0.58,

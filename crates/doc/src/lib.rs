@@ -699,6 +699,8 @@ impl KakeamiLayer {
     }
 }
 
+// Layer payloads vary by orders of magnitude; the enum is serialized as-is in `.pcraft` files.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq)]
 pub enum LayerContent {
     Raster(Surface),

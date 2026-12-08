@@ -233,7 +233,10 @@ fn draw_sfx_ft(ui: &mut Ui, view: &CapsuleView<'_>, out: &mut CapsuleOutput) {
     let ft = &mut sfx.free_transform;
     let mut changed = false;
 
-    ui.label(RichText::new("SFX FT").strong().color(Color32::from_rgb(125, 211, 252)));
+    let tokens = Tokens::get(ui.ctx());
+    // Pastel sky reads on dark capsules; light capsules take the saturated TypeR blue instead.
+    let label_color = if tokens.is_light() { Color32::from_rgb(0x0b, 0x55, 0x8a) } else { Color32::from_rgb(125, 211, 252) };
+    ui.label(RichText::new("SFX FT").strong().color(label_color));
     let (mut sx, mut sy) = (ft.scale_x as f32, ft.scale_y as f32);
     let sx_l = ui.label(RichText::new("SX:").small());
     if ui.add(DragValue::new(&mut sx).speed(0.02).range(0.1..=12.0).max_decimals(2).suffix("x")).labelled_by(sx_l.id).changed() {
@@ -355,7 +358,10 @@ fn draw_grip(ui: &mut Ui, state: &mut CanvasCapsuleState, t: Tokens) {
 /// Draws the decorative sparkle icon through the host callback.
 fn draw_sparkle(ui: &mut Ui, callbacks: &mut dyn CapsuleCallbacks) {
     let (icon_rect, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
-    callbacks.paint_icon(ui, icon_rect, "wand-sparkles", 16.0, Color32::from_rgb(255, 215, 80));
+    let tokens = Tokens::get(ui.ctx());
+    // Bright yellow only works on dark capsules; light ones need a darker amber.
+    let tint = if tokens.is_light() { Color32::from_rgb(0x8a, 0x4b, 0x00) } else { Color32::from_rgb(255, 215, 80) };
+    callbacks.paint_icon(ui, icon_rect, "wand-sparkles", 16.0, tint);
 }
 
 /// Pushes a `layer.screentone` command restyling the active tone layer, if it changed.
@@ -395,7 +401,9 @@ pub(crate) fn toggle_euclidean_dot_shape(spec: &mut ScreentoneSpec) {
 fn draw_screentone(ui: &mut Ui, screentone: &mut ScreentoneUi, view: &CapsuleView<'_>, out: &mut CapsuleOutput) {
     let mut changed = false;
     ui.horizontal(|ui| {
-        ui.label(RichText::new(tl!("Tone")).strong().color(Color32::from_rgb(100, 200, 255)));
+        let tokens = Tokens::get(ui.ctx());
+        let tone_color = if tokens.is_light() { Color32::from_rgb(0x0b, 0x4f, 0x8a) } else { Color32::from_rgb(100, 200, 255) };
+        ui.label(RichText::new(tl!("Tone")).strong().color(tone_color));
         if ui.selectable_label(screentone.spec.mode == ScreentoneMode::Shading, tl!("Shading")).clicked() {
             apply_mode(&mut screentone.spec, ScreentoneMode::Shading);
             changed = true;
@@ -561,7 +569,7 @@ fn capsule_frame(t: Tokens, opacity: f32) -> Frame {
         inner_margin: Margin::symmetric(10, 6),
         corner_radius: CornerRadius::same(16),
         fill: t.card.gamma_multiply(opacity),
-        stroke: Stroke::new(1.0, t.card_border.gamma_multiply(opacity)),
+        stroke: Stroke::new(1.0, (if t.is_light() { t.field_border } else { t.card_border }).gamma_multiply(opacity)),
         shadow: egui::Shadow { offset: [0, 4], blur: 16, spread: 0, color: t.shadow.gamma_multiply(opacity) },
         ..Default::default()
     }
@@ -595,6 +603,7 @@ fn draw_context(
 
 /// Draws the capsule's single content row. The floating capsule adds the grip and pin controls;
 /// the embedded (Nakama island) floor draws only the context and settings.
+#[allow(clippy::too_many_arguments)]
 fn draw_capsule_row(
     ui: &mut Ui,
     mode: CapsuleMode,

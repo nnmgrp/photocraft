@@ -716,7 +716,6 @@ fn sdf_diamond(px: f32, py: f32, size: f32, roundness: f32) -> f32 {
 
 /// Analytic O(1) distance fields and area constants (the legacy polygon generators live in the
 /// `oracle` test module below and are used only to verify these formulas).
-
 #[inline]
 pub fn sdf_smooth_min(d1: f32, d2: f32, k: f32) -> f32 {
     if k <= 1e-4 {
@@ -728,11 +727,11 @@ pub fn sdf_smooth_min(d1: f32, d2: f32, k: f32) -> f32 {
 
 #[inline]
 pub fn sdf_hexagon_exact(px: f32, py: f32, size: f32, roundness: f32) -> f32 {
-    const KX: f32 = -0.866025404;
+    const KX: f32 = -0.866_025_4;
     const KY: f32 = 0.5;
-    const KZ: f32 = 0.577350269;
+    const KZ: f32 = 0.577_350_3;
     let r = size * 0.25 * roundness.clamp(0.0, 1.0);
-    let s = (size - r).max(0.05) * 0.866025404;
+    let s = (size - r).max(0.05) * 0.866_025_4;
     let mut x = px.abs();
     let mut y = py.abs();
     let dot = 2.0 * (KX * x + KY * y).min(0.0);
@@ -745,9 +744,9 @@ pub fn sdf_hexagon_exact(px: f32, py: f32, size: f32, roundness: f32) -> f32 {
 
 #[inline]
 pub fn sdf_triangle_exact(px: f32, mut py: f32, size: f32, roundness: f32) -> f32 {
-    const K: f32 = 1.732050808;
+    const K: f32 = 1.732_050_8;
     let r = size * 0.25 * roundness.clamp(0.0, 1.0);
-    let s = (size - r).max(0.05) * 0.866025404;
+    let s = (size - r).max(0.05) * 0.866_025_4;
     let mut x = px.abs() - s;
     py = -py + s / K;
     if x + K * py > 0.0 {
@@ -762,8 +761,8 @@ pub fn sdf_triangle_exact(px: f32, mut py: f32, size: f32, roundness: f32) -> f3
 
 #[inline]
 pub fn sdf_star5_exact(px: f32, mut py: f32, size: f32, roundness: f32) -> f32 {
-    const K1X: f32 = 0.809016994;
-    const K1Y: f32 = -0.587785252;
+    const K1X: f32 = 0.809_017;
+    const K1Y: f32 = -0.587_785_3;
     const K2X: f32 = -K1X;
     const K2Y: f32 = K1Y;
     let r = size * 0.2 * roundness.clamp(0.0, 1.0);
@@ -1059,6 +1058,7 @@ fn detect_line_edges(luma_grid: &[f32], ww: usize, wh: usize, line_thresh: f32) 
 
 /// Bounded 8-ray line preservation + de-lining mirror of `compose.wgsl::st_delined_luma`.
 /// Returns `(solid_line, eff_luma)` using the exact same paired 8-direction scan and tie-breaking.
+#[allow(clippy::too_many_arguments)]
 fn eval_preserve_lines_8ray(
     luma_grid: &[f32],
     line_edge_grid: &[u8],
@@ -1282,9 +1282,9 @@ fn build_sat_dirs(spec: &ScreentoneSpec, sin_sat: f32, cos_sat: f32) -> ([(f32, 
         SatelliteLayout::Even => {
             let n = (spec.satellite_count as usize).clamp(0, 8);
             let base = spec.satellite_angle.to_radians();
-            for k in 0..n {
+            for (k, dir) in dirs.iter_mut().take(n).enumerate() {
                 let th = base + std::f32::consts::TAU * k as f32 / n.max(1) as f32;
-                dirs[k] = (th.sin(), -th.cos());
+                *dir = (th.sin(), -th.cos());
             }
             (dirs, n)
         }

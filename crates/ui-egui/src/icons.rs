@@ -220,8 +220,8 @@ pub fn tool_icon(t: Tool) -> &'static str {
         Tool::Line => "slash",
         Tool::CustomShape => "cloud",
         Tool::Balloon => "message-square",
-        Tool::Screentone => "grid-2x2",
-        Tool::Sfx => "sparkles",
+        Tool::Screentone => "halftone",
+        Tool::Sfx => "sfx-kirakira",
     }
 }
 

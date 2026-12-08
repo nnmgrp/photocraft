@@ -28,11 +28,36 @@ const FLOW_NODES_KEY: &str = "photocraft-manga-ui-sfx-flow-nodes";
 
 const ACCENT_SKY: Color32 = Color32::from_rgb(2, 132, 199);
 const ACCENT_AMBER: Color32 = Color32::from_rgb(217, 119, 6);
-const TEXT_AMBER: Color32 = Color32::from_rgb(252, 211, 77);
-const TEXT_SKY: Color32 = Color32::from_rgb(125, 211, 252);
-const TEXT_CYAN: Color32 = Color32::from_rgb(103, 232, 249);
-const TEXT_EMERALD: Color32 = Color32::from_rgb(110, 231, 183);
-const TEXT_ROSE: Color32 = Color32::from_rgb(253, 164, 175);
+/// The five SFX accent text colours. Pastels read on dark cards but wash out on light ones, so
+/// light themes get saturated, darker variants (contrast >= 4.5:1 against the light cards).
+#[derive(Clone, Copy)]
+struct SfxTextPalette {
+    amber: Color32,
+    sky: Color32,
+    cyan: Color32,
+    emerald: Color32,
+    rose: Color32,
+}
+
+fn sfx_text_palette(t: Tokens) -> SfxTextPalette {
+    if t.is_light() {
+        SfxTextPalette {
+            amber: Color32::from_rgb(0x8a, 0x4b, 0x00),
+            sky: Color32::from_rgb(0x0b, 0x55, 0x8a),
+            cyan: Color32::from_rgb(0x0e, 0x5d, 0x66),
+            emerald: Color32::from_rgb(0x0f, 0x5c, 0x3f),
+            rose: Color32::from_rgb(0x9b, 0x1c, 0x3b),
+        }
+    } else {
+        SfxTextPalette {
+            amber: Color32::from_rgb(252, 211, 77),
+            sky: Color32::from_rgb(125, 211, 252),
+            cyan: Color32::from_rgb(103, 232, 249),
+            emerald: Color32::from_rgb(110, 231, 183),
+            rose: Color32::from_rgb(253, 164, 175),
+        }
+    }
+}
 
 /// Active sub-tool inside `SfxWarpMode::PerGlyph` (`Move` | `Skew` | `FT 4-Corner`),
 /// shared with `sfx_gizmo` through `egui::Context` temp storage.
@@ -470,19 +495,19 @@ fn fill_style_badge(draft: &SfxData) -> &'static str {
 
 fn preset_title_color(preset: &SfxPreset, t: Tokens) -> Color32 {
     if preset.dry_brush.enabled {
-        return TEXT_CYAN;
+        return sfx_text_palette(t).cyan;
     }
     if matches!(preset.fill, SfxFillSource::Screentone { .. }) {
-        return TEXT_ROSE;
+        return sfx_text_palette(t).rose;
     }
     if matches!(preset.fill, SfxFillSource::ShtackHatch { .. }) {
-        return TEXT_AMBER;
+        return sfx_text_palette(t).amber;
     }
     match preset.line_effect.style {
-        SfxLineStyle::Shtack | SfxLineStyle::HeavyStackV3 => TEXT_AMBER,
-        SfxLineStyle::GPenNib | SfxLineStyle::KakeamiV4 => TEXT_SKY,
-        SfxLineStyle::BrushStroke | SfxLineStyle::ShibufudeV3 => TEXT_EMERALD,
-        SfxLineStyle::Spikes | SfxLineStyle::SugomiV3 => TEXT_ROSE,
+        SfxLineStyle::Shtack | SfxLineStyle::HeavyStackV3 => sfx_text_palette(t).amber,
+        SfxLineStyle::GPenNib | SfxLineStyle::KakeamiV4 => sfx_text_palette(t).sky,
+        SfxLineStyle::BrushStroke | SfxLineStyle::ShibufudeV3 => sfx_text_palette(t).emerald,
+        SfxLineStyle::Spikes | SfxLineStyle::SugomiV3 => sfx_text_palette(t).rose,
         SfxLineStyle::Clean | SfxLineStyle::OneBit => t.text,
     }
 }
@@ -571,11 +596,11 @@ fn draw_header_and_tabs(ui: &mut Ui, st: &mut SfxPanelState, t: Tokens, target: 
             } else {
                 "Draft (New)".to_owned()
             };
-            ui.label(RichText::new(status).color(TEXT_SKY).monospace().size(10.5));
+            ui.label(RichText::new(status).color(sfx_text_palette(t).sky).monospace().size(10.5));
             let (badge_txt, badge_col, badge_tip) = if target.gpu_active {
-                ("⚡ GPU", TEXT_EMERALD, "Аппаратное ускорение wgpu/WGSL активно (60 FPS превью + GPU-коммит)")
+                ("⚡ GPU", sfx_text_palette(t).emerald, "Аппаратное ускорение wgpu/WGSL активно (60 FPS превью + GPU-коммит)")
             } else {
-                ("CPU", TEXT_AMBER, "Программный рендер CPU (GPU недоступен или активен несовместимый режим)")
+                ("CPU", sfx_text_palette(t).amber, "Программный рендер CPU (GPU недоступен или активен несовместимый режим)")
             };
             ui.label(RichText::new(badge_txt).color(badge_col).monospace().strong().size(9.5))
                 .on_hover_text(badge_tip);
@@ -652,12 +677,12 @@ fn draw_presets_card(ui: &mut Ui, st: &mut SfxPanelState, t: Tokens, target: &Sf
         let label = selected_preset_label(ui.ctx());
         let mut picked: Option<(String, bool)> = None;
 
-        egui::ComboBox::from_id_salt("sfx_presets_combo")
+        craft_ui::ComboBox::from_id_salt("sfx_presets_combo")
             .width(ui.available_width())
             .selected_text(RichText::new(label).size(10.5))
             .show_ui(ui, |ui| {
                 ui.set_min_width(240.0);
-                ui.label(RichText::new("SFX v3 (Python 1:1)").strong().size(10.0).color(TEXT_EMERALD));
+                ui.label(RichText::new("SFX v3 (Python 1:1)").strong().size(10.0).color(sfx_text_palette(t).emerald));
                 for preset in sfx_v3_starter_presets() {
                     let resp = ui.selectable_label(false, RichText::new(&preset.name).size(10.5).color(preset_title_color(&preset, t)));
                     if resp.on_hover_text(&preset.description).clicked() {
@@ -666,7 +691,7 @@ fn draw_presets_card(ui: &mut Ui, st: &mut SfxPanelState, t: Tokens, target: &Sf
                 }
                 if !target.presets.is_empty() {
                     crate::widgets::hairline(ui);
-                    ui.label(RichText::new("Пользовательские пресеты").strong().size(10.0).color(TEXT_SKY));
+                    ui.label(RichText::new("Пользовательские пресеты").strong().size(10.0).color(sfx_text_palette(t).sky));
                     for preset in target.presets {
                         let sub = if preset.description.is_empty() { "JSON Preset" } else { preset.description.as_str() };
                         let resp = ui.selectable_label(false, RichText::new(&preset.name).size(10.5).color(preset_title_color(preset, t)));
@@ -859,7 +884,7 @@ fn draw_gizmo_card(ui: &mut Ui, st: &mut SfxPanelState, gizmo: &mut SfxGizmoStat
             SfxWarpMode::MeshLattice => "Сетка Mesh",
             SfxWarpMode::LiquifyField => "Пластика",
         };
-        section_header(ui, t, "GIZMO НА ХОЛСТЕ", mode_badge, TEXT_SKY);
+        section_header(ui, t, "GIZMO НА ХОЛСТЕ", mode_badge, sfx_text_palette(t).sky);
         ui.add_space(3.0);
 
         egui::CollapsingHeader::new(RichText::new("Режим и настройки деформации").size(10.0).color(t.text_dim))
@@ -919,13 +944,13 @@ fn draw_gizmo_card(ui: &mut Ui, st: &mut SfxPanelState, gizmo: &mut SfxGizmoStat
                         ui.horizontal(|ui| {
                             ui.checkbox(&mut st.draft.spline.show_arc, "Видимая дуга");
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                ui.label(RichText::new(format!("{} тчк", st.draft.spline.points.len())).monospace().size(10.0).color(TEXT_CYAN));
+                                ui.label(RichText::new(format!("{} тчк", st.draft.spline.points.len())).monospace().size(10.0).color(sfx_text_palette(t).cyan));
                             });
                         });
                         ui.columns(2, |cols| {
                             if cols[0]
                                 .add(
-                                    egui::Button::new(RichText::new("+ Точка на дуге").size(10.5).color(TEXT_CYAN))
+                                    egui::Button::new(RichText::new("+ Точка на дуге").size(10.5).color(sfx_text_palette(t).cyan))
                                         .min_size(vec2(cols[0].available_width(), 22.0)),
                                 )
                                 .clicked()
@@ -958,7 +983,7 @@ fn draw_gizmo_card(ui: &mut Ui, st: &mut SfxPanelState, gizmo: &mut SfxGizmoStat
 
                         if let Some(g_idx) = gizmo.selected_glyph {
                             ui.horizontal(|ui| {
-                                ui.label(RichText::new(format!("Буква #{}", g_idx + 1)).strong().size(10.5).color(TEXT_AMBER));
+                                ui.label(RichText::new(format!("Буква #{}", g_idx + 1)).strong().size(10.5).color(sfx_text_palette(t).amber));
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                     if ui.small_button("Сбросить").clicked() {
                                         st.draft.per_glyph.retain(|g| g.glyph_index != g_idx);
@@ -1068,12 +1093,12 @@ fn draw_line_effect_card(ui: &mut Ui, st: &mut SfxPanelState, t: Tokens) {
     let scale = ui_scale(st);
     section_card(ui, t, |ui| {
         let badge = line_style_badge(&st.draft);
-        section_header(ui, t, "ЛАЙН / ОБВОДКА", badge, TEXT_AMBER);
+        section_header(ui, t, "ЛАЙН / ОБВОДКА", badge, sfx_text_palette(t).amber);
         ui.add_space(3.0);
 
         let cur = st.draft.line_effect.style;
         let mut picked = None;
-        egui::ComboBox::from_id_salt("sfx_line_style_combo")
+        craft_ui::ComboBox::from_id_salt("sfx_line_style_combo")
             .width(ui.available_width())
             .selected_text(RichText::new(line_style_badge(&st.draft)).size(10.5))
             .show_ui(ui, |ui| {
@@ -1098,7 +1123,7 @@ fn draw_line_effect_card(ui: &mut Ui, st: &mut SfxPanelState, t: Tokens) {
                         picked = Some(style);
                     }
                 }
-                ui.label(RichText::new("SFX v3 (Python 1:1)").strong().size(10.0).color(TEXT_EMERALD));
+                ui.label(RichText::new("SFX v3 (Python 1:1)").strong().size(10.0).color(sfx_text_palette(t).emerald));
                 for (style, label) in [
                     (SfxLineStyle::ShibufudeV3, "🖌 Shibufude v3"),
                     (SfxLineStyle::SugomiV3, "⚡ Sugomi v3"),
@@ -1534,7 +1559,7 @@ fn draw_shtack_fill_editor(ui: &mut Ui, spec: &mut SfxShtackFillSpec, t: Tokens)
                 if !spec.flow_overrides.is_empty() {
                     let reset_lbl = format!("Сброс ({})", spec.flow_overrides.len());
                     if ui
-                        .small_button(RichText::new(reset_lbl).color(TEXT_ROSE))
+                        .small_button(RichText::new(reset_lbl).color(sfx_text_palette(t).rose))
                         .on_hover_text("Сбросить все ручные правки узлов на холсте")
                         .clicked()
                     {
@@ -1560,10 +1585,10 @@ fn draw_shtack_fill_editor(ui: &mut Ui, spec: &mut SfxShtackFillSpec, t: Tokens)
     }
 }
 
-fn draw_open_gentonik_button(ui: &mut Ui, out: &mut SfxPanelOutput) {
+fn draw_open_gentonik_button(ui: &mut Ui, t: Tokens, out: &mut SfxPanelOutput) {
     if ui
         .add(
-            egui::Button::new(RichText::new("⚙ Открыть в Gentonik (Screentone)").size(10.5).color(TEXT_CYAN))
+            egui::Button::new(RichText::new("⚙ Открыть в Gentonik (Screentone)").size(10.5).color(sfx_text_palette(t).cyan))
                 .min_size(vec2(ui.available_width(), 22.0)),
         )
         .on_hover_text("Доработка паттерна (12 типов, сателлиты, дисторсия, градиент) в доке Screentone в реальном времени")
@@ -1638,9 +1663,9 @@ fn draw_dry_brush_editor(ui: &mut Ui, db: &mut SfxDryBrushSpec, scale: f32, t: T
     } else {
         let tag = if db.engine == SfxDryBrushEngine::SdfEtf { "Harmonic ETF" } else { "Segment Axis" };
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Угол: авто по штрихам буквы").size(10.0).color(TEXT_CYAN));
+            ui.label(RichText::new("Угол: авто по штрихам буквы").size(10.0).color(sfx_text_palette(t).cyan));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(RichText::new(tag).monospace().size(9.5).color(TEXT_CYAN));
+                ui.label(RichText::new(tag).monospace().size(9.5).color(sfx_text_palette(t).cyan));
             });
         });
     }
@@ -1650,7 +1675,7 @@ fn draw_fill_card(ui: &mut Ui, st: &mut SfxPanelState, t: Tokens, out: &mut SfxP
     let scale = ui_scale(st);
     section_card(ui, t, |ui| {
         let badge = fill_style_badge(&st.draft);
-        section_header(ui, t, "ЗАЛИВКА (FILL)", badge, TEXT_SKY);
+        section_header(ui, t, "ЗАЛИВКА (FILL)", badge, sfx_text_palette(t).sky);
         ui.add_space(3.0);
 
         let is_none = matches!(st.draft.fill, SfxFillSource::None);
@@ -1733,7 +1758,7 @@ fn draw_fill_card(ui: &mut Ui, st: &mut SfxPanelState, t: Tokens, out: &mut SfxP
                     draw_screentone_grid(ui, "sfx-base-tone", spec, opacity, t);
                 });
             ui.add_space(2.0);
-            draw_open_gentonik_button(ui, out);
+            draw_open_gentonik_button(ui, t, out);
         } else if let Some(col) = face_color_mut(&mut st.draft.fill) {
             color_swatch(ui, "Цвет заливки:", col);
         }
@@ -1745,7 +1770,7 @@ fn draw_vector_shadow_card(ui: &mut Ui, st: &mut SfxPanelState, t: Tokens) {
     section_card(ui, t, |ui| {
         let sh = &mut st.draft.vector_shadow;
         ui.horizontal(|ui| {
-            ui.checkbox(&mut sh.enabled, RichText::new("☀ Направление тени / 3D").strong().size(10.5).color(TEXT_AMBER));
+            ui.checkbox(&mut sh.enabled, RichText::new("☀ Направление тени / 3D").strong().size(10.5).color(sfx_text_palette(t).amber));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let readout = format!("{:.0}° • {:.0}px", sh.angle_deg, sh.distance_px);
                 ui.label(RichText::new(readout).monospace().size(10.0).color(t.text_dim));
@@ -1873,7 +1898,7 @@ fn draw_parity_fill_editor(ui: &mut Ui, id_salt: &str, fill: &mut SfxFillSource,
         SfxFillSource::Screentone { spec, opacity } => {
             draw_screentone_grid(ui, id_salt, spec, opacity, t);
             ui.add_space(2.0);
-            draw_open_gentonik_button(ui, out);
+            draw_open_gentonik_button(ui, t, out);
         }
         SfxFillSource::ShtackHatch { spec } => {
             draw_shtack_fill_editor(ui, spec, t);
@@ -2026,7 +2051,7 @@ fn draw_blend_fx_catalog(ui: &mut Ui, st: &mut SfxPanelState, t: Tokens) {
                         }
                     }
                     let text_col = if accent_amber {
-                        TEXT_AMBER
+                        sfx_text_palette(t).amber
                     } else if active {
                         t.text
                     } else {
@@ -2185,7 +2210,7 @@ fn draw_blending_tab(ui: &mut Ui, st: &mut SfxPanelState, t: Tokens, out: &mut S
             if let Some(idx) = sel {
                 crate::widgets::hairline(ui);
                 let hdr = format!("НАСТРОЙКИ: {}", blend_fx_title(&st.draft.blending.effects[idx]));
-                ui.label(RichText::new(hdr).strong().size(10.0).color(TEXT_SKY));
+                ui.label(RichText::new(hdr).strong().size(10.0).color(sfx_text_palette(t).sky));
                 ui.add_space(2.0);
                 draw_blend_fx_inspector(ui, &mut st.draft.blending.effects[idx], idx, scale, t, out);
             }
@@ -2231,7 +2256,7 @@ fn draw_blending_tab(ui: &mut Ui, st: &mut SfxPanelState, t: Tokens, out: &mut S
 fn draw_color_tab(ui: &mut Ui, st: &mut SfxPanelState, t: Tokens) {
     let scale = ui_scale(st);
     section_card(ui, t, |ui| {
-        section_header(ui, t, "ЦВЕТА И ТОЛЩИНЫ СЛОЁВ", "2-Pass Halo + Ink", TEXT_SKY);
+        section_header(ui, t, "ЦВЕТА И ТОЛЩИНЫ СЛОЁВ", "2-Pass Halo + Ink", sfx_text_palette(t).sky);
         ui.add_space(4.0);
 
         draw_fill_source_editor(ui, "sfx-color-tab-fill", &mut st.draft.fill, t);
@@ -2245,13 +2270,13 @@ fn draw_color_tab(ui: &mut Ui, st: &mut SfxPanelState, t: Tokens) {
         color_swatch(ui, "Цвет тени / 3D:", &mut st.draft.vector_shadow.color);
     });
 
-    egui::CollapsingHeader::new(RichText::new("</> Показать JSON-шов (SfxData)").monospace().size(10.0).color(TEXT_EMERALD))
+    egui::CollapsingHeader::new(RichText::new("</> Показать JSON-шов (SfxData)").monospace().size(10.0).color(sfx_text_palette(t).emerald))
         .id_salt("sfx-json-seam")
         .default_open(false)
         .show(ui, |ui| {
             let preview = serde_json::to_string_pretty(&st.draft).unwrap_or_default();
             egui::ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
-                ui.add(egui::Label::new(RichText::new(preview).monospace().size(9.5).color(TEXT_EMERALD)).wrap());
+                ui.add(egui::Label::new(RichText::new(preview).monospace().size(9.5).color(sfx_text_palette(t).emerald)).wrap());
             });
         });
 }
@@ -2864,7 +2889,7 @@ mod tests {
         let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(320.0, 240.0));
         let frame = |events: Vec<egui::Event>| {
             let mut o = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
-                egui::CentralPanel::default().show(ui, |ui| {});
+                egui::CentralPanel::default().show(ui, |_ui| {});
             });
             o.textures_delta.clear();
         };

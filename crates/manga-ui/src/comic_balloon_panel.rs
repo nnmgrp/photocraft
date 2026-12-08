@@ -1267,7 +1267,6 @@ fn draw_dual_chambers_row(ui: &mut Ui, state: &BalloonPanelUi, host: &BalloonHos
 fn draw_body_section(ui: &mut Ui, state: &mut BalloonPanelUi, host: &BalloonHostContext<'_>, output: &mut BalloonPanelOutput) {
     let t = Tokens::get(ui.ctx());
     let (_, scale) = panel_scales(host);
-    ui.label(RichText::new(tl!("Balloon body:")).strong().color(t.text));
     ui.horizontal_wrapped(|ui| {
         let bodies = [
             (BalloonBodyKindChoice::Ellipse, tl!("⚪ Ellipse")),
@@ -1392,9 +1391,7 @@ fn draw_uniflash_params(ui: &mut Ui, state: &mut BalloonPanelUi, ui_scale: f64) 
 }
 
 fn draw_line_style_section(ui: &mut Ui, state: &mut BalloonPanelUi, host: &BalloonHostContext<'_>, output: &mut BalloonPanelOutput) {
-    let t = Tokens::get(ui.ctx());
     let (_, scale) = panel_scales(host);
-    ui.label(RichText::new(tl!("Line:")).strong().color(t.text));
     adaptive_slider(ui, tl!("Width:"), &mut state.stroke_width, 0.5..=stroke_width_max(scale), " px", false);
     ui.horizontal_wrapped(|ui| {
         for w in [1.5, 2.0, 3.0, 4.0] {
@@ -1428,7 +1425,14 @@ fn draw_line_style_section(ui: &mut Ui, state: &mut BalloonPanelUi, host: &Ballo
             }
         }
     });
-    let _ = vector_brush_picker_row(ui, "balloon_vector_brush_combo", host.vector_brush_presets, &mut state.brush_preset_id, &mut output.commands);
+    // The experimental brush preset row is collapsed by default: the core pencil/ink look must
+    // stay reachable without scrolling past an expert-only picker.
+    egui::CollapsingHeader::new(tl!("Brush preset (experimental)"))
+        .id_salt("balloon_brush_preset")
+        .default_open(false)
+        .show(ui, |ui| {
+            let _ = vector_brush_picker_row(ui, "balloon_vector_brush_combo", host.vector_brush_presets, &mut state.brush_preset_id, &mut output.commands);
+        });
     draw_line_style_params(ui, state);
 }
 
@@ -1502,8 +1506,6 @@ fn draw_line_style_params(ui: &mut Ui, state: &mut BalloonPanelUi) {
 }
 
 fn draw_tail_section(ui: &mut Ui, state: &mut BalloonPanelUi, ui_scale: f64) {
-    let t = Tokens::get(ui.ctx());
-    ui.label(RichText::new(tl!("Tail type:")).strong().color(t.text));
     ui.horizontal_wrapped(|ui| {
         let tails = [
             (TailPreset::None, tl!("⊘ None")),
@@ -1531,8 +1533,6 @@ fn draw_tail_section(ui: &mut Ui, state: &mut BalloonPanelUi, ui_scale: f64) {
 }
 
 fn draw_stroke_fill_section(ui: &mut Ui, state: &mut BalloonPanelUi, host: &BalloonHostContext<'_>, output: &mut BalloonPanelOutput) {
-    let t = Tokens::get(ui.ctx());
-    ui.label(RichText::new(tl!("Fill · Color:")).strong().color(t.text));
     ui.horizontal_wrapped(|ui| {
         ui.label(tl!("Fill:"));
         if ui.radio_value(&mut state.fill_mode, BalloonFillMode::White, tl!("White")).clicked() {
@@ -1646,7 +1646,10 @@ fn draw_favorites(ui: &mut Ui, state: &mut BalloonPanelUi) {
 }
 
 fn draw_workflow_section(ui: &mut Ui, state: &mut BalloonPanelUi, output: &mut BalloonPanelOutput) {
-    ui.collapsing(tl!("Workflow: Presets, Script & SVG"), |ui| {
+    egui::CollapsingHeader::new(tl!("Workflow: Presets, Script & SVG"))
+        .id_salt("balloon_workflow")
+        .default_open(false)
+        .show(ui, |ui| {
         draw_favorites(ui, state);
         ui.separator();
         ui.label(tl!("Batch balloons from script (one line per balloon):"));
@@ -1731,7 +1734,6 @@ fn hydrate_active_target(ui: &Ui, state: &mut BalloonPanelUi, host: &BalloonHost
 
 fn draw_typer_section(ui: &mut Ui, state: &mut BalloonPanelUi, host: &BalloonHostContext<'_>, output: &mut BalloonPanelOutput) {
     let t = Tokens::get(ui.ctx());
-    ui.label(RichText::new(tl!("TypeR & Text link:")).strong().color(t.text));
     if ui.button(tl!("🔤 Open / Send to TypeR")).clicked() {
         output.open_typer_panel = true;
     }
@@ -1771,6 +1773,8 @@ fn draw_typer_section(ui: &mut Ui, state: &mut BalloonPanelUi, host: &BalloonHos
 pub fn panel(ui: &mut Ui, state: &mut BalloonPanelUi, host: &BalloonHostContext<'_>) -> BalloonPanelOutput {
     // Headings here are labels, not selectable prose; TextEdit keeps its own selection.
     ui.style_mut().interaction.selectable_labels = false;
+    // Collapsible sections stay flush on a ~250 px dock instead of eating width with indents.
+    ui.spacing_mut().indent = 0.0;
     let mut output = BalloonPanelOutput::default();
     let t = Tokens::get(ui.ctx());
     hydrate_active_target(ui, state, host);
@@ -1783,27 +1787,43 @@ pub fn panel(ui: &mut Ui, state: &mut BalloonPanelUi, host: &BalloonHostContext<
 
     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
         ui.add_space(4.0);
-        draw_body_section(ui, state, host, &mut output);
+        let header = |title: &str| RichText::new(title).strong().color(t.text);
+        egui::CollapsingHeader::new(header(tl!("Balloon body:")))
+            .id_salt("balloon_body")
+            .default_open(true)
+            .show(ui, |ui| draw_body_section(ui, state, host, &mut output));
         ui.add_space(6.0);
         ui.separator();
 
-        draw_line_style_section(ui, state, host, &mut output);
+        egui::CollapsingHeader::new(header(tl!("Line:")))
+            .id_salt("balloon_line")
+            .default_open(true)
+            .show(ui, |ui| draw_line_style_section(ui, state, host, &mut output));
         ui.add_space(6.0);
         ui.separator();
 
         let (_, scale) = panel_scales(host);
         // Uniflash has no tails: the needles already burst in place.
         if state.body_choice != BalloonBodyKindChoice::Uniflash {
-            draw_tail_section(ui, state, scale);
+            egui::CollapsingHeader::new(header(tl!("Tail type:")))
+                .id_salt("balloon_tail_type")
+                .default_open(true)
+                .show(ui, |ui| draw_tail_section(ui, state, scale));
             ui.add_space(6.0);
             ui.separator();
         }
 
-        draw_stroke_fill_section(ui, state, host, &mut output);
+        egui::CollapsingHeader::new(header(tl!("Fill · Color:")))
+            .id_salt("balloon_fill_color")
+            .default_open(true)
+            .show(ui, |ui| draw_stroke_fill_section(ui, state, host, &mut output));
         ui.add_space(6.0);
         ui.separator();
 
-        draw_typer_section(ui, state, host, &mut output);
+        egui::CollapsingHeader::new(header(tl!("TypeR & Text link:")))
+            .id_salt("balloon_typer_link")
+            .default_open(false)
+            .show(ui, |ui| draw_typer_section(ui, state, host, &mut output));
         ui.add_space(6.0);
         ui.separator();
 

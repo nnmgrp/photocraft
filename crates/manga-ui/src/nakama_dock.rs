@@ -313,7 +313,9 @@ fn area_size(ctx: &Context, id: Id, fallback: egui::Vec2) -> egui::Vec2 {
         .map_or(fallback, |rect| rect.size())
 }
 
-const TOOLS_SPEC: [(&str, fn() -> &'static str, NakamaAction); 5] = [
+type ToolSpec = (&'static str, fn() -> &'static str, NakamaAction);
+
+const TOOLS_SPEC: [ToolSpec; 5] = [
     ("Bln", || tl!("Balloon tool"), NakamaAction::SelectBalloon),
     ("Tone", || tl!("Screentone tool"), NakamaAction::SelectScreentone),
     ("Kak", || tl!("Kakeami tool"), NakamaAction::SelectKakeami),
@@ -338,14 +340,23 @@ fn paint_tool_icon(ui: &Ui, rect: Rect, action: &NakamaAction, ink: Color32) {
             p.line_segment([t1, t2], st);
         }
         NakamaAction::SelectScreentone => {
-            // 2x2 halftone dot matrix (matches Screentone screen dot identity).
-            let step = r * 0.52;
-            for dy in [-step, step] {
-                for dx in [-step, step] {
-                    p.circle_filled(c + vec2(dx, dy), (r * 0.28).max(1.8), ink);
+            // Dense 45° checkerboard of equal dots, clipped to the button square: the Screentone
+            // identity is a real halftone screen, not a generic 2x2 grid.
+            let clipped = p.with_clip_rect(rect);
+            let side = rect.width().min(rect.height());
+            let step = (side * 0.5).max(3.0);
+            let radius = (side * 0.16).max(1.1);
+            for iy in -2..=2 {
+                for ix in -2..=2 {
+                    if (ix + iy) % 2 != 0 {
+                        continue;
+                    }
+                    let at = c + vec2(ix as f32 * step * 0.5, iy as f32 * step * 0.5);
+                    if rect.expand(radius).contains(at) {
+                        clipped.circle_filled(at, radius, ink);
+                    }
                 }
             }
-            p.circle_filled(c, (r * 0.22).max(1.4), ink.gamma_multiply(0.75));
         }
         NakamaAction::SelectKakeami => {
             // Cross-hatched Kakeami mesh lines (3 + 3 angled pen strokes).
@@ -370,21 +381,26 @@ fn paint_tool_icon(ui: &Ui, rect: Rect, action: &NakamaAction, ink: Color32) {
             }
         }
         NakamaAction::SelectSfx => {
-            // 4-point dramatic starburst sparkle + accent dot.
-            let outer = r * 0.92;
-            let inner = r * 0.28;
-            let star = vec![
-                c + vec2(0.0, -outer),
-                c + vec2(inner, -inner),
-                c + vec2(outer, 0.0),
-                c + vec2(inner, inner),
-                c + vec2(0.0, outer),
-                c + vec2(-inner, inner),
-                c + vec2(-outer, 0.0),
-                c + vec2(-inner, -inner),
-            ];
-            p.add(egui::Shape::convex_polygon(star, ink, Stroke::NONE));
-            p.circle_filled(c + vec2(r * 0.68, -r * 0.68), 1.5, ink);
+            // Cascading キラキラ drawn as vector strokes so the glyph does not depend on a CJK
+            // font being installed: キ (two bars + descending stem) and ラ (cap + hooked body),
+            // twice, the second pair smaller and shifted down-right.
+            let side = rect.width().min(rect.height());
+            let w = Stroke::new((side * 0.075).max(1.2), ink);
+            let at = |x: f32, y: f32| pos2(rect.left() + x * side / 24.0, rect.top() + y * side / 24.0);
+            let stroke = |pts: &[(f32, f32)]| {
+                let pts: Vec<Pos2> = pts.iter().map(|&(x, y)| at(x, y)).collect();
+                p.add(egui::Shape::line(pts, w));
+            };
+            stroke(&[(3.0, 6.0), (11.0, 4.6)]);
+            stroke(&[(3.5, 9.4), (10.5, 8.0)]);
+            stroke(&[(9.6, 2.6), (9.2, 6.0), (8.6, 9.0), (7.6, 12.2)]);
+            stroke(&[(14.5, 4.0), (17.5, 3.5), (20.5, 3.3)]);
+            stroke(&[(14.0, 7.4), (17.0, 6.8), (19.6, 6.8), (20.4, 7.6), (19.4, 9.8), (17.4, 12.1), (14.6, 13.0)]);
+            stroke(&[(6.0, 15.5), (12.4, 14.4)]);
+            stroke(&[(6.6, 18.0), (11.9, 16.9)]);
+            stroke(&[(11.4, 12.6), (11.1, 15.4), (10.4, 18.0), (9.4, 21.0)]);
+            stroke(&[(14.8, 13.6), (16.9, 13.2), (19.8, 13.0)]);
+            stroke(&[(14.4, 16.2), (17.0, 15.7), (19.0, 16.0), (19.9, 16.6), (19.0, 18.4), (17.2, 19.9), (14.6, 21.5)]);
         }
         _ => {}
     }
@@ -832,16 +848,18 @@ mod tests {
 
     #[test]
     fn config_serde_round_trip_and_empty_default() {
-        let mut config = NakamaDockConfig::default();
-        config.mode = NakamaDockMode::FloatingJoinedIsland;
-        config.section_order = vec![NakamaDockSection::Colors, NakamaDockSection::Rooms, NakamaDockSection::Tools];
-        config.macos_align = MacOsAlign::Right;
-        config.collapsed = true;
-        config.idle_opacity = 0.5;
-        config.dim_during_stroke = false;
-        config.show_rooms = false;
-        config.floating_rel_pos = [0.25, 0.75];
-        config.locker_rel_pos = [0.1, 0.2];
+        let config = NakamaDockConfig {
+            mode: NakamaDockMode::FloatingJoinedIsland,
+            section_order: vec![NakamaDockSection::Colors, NakamaDockSection::Rooms, NakamaDockSection::Tools],
+            macos_align: MacOsAlign::Right,
+            collapsed: true,
+            idle_opacity: 0.5,
+            dim_during_stroke: false,
+            show_rooms: false,
+            floating_rel_pos: [0.25, 0.75],
+            locker_rel_pos: [0.1, 0.2],
+            ..Default::default()
+        };
         let json = serde_json::to_string(&config).unwrap();
         let back: NakamaDockConfig = serde_json::from_str(&json).unwrap();
         assert_eq!(back, config);
@@ -980,8 +998,7 @@ mod tests {
     #[test]
     fn hiding_rooms_leaves_only_the_tools_and_colours() {
         let ctx = Context::default();
-        let mut config = NakamaDockConfig::default();
-        config.show_rooms = false;
+        let mut config = NakamaDockConfig { show_rooms: false, ..Default::default() };
         let view = view();
         let layout = frame(&ctx, &mut config, &view, Vec::new());
         assert_eq!(layout.hit_targets.len(), 8, "five tools and three colour tiles");

@@ -1179,59 +1179,11 @@ mod native {
             let mut host = AppTypesetterHost { app, picked_style: None };
             ts.render_embedded(ui, &mut host)
         };
-        let create_sfx = ts.take_create_sfx_request();
         app.manga.ui.typesetter = ts;
         if let Some(act) = action {
             handle_typesetter_action(app, act);
         }
-        if create_sfx {
-            handle_typesetter_create_sfx(app);
-        }
         refresh_typesetter_contour(app);
-    }
-
-    fn handle_typesetter_create_sfx(app: &mut PhotocraftApp) {
-        if let Some(line) = app.manga.ui.typesetter.state.active_line().cloned() {
-            let line_idx = app.manga.ui.typesetter.state.current_line_idx;
-            let preset = app.manga.ui.typesetter.state.preset_for_line(line_idx).cloned().unwrap_or_default();
-            let mut sfx = app.manga.ui.sfx_panel.draft.clone();
-            // Each typesetter line becomes a brand-new SFX layer: drop warps inherited from the
-            // panel draft so the new lettering is never mirrored or collapsed on creation.
-            reset_sfx_warps_for_new_layer(&mut sfx);
-            sfx.text = line.text;
-            if !preset.font_family.trim().is_empty() {
-                sfx.font_family = preset.font_family;
-            }
-            sfx.postscript_name = (!preset.font_postscript.trim().is_empty()).then_some(preset.font_postscript);
-            sfx.size_pt = preset.font_size.max(8.0);
-            sfx.weight = if preset.bold { 800 } else { 700 };
-            sfx.italic = preset.italic;
-            sfx.tracking = preset.tracking as f32;
-            if let Some(st) = app.session.active() {
-                let origin = st
-                    .doc
-                    .selection
-                    .as_ref()
-                    .map(|s| s.content_bounds())
-                    .filter(|b| !b.is_empty())
-                    .map(|b| [f64::from(b.x0), f64::from(b.y0)])
-                    .unwrap_or([f64::from(st.doc.size.width) * 0.35, f64::from(st.doc.size.height) * 0.4]);
-                sfx.origin = origin;
-            }
-            sfx.validate();
-            if app.run("sfx.create", json!({ "sfx": sfx })).is_ok() {
-                app.manga.ui.typesetter.state.advance_line();
-                app.manga.ui.typesetter.auto_save();
-                let _ = app.run("window.panel.sfx", json!({ "show": true }));
-            }
-            return;
-        }
-        if let Some(st) = app.session.active()
-            && let Some(tid) = active_text_layer_id(st)
-            && app.run("sfx.convertFromText", json!({ "layer": tid.0 })).is_ok()
-        {
-            let _ = app.run("window.panel.sfx", json!({ "show": true }));
-        }
     }
 
     fn render_sfx(app: &mut PhotocraftApp, ui: &mut egui::Ui) {

@@ -338,7 +338,10 @@ fn parse_balloon(cmd: &str, p: &Value) -> Result<LiveBalloon> {
 /// `shape.balloon.create` with a `balloon` payload: a parametric manga balloon as a new shape layer.
 fn balloon_create_live(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "shape.balloon.create";
-    let b = parse_balloon(CMD, p)?;
+    let mut b = parse_balloon(CMD, p)?;
+    if b.stroke_dpi <= 1.0 {
+        b.stroke_dpi = s.active().map_or(72.0, |a| a.doc.resolution_dpi.max(1.0));
+    }
     let mut group = LiveBalloonGroup { items: vec![b], next_balloon_id: 1 };
     group.next_balloon_id = group.items.iter().map(|it| it.id).max().unwrap_or(0).saturating_add(1);
     let path = group.rebuild_group_path();
@@ -354,7 +357,9 @@ fn balloon_create_live(s: &mut Session, p: &Value) -> Result<Value> {
         None => Some(Fill::Solid(Color::WHITE)),
     };
     let width = group.items.first().map(|it| it.stroke_width).unwrap_or(3.0) as f32;
-    let base = ShapeStroke { width, paint: Fill::Solid(Color::BLACK), ..Default::default() };
+    // A capped miter keeps a sharp chamfer seam from growing long phantom "whiskers" that
+    // disappear as soon as the same shape is baked to SAI linework.
+    let base = ShapeStroke { width, paint: Fill::Solid(Color::BLACK), miter_limit: 4.0, ..Default::default() };
     let stroke = match p.get("stroke") {
         Some(v) => crate::cmd::vector_cmds::params::parse_stroke(v, Some(base), fgc).map_err(|e| bad(CMD, e))?,
         None => Some(base),
@@ -604,7 +609,10 @@ fn balloon_update(s: &mut Session, p: &Value) -> Result<Value> {
 fn balloon_add(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "shape.balloon.add";
     let id = layer_id(s, p)?;
-    let balloon = parse_balloon(CMD, p)?;
+    let mut balloon = parse_balloon(CMD, p)?;
+    if balloon.stroke_dpi <= 1.0 {
+        balloon.stroke_dpi = s.active().map_or(72.0, |a| a.doc.resolution_dpi.max(1.0));
+    }
     let mut assigned = 0u32;
     with_shape(s, id, "Add Balloon Chamber", |sh, _l| {
         let Some(LiveShape::BalloonGroup { ref mut group }) = sh.live else {
@@ -1173,6 +1181,8 @@ fn balloon_batch_from_script(s: &mut Session, p: &Value) -> Result<Value> {
             next_tail_id: 2,
             voice: if is_shout { BalloonVoice::Shout } else { BalloonVoice::Neutral },
             text_direction: direction,
+            // Pencil strands scale with the page's PPI when this batch is later restyled.
+            stroke_dpi: dpi.max(1.0),
             auto_merge_overlapping: false,
             ..LiveBalloon::default()
         });
@@ -1185,7 +1195,7 @@ fn balloon_batch_from_script(s: &mut Session, p: &Value) -> Result<Value> {
     let mut sh = ShapeLayer {
         path,
         fill: Some(Fill::Solid(Color::WHITE)),
-        stroke: Some(ShapeStroke { width: (2.5 * doc_scale) as f32, paint: Fill::Solid(Color::BLACK), ..Default::default() }),
+        stroke: Some(ShapeStroke { width: (2.5 * doc_scale) as f32, paint: Fill::Solid(Color::BLACK), miter_limit: 4.0, ..Default::default() }),
         live: Some(LiveShape::BalloonGroup { group }),
         ..Default::default()
     };
@@ -1304,7 +1314,7 @@ fn balloon_stroke(s: &mut Session, p: &Value) -> Result<Value> {
         };
         (fill, None)
     } else {
-        let base = photocraft_doc::ShapeStroke { width: width as f32, paint: Fill::Solid(fgc), ..Default::default() };
+        let base = photocraft_doc::ShapeStroke { width: width as f32, paint: Fill::Solid(fgc), miter_limit: 4.0, ..Default::default() };
         let stroke = match p.get("stroke") {
             Some(v) => crate::cmd::vector_cmds::params::parse_stroke(v, Some(base), fgc).map_err(|e| bad(CMD, e))?,
             None => Some(base),

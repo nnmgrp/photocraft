@@ -209,7 +209,7 @@ pub fn hit_test_balloon_gizmo_with(
         let g = tail_handle_positions_doc_with(balloon, tail, &hit_contour);
         let (m_center, m_left, m_right, bend_pt) = (g.mouth_center, g.mouth_left, g.mouth_right, g.bend_handle);
 
-        let tip_scr = xf.to_screen(tail.tip[0] as f32, tail.tip[1] as f32);
+        let tip_scr = xf.to_screen(g.eff_tip[0] as f32, g.eff_tip[1] as f32);
         consider(&mut best, tip_scr, hit_r, GizmoHit::TailTip { balloon_id: bid, tail_id: tail.id });
 
         let bend_scr = xf.to_screen(bend_pt[0] as f32, bend_pt[1] as f32);
@@ -261,9 +261,11 @@ pub fn hit_test_balloon_gizmo_with(
     }
     let contour = balloon_body_contour(balloon);
     let t = closest_t_on_deformed_body_with(balloon, cur_doc, &contour);
-    let (on_perim, normal) = balloon.point_and_normal_on_body(t);
+    // Project the analytic seed onto the drawn contour, so the `+` sits exactly on the edge the
+    // user sees (bevels, spikes, noise) instead of on the clean primitive.
+    let (seed, seed_n) = balloon.point_and_normal_on_body(t);
+    let (on_perim, _) = photocraft_vector::balloon::nearest_mouth_on_noisy_body(&contour, seed, seed_n);
     let perim_scr = xf.to_screen(on_perim[0] as f32, on_perim[1] as f32);
-    let _ = (normal, contour);
     if cursor_scr.distance(perim_scr) <= 8.0 {
         return Some(GizmoHit::PerimeterSpawnTail { balloon_id: bid, t_param: (t * 10000.0).round() as u32 });
     }
@@ -349,7 +351,9 @@ pub fn draw_balloon_gizmo(
     if let Some(GizmoHit::PerimeterSpawnTail { balloon_id, t_param }) = state.hovered
         && balloon_id == bid
     {
-        let (pt, _) = balloon.point_and_normal_on_body((t_param as f64) / 10000.0);
+        let (seed, seed_n) = balloon.point_and_normal_on_body((t_param as f64) / 10000.0);
+        let contour = balloon_body_contour(balloon);
+        let (pt, _) = photocraft_vector::balloon::nearest_mouth_on_noisy_body(&contour, seed, seed_n);
         let p_scr = xf.to_screen(pt[0] as f32, pt[1] as f32);
         draw_metric_circle(painter, p_scr, metrics.handle_r, accent, HandleVisualState::Hover, metrics);
         painter.line_segment([p_scr - vec2(4.0, 0.0), p_scr + vec2(4.0, 0.0)], Stroke::new(1.8, white));
@@ -366,7 +370,7 @@ pub fn draw_balloon_gizmo(
             }
             let g = tail_handle_positions_doc_with(balloon, tail, &draw_contour);
             let (m_center, m_left, m_right, mid, bend_pt) = (g.mouth_center, g.mouth_left, g.mouth_right, g.mid, g.bend_handle);
-            let tip_scr = xf.to_screen(tail.tip[0] as f32, tail.tip[1] as f32);
+            let tip_scr = xf.to_screen(g.eff_tip[0] as f32, g.eff_tip[1] as f32);
             let mc_scr = xf.to_screen(m_center[0] as f32, m_center[1] as f32);
             let mid_scr = xf.to_screen(mid[0] as f32, mid[1] as f32);
             let bend_scr = xf.to_screen(bend_pt[0] as f32, bend_pt[1] as f32);
@@ -527,15 +531,18 @@ fn apply_tail_drag(updated: &mut LiveBalloon, drag: &BalloonGizmoDrag, dx: f64, 
             }
         }
         GizmoHit::TailMouthCenter { tail_id, .. } => {
-            let new_t = closest_t_on_deformed_body_with(&updated, cur_doc, &balloon_body_contour(&updated));
+            let new_t = closest_t_on_deformed_body_with(updated, cur_doc, &balloon_body_contour(updated));
             if let Some(t) = updated.tails.iter_mut().find(|t| t.id == tail_id) {
                 t.perimeter_t = new_t;
             }
         }
         GizmoHit::TailMouthWidth { tail_id, sign, .. } => {
             if let Some(init_t) = drag.initial_balloon.tails.iter().find(|t| t.id == tail_id) {
-                let (_, normal) = drag.initial_balloon.point_and_normal_on_body(init_t.perimeter_t);
-                let tangent = [-normal[1], normal[0]];
+                // Use the resolver's normal/tangent so the drag matches the mouth knobs on the
+                // deformed contour and the chamfer bevels.
+                let contour = balloon_body_contour(&drag.initial_balloon);
+                let g = photocraft_vector::balloon::resolve_tail_geometry_with(&drag.initial_balloon, init_t, &contour);
+                let tangent = g.tangent;
                 let tang_delta = (dx * tangent[0] + dy * tangent[1]) * sign;
                 if let Some(t) = updated.tails.iter_mut().find(|t| t.id == tail_id) {
                     t.mouth_width = (init_t.mouth_width + tang_delta * 2.0).clamp(4.0, 300.0);

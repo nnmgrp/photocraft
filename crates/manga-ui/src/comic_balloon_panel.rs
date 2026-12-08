@@ -37,7 +37,14 @@ pub const MIN_BALLOON_SIZE: f64 = 24.0;
 /// Balloon geometry is authored against a 1200 px reference canvas. Large / 600-DPI pages need
 /// proportionally larger defaults, while smaller pages must keep the exact historical values.
 pub fn document_scale(doc: Option<&photocraft_doc::Document>) -> f64 {
-    doc.map_or(1.0, |d| (f64::from(d.size.width.min(d.size.height)) / 1200.0).max(1.0))
+    doc.map_or(1.0, |d| {
+        let size_scale = f64::from(d.size.width.min(d.size.height)) / 1200.0;
+        // A high-resolution sheet stores more pixels per inch, so panel defaults and Pencil
+        // geometry must grow with PPI as well. The square root keeps the result proportionate to
+        // the authored 1200 px / 72 DPI reference instead of blowing up 600-DPI pages.
+        let dpi_scale = (f64::from(d.resolution_dpi.max(1.0)) / 72.0).sqrt().min(6.0);
+        size_scale.max(dpi_scale).max(1.0)
+    })
 }
 
 /// Dynamic UI ceiling derived from the active balloon's smaller side and the document scale.
@@ -768,7 +775,7 @@ fn apply_panel_to_active_layer(state: &BalloonPanelUi, prev: &BalloonPanelUi, ho
     if state.body_choice != prev.body_choice {
         balloon.vertex_overrides.clear();
     }
-    apply_geometry_to_balloon(state, &mut balloon, scale);
+    apply_geometry_to_balloon(state, &mut balloon, scale, host.doc.map_or(0.0, |d| d.resolution_dpi));
     if body_became_uniflash {
         // Uniflash ignores tails outright (the flash burst floats); the doc copy is cleared and
         // the panel's own preset is reset for Uniflash in `panel()` before the frame snapshot.
@@ -815,8 +822,11 @@ fn apply_panel_to_active_layer(state: &BalloonPanelUi, prev: &BalloonPanelUi, ho
     true
 }
 
-fn apply_geometry_to_balloon(state: &BalloonPanelUi, balloon: &mut LiveBalloon, ui_scale: f64) {
+fn apply_geometry_to_balloon(state: &BalloonPanelUi, balloon: &mut LiveBalloon, ui_scale: f64, doc_dpi: f32) {
     balloon.body = body_from_state(state, balloon.body.rect(), ui_scale);
+    if doc_dpi.is_finite() && doc_dpi > 1.0 {
+        balloon.stroke_dpi = doc_dpi;
+    }
     balloon.line_style = state.line_style;
     balloon.double_gap_px = state.double_gap_px.clamp(0.5, 64.0);
     balloon.whisper_dash_count = state.whisper_dashes.clamp(6, 96);
@@ -1077,6 +1087,7 @@ pub fn create_live_balloon_in_rect_commands(
         custom_svg_contour: None,
         brush_preset_id: st.brush_preset_id.clone(),
         stroke_width: st.stroke_width,
+        stroke_dpi: doc.map_or(72.0, |d| d.resolution_dpi.max(1.0)),
         auto_merge_overlapping: true,
         linked_text_layer: None,
         auto_follow_text: st.auto_follow_text,
@@ -1218,6 +1229,7 @@ fn draw_dual_chambers_row(ui: &mut Ui, state: &BalloonPanelUi, host: &BalloonHos
                     custom_svg_contour: None,
                     brush_preset_id: state.brush_preset_id.clone(),
                     stroke_width: state.stroke_width,
+                    stroke_dpi: target.balloon.stroke_dpi,
                     auto_merge_overlapping: true,
                     linked_text_layer: None,
                     auto_follow_text: state.auto_follow_text,
@@ -1856,7 +1868,7 @@ mod tests {
         state.text_fit_mode = BalloonTextFitMode::Outer;
         state.text_inset_px = 1000.0;
         let mut applied = source.clone();
-        apply_geometry_to_balloon(&state, &mut applied, 1.0);
+        apply_geometry_to_balloon(&state, &mut applied, 1.0, 72.0);
         assert_eq!(applied.text_fit_mode, BalloonTextFitMode::Outer);
         assert_eq!(applied.text_inset_px, 48.0, "inset is clamped to the shared range");
     }

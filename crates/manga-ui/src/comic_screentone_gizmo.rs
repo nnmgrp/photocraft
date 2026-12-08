@@ -410,6 +410,7 @@ fn mode_toggle_half(rect: egui::Rect, mode: ScreentoneGizmoMode) -> egui::Rect {
 /// * `Grid`: `Origin / ArmX / ArmY` and, when `link_spacing_xy` holds (`|sx - sy| < 0.5`),
 ///   the green ring `RingRotate` rim (priority after the exact pattern handles).
 /// * `Grad`: `GradStart / GradMid / GradEnd` plus `GradRotate` for non-radial types.
+///
 /// The `[Grid | Grad]` pill above `Origin` is handled in `pointer` / `hover_cursor`, never here.
 fn hit_with(
     spec: &ScreentoneSpec,
@@ -471,7 +472,7 @@ fn hit_with(
                         let dx = e0[0] - s0[0];
                         let dy = e0[1] - s0[1];
                         let len = dx.hypot(dy).max(1e-6);
-                        vec2(-dy as f32 / len as f32, dx as f32 / len as f32)
+                        vec2(-dy / len, dx / len)
                     };
                     let rot_q = q + perp * 20.0;
                     if rot_q.distance(p) <= metrics.hit_r && best.is_none_or(|(bd, _)| rot_q.distance(p) < bd) {
@@ -927,20 +928,22 @@ pub fn draw(painter: &egui::Painter, view: &GizmoView<'_>, st: &ScreentoneUi, gi
     crate::gizmo_style::draw_metric_circle(painter, hs[2], view.metrics.handle_r - 0.7, dim_grid(tokens.accent), state_for(Handle::ArmY), view.metrics);
 
     // Green `X=Y` ring: dashed double-contrast polyline + the stem to its rotate knob.
-    if mode == ScreentoneGizmoMode::Grid && st.link_spacing_xy && (st.spec.spacing_x - st.spec.spacing_y).abs() < 0.5 {
-        if st.spec.spacing_x * view.xf.zoom >= 26.0 {
-            let ring = circle_points(&st.spec, bounds, view.xf, [st.spec.origin_x, st.spec.origin_y], st.spec.spacing_x);
-            for i in (0..ring.len()).step_by(2) {
-                crate::gizmo_style::draw_contrast_line(painter, ring[i], ring[(i + 1) % ring.len()], view.metrics.line_w, dim_grid(green_col));
-            }
-            if let Some(q) = ring_knob_scr(&st.spec, bounds, view.xf) {
-                let (sin, cos) = (st.spec.angle - 135.0).to_radians().sin_cos();
-                let lp = [st.spec.origin_x + st.spec.spacing_x * cos, st.spec.origin_y + st.spec.spacing_x * sin];
-                let d = local_to_doc(&st.spec, bounds, lp);
-                let stem = view.xf.to_screen(d[0] as f32, d[1] as f32);
-                crate::gizmo_style::draw_contrast_line(painter, stem, q, view.metrics.line_w, dim_grid(green_col));
-                crate::gizmo_style::draw_contrast_diamond(painter, q, view.metrics.handle_r, dim_grid(green_col), state_for(Handle::RingRotate));
-            }
+    if mode == ScreentoneGizmoMode::Grid
+        && st.link_spacing_xy
+        && (st.spec.spacing_x - st.spec.spacing_y).abs() < 0.5
+        && st.spec.spacing_x * view.xf.zoom >= 26.0
+    {
+        let ring = circle_points(&st.spec, bounds, view.xf, [st.spec.origin_x, st.spec.origin_y], st.spec.spacing_x);
+        for i in (0..ring.len()).step_by(2) {
+            crate::gizmo_style::draw_contrast_line(painter, ring[i], ring[(i + 1) % ring.len()], view.metrics.line_w, dim_grid(green_col));
+        }
+        if let Some(q) = ring_knob_scr(&st.spec, bounds, view.xf) {
+            let (sin, cos) = (st.spec.angle - 135.0).to_radians().sin_cos();
+            let lp = [st.spec.origin_x + st.spec.spacing_x * cos, st.spec.origin_y + st.spec.spacing_x * sin];
+            let d = local_to_doc(&st.spec, bounds, lp);
+            let stem = view.xf.to_screen(d[0] as f32, d[1] as f32);
+            crate::gizmo_style::draw_contrast_line(painter, stem, q, view.metrics.line_w, dim_grid(green_col));
+            crate::gizmo_style::draw_contrast_diamond(painter, q, view.metrics.handle_r, dim_grid(green_col), state_for(Handle::RingRotate));
         }
     }
 
@@ -965,7 +968,7 @@ pub fn draw(painter: &egui::Painter, view: &GizmoView<'_>, st: &ScreentoneUi, gi
                 let dx = e0[0] - s0[0];
                 let dy = e0[1] - s0[1];
                 let len = dx.hypot(dy).max(1e-6);
-                vec2(-dy as f32 / len as f32, dx as f32 / len as f32)
+                vec2(-dy / len, dx / len)
             };
             crate::gizmo_style::draw_contrast_diamond(painter, q + perp * 20.0, view.metrics.handle_r, grad_col, state_for(Handle::GradRotate));
         }
@@ -1050,7 +1053,7 @@ mod tests {
 
     use super::{
         CMD_LAYER, Drag, GizmoView, HIT_PX, Handle, PREVIEW_CAP, PreviewInput, ScreentoneGizmoState, anchor_doc, apply_drag, arm_dir, cancel_drag, cursor_of,
-        doc_to_local, effective_mode, escape, gizmo_uses_gpu, grad_handles, handles, hit, hit_with, mode_toggle_half, mode_toggle_rect, pointer,
+        doc_to_local, effective_mode, escape, gizmo_uses_gpu, grad_handles, handles, hit, hit_with, hover_cursor, mode_toggle_half, mode_toggle_rect, pointer,
         preview_rect,
         refresh_preview, render_preview, spec_with,
     };
@@ -1579,14 +1582,6 @@ mod tests {
     fn grad_rotate_keeps_the_real_arms_around_a_70_percent_midpoint() {
         use photocraft_algo::ScreentoneGradientType;
         let bounds = DocRect::new(0, 0, 400, 400);
-        let xf = CanvasViewXform {
-            rect: Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 400.0)),
-            zoom: 1.0,
-            center: [200.0, 200.0],
-            flip: false,
-            rotation: 0.0,
-            aspect: 1.0,
-        };
         let mut st = ScreentoneUi {
             spec: ScreentoneSpec {
                 grad_type: ScreentoneGradientType::Linear,
@@ -1612,6 +1607,64 @@ mod tests {
         // The midpoint itself did not jump: 70% along the rebuilt segment is still (48, 0).
         let mid = [start[0] + (end[0] - start[0]) * 0.7, start[1] + (end[1] - start[1]) * 0.7];
         assert!((mid[0] - 48.0).abs() < 0.05 && mid[1].abs() < 0.05, "mid midpoint: {mid:?}");
+    }
+
+    #[test]
+    fn grad_rotate_reverse_keeps_the_midpoint_and_asymmetric_arms() {
+        use photocraft_algo::ScreentoneGradientType;
+        let bounds = DocRect::new(0, 0, 400, 400);
+        let mut st = ScreentoneUi {
+            spec: ScreentoneSpec {
+                grad_type: ScreentoneGradientType::Linear,
+                grad_start: Some([-120.0, 0.0]),
+                grad_end: Some([120.0, 0.0]),
+                grad_midpoint: 0.7,
+                grad_reverse: true,
+                grad_angle: 0.0,
+                ..spec()
+            },
+            ..Default::default()
+        };
+        // `reverse` maps 0.7 -> t_mid = 0.3: mid local x = -48, doc (152, 200); knob at (152, 220).
+        let drag = Drag::new(Handle::GradRotate, [152.0, 220.0], st.spec.clone(), false);
+        apply_drag(&drag, [172.0, 200.0], false, bounds, &mut st);
+        assert!((st.spec.grad_angle + 90.0).abs() < 1e-2, "got {}", st.spec.grad_angle);
+        let start = st.spec.grad_start.expect("start kept");
+        let end = st.spec.grad_end.expect("end kept");
+        // dir = (0, -1), len = 240, t_mid = 0.3: start arm 72, end arm 168.
+        assert!((start[0] + 48.0).abs() < 0.05 && (start[1] - 72.0).abs() < 0.05, "start arm: {start:?}");
+        assert!((end[0] + 48.0).abs() < 0.05 && (end[1] + 168.0).abs() < 0.05, "end arm: {end:?}");
+        let mid = [start[0] + (end[0] - start[0]) * 0.3, start[1] + (end[1] - start[1]) * 0.3];
+        assert!((mid[0] + 48.0).abs() < 0.05 && mid[1].abs() < 0.05, "mid midpoint: {mid:?}");
+        assert!((start[1] - end[1]).abs() > 1.0, "the arms stay asymmetric");
+    }
+
+    #[test]
+    fn hover_cursor_prefers_a_handle_over_the_grid_grad_pill() {
+        use photocraft_algo::ScreentoneGradientType;
+        let (doc, id) = tone_doc(ScreentoneBackend::Cpu, (96, 72));
+        let xf = one_to_one();
+        let st = ScreentoneUi {
+            spec: ScreentoneSpec {
+                // ArmX points straight up: anchor (48, 36) + 30 px -> (48, 6), inside the pill.
+                angle: -90.0,
+                spacing_x: 30.0,
+                spacing_y: 8.0,
+                grad_type: ScreentoneGradientType::Linear,
+                grad_start: Some([-120.0, 0.0]),
+                grad_end: Some([120.0, 0.0]),
+                ..spec()
+            },
+            link_spacing_xy: false,
+            ..Default::default()
+        };
+        let mut g = ScreentoneGizmoState::default();
+        g.bind_layer(BridgeDocId(42), id);
+        let v = view(&doc, &xf, id);
+        // Both `ArmX` and the pill contain (48, 6): the handle wins.
+        assert_eq!(hover_cursor(&v, &st, &g, [48.0, 6.0]), Some(egui::CursorIcon::ResizeNeSw));
+        // Away from every handle the pill answers instead.
+        assert_eq!(hover_cursor(&v, &st, &g, [70.0, 0.0]), Some(egui::CursorIcon::PointingHand));
     }
 
     #[test]

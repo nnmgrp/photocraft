@@ -1306,6 +1306,77 @@ fn chamfer_body_geometry(rect: [f64; 4], chamfer: f64, ConcaveOrFlat { concave }
     }
 }
 
+/// Evaluates a quadratic bezier `a -> ctrl -> b` at `t`.
+fn quad_point(a: P, ctrl: P, b: P, t: f64) -> P {
+    let omt = 1.0 - t;
+    (omt * omt * a.0 + 2.0 * omt * t * ctrl.0 + t * t * b.0, omt * omt * a.1 + 2.0 * omt * t * ctrl.1 + t * t * b.1)
+}
+
+/// The straight-sided outline polygon of a `Rect` / `ChamferRect` body (the bevels are sampled),
+/// used by the analytic perimeter helpers so they follow the chamfers instead of the raw box.
+fn rect_family_polygon(balloon: &LiveBalloon) -> Option<Vec<P>> {
+    match &balloon.body {
+        LiveBalloonBody::Rect { rect, .. } => {
+            let [x, y, w, h] = *rect;
+            let (x0, y0) = (x.min(x + w), y.min(y + h));
+            let (x1, y1) = (x0 + w.abs().max(4.0), y0 + h.abs().max(4.0));
+            Some(vec![(x0, y0), (x1, y0), (x1, y1), (x0, y1)])
+        }
+        LiveBalloonBody::ChamferRect { rect, chamfer, concave, .. } => {
+            let geo = chamfer_body_geometry(*rect, *chamfer, ConcaveOrFlat { concave: *concave });
+            let mut poly = Vec::with_capacity(20);
+            for corner in geo.corners {
+                poly.push(corner.a);
+                if geo.scoop > 0.05 {
+                    for t in [0.25, 0.5, 0.75] {
+                        poly.push(quad_point(corner.a, corner.ctrl, corner.b, t));
+                    }
+                }
+                poly.push(corner.b);
+            }
+            Some(poly)
+        }
+        _ => None,
+    }
+}
+
+/// The nearest positive intersection of a ray `origin + s * dir` with a closed polygon: returns
+/// `(s, outward normal of the hit edge)` for the first hit with `s >= min_dist`.
+fn ray_polygon_hit(poly: &[P], origin: [f64; 2], dir: [f64; 2], min_dist: f64) -> Option<(f64, [f64; 2])> {
+    let n = poly.len();
+    if n < 3 {
+        return None;
+    }
+    let mut best = f64::INFINITY;
+    let mut normal = [0.0, 0.0];
+    for i in 0..n {
+        let a = poly[i];
+        let b = poly[(i + 1) % n];
+        let ex = b.0 - a.0;
+        let ey = b.1 - a.1;
+        let denom = dir[0] * ey - dir[1] * ex;
+        if denom.abs() < 1e-12 {
+            continue;
+        }
+        let qx = a.0 - origin[0];
+        let qy = a.1 - origin[1];
+        let s = (qx * ey - qy * ex) / denom;
+        let u = (qx * dir[1] - qy * dir[0]) / denom;
+        if s >= min_dist && (0.0..=1.0).contains(&u) && s < best {
+            best = s;
+            let len = (ex * ex + ey * ey).sqrt().max(1e-9);
+            let mut nrm = (ey / len, -ex / len);
+            let mx = (a.0 + b.0) * 0.5 - origin[0];
+            let my = (a.1 + b.1) * 0.5 - origin[1];
+            if nrm.0 * mx + nrm.1 * my < 0.0 {
+                nrm = (-nrm.0, -nrm.1);
+            }
+            normal = [nrm.0, nrm.1];
+        }
+    }
+    best.is_finite().then_some((best, normal))
+}
+
 /// ChamferRect body: narration / system plaque with 45-degree beveled or inward-scooped corners.
 ///
 /// `offset` maps `0..8` to the dragged bevel endpoints and `8..12` to the dragged bevel bends, so
@@ -1741,21 +1812,13 @@ fn tail_base_inset(balloon: &LiveBalloon) -> f64 {
 fn tail_wall_half_extent(balloon: &LiveBalloon, mouth: [f64; 2], normal: [f64; 2]) -> Option<f64> {
     match &balloon.body {
         LiveBalloonBody::Rect { .. } | LiveBalloonBody::ChamferRect { .. } => {
-            let r = balloon.body.rect();
-            let cx = r[0] + r[2] * 0.5;
-            let cy = r[1] + r[3] * 0.5;
-            let rx = (r[2] * 0.5).abs().max(1.0);
-            let ry = (r[3] * 0.5).abs().max(1.0);
-            let chamfer = match &balloon.body {
-                LiveBalloonBody::ChamferRect { chamfer, .. } => chamfer.abs().max(0.0),
-                _ => 0.0,
-            };
-            let extent = if normal[0].abs() >= normal[1].abs() {
-                ry - (mouth[1] - cy).abs() - chamfer
-            } else {
-                rx - (mouth[0] - cx).abs() - chamfer
-            };
-            Some(extent.max(0.0))
+            // Walk the actual straight-sided outline instead of subtracting the chamfer from a
+            // box: a mouth seated on a bevel keeps its real ledge length and never collapses.
+            let poly = rect_family_polygon(balloon)?;
+            let tangent = [-normal[1], normal[0]];
+            let plus = ray_polygon_hit(&poly, mouth, tangent, 0.5).map(|(s, _)| s);
+            let minus = ray_polygon_hit(&poly, mouth, [-tangent[0], -tangent[1]], 0.5).map(|(s, _)| s);
+            Some(plus.unwrap_or(0.0).min(minus.unwrap_or(0.0)).max(0.0))
         }
         _ => None,
     }
@@ -1935,7 +1998,7 @@ fn build_single_tail_path(balloon: &LiveBalloon, t: &LiveBalloonTail) -> (Option
 /// wobble moves every knot by a few px, so the tail is welded to the nearest point of the contour
 /// that is actually drawn. The normal keeps the analytic orientation (outward), so the tip-side
 /// logic in [`build_single_tail_path`] is unchanged.
-fn nearest_mouth_on_noisy_body(path: &Path, fallback: [f64; 2], fallback_normal: [f64; 2]) -> ([f64; 2], [f64; 2]) {
+pub fn nearest_mouth_on_noisy_body(path: &Path, fallback: [f64; 2], fallback_normal: [f64; 2]) -> ([f64; 2], [f64; 2]) {
     let rings = crate::flatten::flatten_path(path, UNION_TOL);
     let Some(ring) = rings.first() else { return (fallback, fallback_normal) };
     let pts = &ring.pts;
@@ -2774,15 +2837,23 @@ fn resample_catmull_rom_half(pts: &[P]) -> Vec<P> {
 /// and tapered grain ribbons without per-vertex white noise or `PathOp::Intersect`.
 fn build_pencil_ink_subpaths(balloon: &LiveBalloon, welded_base: &Path, detached: &[Subpath]) -> Vec<Subpath> {
     let preset = resolve_balloon_brush_preset(balloon);
-    let strands = preset.as_ref().map(|p| u32::from(p.strand_count).clamp(2, 7)).unwrap_or_else(|| balloon.pencil_strands.clamp(2, 7));
+    let base_strands = preset.as_ref().map(|p| u32::from(p.strand_count).clamp(2, 7)).unwrap_or_else(|| balloon.pencil_strands.clamp(2, 7));
     let roughness = preset.as_ref().map(|p| f64::from(p.coherent_roughness).clamp(0.0, 1.0)).unwrap_or_else(|| balloon.pencil_roughness.clamp(0.0, 1.0));
     let grain_freq = preset.as_ref().map(|p| f64::from(p.grain_frequency).clamp(2.0, 64.0)).unwrap_or(14.0);
 
     let sw = style_stroke_width(balloon);
     let disp_scale = style_dispersion_scale(balloon);
-    let w0 = sw * (0.48 + 0.14 * (1.0 - ((strands as f64 - 2.0) / 5.0).clamp(0.0, 1.0)));
-    let half_w0 = (w0 * 0.5).max(0.45);
-    let a_rough = sw * disp_scale * (0.25 + 1.1 * roughness);
+    // §1.3: `Width` is the dispersion corridor, not the graphite thickness. One strand stays a
+    // realistic pencil hairline scaled by the document PPI and the pearl size, while a wider
+    // `Width` adds more strands inside `±sw / 2` (up to `PENCIL_STRAND_CEILING`) instead of
+    // inflating every strand into a blob.
+    let (min_side, dpi_scale) = pencil_scale(balloon);
+    let w_strand = (1.6 * dpi_scale * (min_side / 900.0).sqrt()).clamp(0.55, min_side / 24.0);
+    let half_w0 = (w_strand * 0.5).max(0.35);
+    let strand_gap = (w_strand * 1.35).max(0.5);
+    let corridor_strands = (sw / strand_gap).ceil() as u32;
+    let strands = corridor_strands.clamp(base_strands, PENCIL_STRAND_CEILING);
+    let a_rough = (w_strand * (0.45 + 0.9 * roughness) + sw * 0.10 * disp_scale).min(sw * 0.45);
     let seed = balloon.noise_seed() ^ 0x517C_C1B7;
     let h_thresh = 0.14 * half_w0;
     let grain_amp = 0.25 + 0.75 * roughness;
@@ -2803,7 +2874,11 @@ fn build_pencil_ink_subpaths(balloon: &LiveBalloon, welded_base: &Path, detached
 
         for k in 0..strands {
             let pass_seed = seed ^ (k.wrapping_mul(0x9E37_79B9) ^ (s_idx as u32).wrapping_mul(0x85EB_CA6B));
-            let bias_k = ((k as f64) - (strands as f64 - 1.0) * 0.5) * disp_scale * (0.38 * w0 + 0.55 * roughness);
+            // Even lanes across the corridor `±sw / 2`, jittered per strand so the extra passes do
+            // not read as mechanical stripes; the arc phases below already differ per strand.
+            let lane = if strands > 1 { (k as f64) / (f64::from(strands) - 1.0) - 0.5 } else { 0.0 };
+            let lane_jitter = (hash_f64(pass_seed, 5) - 0.5) * (sw / f64::from(strands).max(1.0)) * 0.45;
+            let bias_k = (lane * sw + lane_jitter) * disp_scale;
             let phi0 = hash_f64(pass_seed, 1) * TAU;
             let phi1 = hash_f64(pass_seed, 2) * TAU;
             let phi2 = hash_f64(pass_seed, 3) * TAU;
@@ -2817,7 +2892,7 @@ fn build_pencil_ink_subpaths(balloon: &LiveBalloon, welded_base: &Path, detached
                 // Adaptive resampling (~1.5 px per station, 120..320 points) keeps sharp
                 // tail-seam corners instead of a fixed 48-station sweep; capping the total
                 // keeps multi-strand passes cheap.
-                let stations: usize = ((arc_len / 1.5).round().clamp(120.0, 320.0)) as usize;
+                let stations: usize = ((arc_len / 1.5).round().clamp(24.0, 320.0)) as usize;
                 let mut raw_pts = Vec::with_capacity(stations + 1);
                 let mut gates = Vec::with_capacity(stations + 1);
 
@@ -2840,14 +2915,16 @@ fn build_pencil_ink_subpaths(balloon: &LiveBalloon, welded_base: &Path, detached
                     } else {
                         0.0
                     };
-                    // 1.0 on a straight run, ~0.1 at a hairpin.
+                    // 1.0 on a straight run, ~0.1 at a hairpin. From a 45° chamfer up the gate is
+                    // squared so the wobble/overshoot dies instead of firing a whisker.
                     let gate = (1.0 - turn / std::f64::consts::PI).clamp(0.10, 1.0);
+                    let damp = if turn >= 0.78 { (gate * gate).max(0.05) } else { gate };
                     gates.push(gate);
                     let disp = bias_k
                         + a_rough
-                            * gate
+                            * damp
                             * (0.55 * (TAU * (2.0 * u) + phi0).sin() + 0.30 * (TAU * (5.0 * u) + phi1).sin() + 0.15 * (TAU * (11.0 * u) + phi2).sin());
-                    let tang_shift = gate
+                    let tang_shift = damp
                         * if t < 0.08 {
                             -overshoot * (1.0 - t / 0.08)
                         } else if t > 0.92 {
@@ -2932,7 +3009,7 @@ fn build_pencil_ink_subpaths(balloon: &LiveBalloon, welded_base: &Path, detached
                 for (i, &h) in widths.iter().enumerate() {
                     // A sharp (>~45°) bend folds the two sides of a ribbon onto each other;
                     // start a fresh piece there instead of letting it cross into a loop.
-                    let sharp_turn = i > 0 && i + 1 < m && smooth_gates.get(i).copied().unwrap_or(1.0) < 0.75;
+                    let sharp_turn = i > 0 && i + 1 < m && smooth_gates.get(i).copied().unwrap_or(1.0) <= 0.78;
                     if h >= h_thresh && !sharp_turn {
                         if run_start.is_none() {
                             run_start = Some(i);
@@ -2949,6 +3026,20 @@ fn build_pencil_ink_subpaths(balloon: &LiveBalloon, welded_base: &Path, detached
     }
 
     out_subpaths
+}
+
+/// Performance ceiling for auto-added Pencil strands: a wide `Width` spreads many graphite
+/// passes across its corridor, but the pass count must stay bounded on gigapixel canvases.
+const PENCIL_STRAND_CEILING: u32 = 24;
+
+/// `(min_side, dpi_scale)` for Pencil geometry: the balloon's smaller side in document pixels and
+/// the document PPI relative to the 72 DPI authoring reference. Older files carry `stroke_dpi = 0`
+/// and keep the historical 72 DPI thickness.
+fn pencil_scale(balloon: &LiveBalloon) -> (f64, f64) {
+    let [_, _, w, h] = balloon.body.rect();
+    let min_side = w.abs().min(h.abs()).max(1.0);
+    let dpi = if balloon.stroke_dpi.is_finite() && balloon.stroke_dpi > 1.0 { f64::from(balloon.stroke_dpi) } else { 72.0 };
+    (min_side, (dpi / 72.0).clamp(1.0, 12.0))
 }
 
 /// `BalloonLineStyle::Pencil`: coherent multi-pass graphite sketch ribbons along the welded contour.
@@ -3816,7 +3907,7 @@ impl LiveBalloonGeom for LiveBalloon {
         let ry = (r[3] * 0.5).abs().max(1.0);
 
         match &self.body {
-            LiveBalloonBody::Rect { .. } | LiveBalloonBody::ChamferRect { .. } => {
+            LiveBalloonBody::Rect { .. } => {
                 let cos = angle.cos();
                 let sin = angle.sin();
                 let sx = rx / cos.abs().max(1e-6);
@@ -3827,6 +3918,21 @@ impl LiveBalloonGeom for LiveBalloon {
                 let nx = if sx < sy { cos.signum() } else { 0.0 };
                 let ny = if sy <= sx { sin.signum() } else { 0.0 };
                 ([px, py], [nx, ny])
+            }
+            LiveBalloonBody::ChamferRect { .. } => {
+                // Follow the bevels: cast the radial ray at the sampled chamfer polygon.
+                let (cos, sin) = (angle.cos(), angle.sin());
+                if let Some(poly) = rect_family_polygon(self)
+                    && let Some((s, n)) = ray_polygon_hit(&poly, [cx, cy], [cos, sin], 1e-6)
+                {
+                    return ([cx + cos * s, cy + sin * s], n);
+                }
+                let sx = rx / cos.abs().max(1e-6);
+                let sy = ry / sin.abs().max(1e-6);
+                let s = sx.min(sy);
+                let nx = if sx < sy { cos.signum() } else { 0.0 };
+                let ny = if sy <= sx { sin.signum() } else { 0.0 };
+                ([cx + cos * s, cy + sin * s], [nx, ny])
             }
             LiveBalloonBody::Cloud { cusp_bite, .. } => {
                 let base_factor = 1.0 - cusp_bite.clamp(0.0, 0.5) * 0.35;
@@ -4597,13 +4703,13 @@ pub fn balloon_to_linework_strokes(b: &LiveBalloon) -> Vec<LiveVectorStroke> {
 
                 let is_sharp = if len1 > 1e-4 && len2 > 1e-4 {
                     let cos_a = (v1.0 * v2.0 + v1.1 * v2.1) / (len1 * len2);
-                    cos_a < 0.94 // a bend of more than about 20°: keep burst/spiky tips as corners
+                    cos_a < 0.96 // ~16°: keep burst/spiky tips and ChamferRect bevels as corners
                 } else {
                     false
                 };
 
                 let dist = (curr.x - pts[last_idx].x).hypot(curr.y - pts[last_idx].y);
-                if is_sharp || dist >= 10.0 {
+                if is_sharp || dist >= 6.0 {
                     simplified.push((curr, is_sharp));
                     last_idx = i;
                 }
@@ -4667,7 +4773,24 @@ pub fn balloon_to_linework_strokes(b: &LiveBalloon) -> Vec<LiveVectorStroke> {
                 1.0
             };
 
-            nodes.push(SaiPoint { p: (k0.anchor.x, k0.anchor.y), pressure: base_pressure, density: 1.0, corner: is_tail_tip || !is_curved });
+            // Corner when the tangents really break (straight↔arc at ChamferRect bevels too),
+            // not merely because a segment is straight.
+            let incoming = {
+                let c = (k0.anchor.x - k0.in_ctrl.x, k0.anchor.y - k0.in_ctrl.y);
+                if c.0.hypot(c.1) > 1e-6 { c } else { (k0.anchor.x - subpath.knots[(i + n - 1) % n].anchor.x, k0.anchor.y - subpath.knots[(i + n - 1) % n].anchor.y) }
+            };
+            let outgoing = {
+                let c = (k0.out_ctrl.x - k0.anchor.x, k0.out_ctrl.y - k0.anchor.y);
+                if c.0.hypot(c.1) > 1e-6 { c } else { (k1.anchor.x - k0.anchor.x, k1.anchor.y - k0.anchor.y) }
+            };
+            let (il, ol) = (incoming.0.hypot(incoming.1), outgoing.0.hypot(outgoing.1));
+            let bend = if il > 1e-6 && ol > 1e-6 {
+                let cos = ((incoming.0 * outgoing.0 + incoming.1 * outgoing.1) / (il * ol)).clamp(-1.0, 1.0);
+                cos < 0.985
+            } else {
+                false
+            };
+            nodes.push(SaiPoint { p: (k0.anchor.x, k0.anchor.y), pressure: base_pressure, density: 1.0, corner: is_tail_tip || bend });
 
             // The intermediate points on the Bézier curve.
             if is_curved {
@@ -6164,7 +6287,10 @@ mod tests {
         let mut has_right = false;
         for sp in &ribbons {
             assert!(sp.closed && sp.op == PathOp::Combine);
-            assert!(sp.knots.len() >= 3 && sp.knots.len() <= 220, "individual ribbon chunk stays broken: {}", sp.knots.len());
+            // A hairline pass (§1.3: each strand is a realistic pencil width) legitimately stays
+            // contiguous along a smooth wall such as the tail side (~236 knots); the cap only
+            // rejects a ribbon that wraps the whole 2 * 320 + 1 knot sweep.
+            assert!(sp.knots.len() >= 3 && sp.knots.len() <= 480, "individual ribbon chunk stays broken: {}", sp.knots.len());
             for k in &sp.knots {
                 assert!(k.anchor.x.is_finite() && k.anchor.y.is_finite());
                 assert!(k.anchor.x > -200.0 && k.anchor.x < 500.0 && k.anchor.y > -200.0 && k.anchor.y < 440.0, "no whisker spike: {:?}", k.anchor);

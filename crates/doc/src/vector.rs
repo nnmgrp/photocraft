@@ -1038,6 +1038,10 @@ pub struct LiveBalloon {
     pub brush_preset_id: Option<String>,
     #[serde(default = "default_stroke_width")]
     pub stroke_width: f64,
+    /// Document resolution the Pencil stroke was authored at (0 = unknown, treated as 72 DPI).
+    /// `#[serde(default)]` keeps every older `.pcraft` file valid.
+    #[serde(default)]
+    pub stroke_dpi: f32,
     #[serde(default = "default_true")]
     pub auto_merge_overlapping: bool,
     /// Optional ID of the `TextLayer` paired with this chamber (`Stories` link).
@@ -1224,6 +1228,7 @@ impl Default for LiveBalloon {
             custom_svg_contour: None,
             brush_preset_id: None,
             stroke_width: 3.0,
+            stroke_dpi: 0.0,
             auto_merge_overlapping: true,
             linked_text_layer: None,
             auto_follow_text: true,

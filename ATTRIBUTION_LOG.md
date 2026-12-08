@@ -23,6 +23,8 @@ Ports from `wilwal2020/photocraft`, branch `photoshop-parity-0.23`, into this re
 
 | GPU | Hard-edged gradient (LUT 13 строк, `glut`), planner/lower | `wilwal2020/photocraft@2cd950798` | wilwal2020 | MIT OR Apache-2.0 | `crates/gpu/src/plan/{lower,planner,tests}.rs`, `crates/gpu/src/compose.wgsl`, `crates/gpu/tests/it/parity.rs` |
 
+| TDR | `DeviceLossRestart`: после потери устройства и сохранения в crash recovery — запуск нового процесса с сохранёнными файлами | `wilwal2020/photocraft@3ee1f3181` | wilwal2020 | MIT OR Apache-2.0 | `crates/ui-egui/src/gpu_status.rs`, `crates/ui-egui/src/services.rs`, `apps/photocraft/src/main.rs` |
+
 ## Не перенесено
 
 - `DeviceLossRestart` (TDR-перезапуск) и idle/minimized автосейв (`3ee1f3181`, `0bf3fcbf6`): требуют

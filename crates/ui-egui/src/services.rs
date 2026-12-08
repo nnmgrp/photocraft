@@ -544,6 +544,10 @@ pub type LastUpdateFn = fn() -> Option<Result<String, String>>;
 /// vendor and device ids ([`Services::video_memory`]).
 pub type VideoMemoryFn = Box<dyn Fn(u32, u32) -> Option<(u64, u64)>>;
 
+/// Ask the shell to start PhotoCraft again after the window's graphics device was lost
+/// ([`crate::gpu_status::DeviceLossRestart`]).
+pub type RestartAfterDeviceLossFn = Box<dyn Fn(crate::gpu_status::DeviceLossRestart)>;
+
 /// Platform services injected by the app binary (file dialogs, codecs), keeping this crate free of
 /// I/O dependencies.
 #[derive(Default)]
@@ -555,6 +559,9 @@ pub struct Services {
     /// The graphics memory the system leaves this process on the canvas's card (Windows), read
     /// by `gpu_memory` to warn and keep less there while other programs hold it.
     pub video_memory: Option<VideoMemoryFn>,
+    /// Called once the unsaved work is in crash recovery after a device loss; the shell starts
+    /// a fresh process with the saved documents.
+    pub restart_after_device_loss: Option<RestartAfterDeviceLossFn>,
     /// Decode a file's bytes into a document (PSD, PNG, JPEG, …).
     pub import: Option<ImportFn>,
     /// Encode a document for a file name (format chosen by extension).

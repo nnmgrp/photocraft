@@ -554,6 +554,10 @@ fn main() -> eframe::Result {
     let app_created = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let created_in_callback = app_created.clone();
     let started_sentinel = sentinel.clone();
+    // The window's graphics device was lost: what to start again with once it has closed
+    // (`gpu_status::DeviceLossRestart`).
+    let device_loss: std::sync::Arc<std::sync::Mutex<Option<photocraft_ui_egui::gpu_status::DeviceLossRestart>>> = Default::default();
+    let device_loss_in_callback = device_loss.clone();
     let result = eframe::run_native(
         "PhotoCraft",
         options,
@@ -689,6 +693,10 @@ fn main() -> eframe::Result {
             if app.agent_link.mcp_flag {
                 app.services.launcher_agents = Some(agent_link::launcher_watch(&cc.egui_ctx));
                 app.services.video_memory = tablet::video_memory_service();
+                let restart_slot = device_loss_in_callback.clone();
+                app.services.restart_after_device_loss = Some(Box::new(move |restart| {
+                    *restart_slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(restart);
+                }));
             }
             if let Some((listener, token, _)) = control {
                 app.agent_link.launch_flags = true;
@@ -808,6 +816,20 @@ fn main() -> eframe::Result {
             }
         } else {
             s.finish();
+        }
+    }
+    // The window's device was lost: start a fresh process with the documents that were saved.
+    if let Some(restart) = device_loss.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() {
+        log::error!("restarting after the graphics device was lost: {}", restart.reason);
+        match std::env::current_exe() {
+            Ok(exe) => {
+                let launched = std::process::Command::new(exe).arg("--").args(&restart.reopen).spawn();
+                match launched {
+                    Ok(_) => return Ok(()),
+                    Err(error) => log::error!("could not restart PhotoCraft after the graphics device was lost: {error}"),
+                }
+            }
+            Err(error) => log::error!("could not find PhotoCraft to restart it: {error}"),
         }
     }
     // Retry in a fresh process: winit event loops cannot be recreated reliably in-process.

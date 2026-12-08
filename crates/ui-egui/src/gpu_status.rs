@@ -94,6 +94,10 @@ pub fn check_window(app: &mut PhotocraftApp, ctx: &egui::Context) {
     match save_for_recovery(app) {
         Ok(()) => {
             app.window_recovery_retry = None;
+            let reopen = app.session.documents().iter().filter(|d| !d.is_dirty()).filter_map(|d| d.path.clone()).collect();
+            if let Some(request) = app.services.restart_after_device_loss.as_mut() {
+                request(DeviceLossRestart { reason: reason.clone(), reopen });
+            }
             app.allow_close = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
@@ -116,6 +120,16 @@ pub fn check_window(app: &mut PhotocraftApp, ctx: &egui::Context) {
             }
         }
     }
+}
+
+/// What the shell needs to start PhotoCraft again after the window's device was lost.
+/// Adapted from wilwal2020/photocraft@3ee1f3181 (MIT OR Apache-2.0).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DeviceLossRestart {
+    /// The fault, as the log names it.
+    pub reason: String,
+    /// Files of the open documents without unsaved changes, to open again.
+    pub reopen: Vec<String>,
 }
 
 /// Seconds between attempts to save unsaved work for recovery after the window's device was lost.

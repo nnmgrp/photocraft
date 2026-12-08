@@ -1,3 +1,4 @@
+// Adapted from wilwal2020/photocraft@2cd950798 (MIT OR Apache-2.0)
 use super::types::Unsupported;
 use super::{Adjustment, BlendMode, Fill, Gradient, Layer, LayerContent, Pattern, StrokePosition, ToneSpace, Transfer, adjust, lut3d_len};
 
@@ -291,7 +292,10 @@ pub fn adjustment_program(adj: &Adjustment, transfer: Transfer, depth: photocraf
             p[0][0] = if *reverse { 1.0 } else { 0.0 };
             p[0][1] = if *dither { 1.0 } else { 0.0 };
             let s4: Vec<(f32, [f32; 4])> = stops.iter().map(|(t, c)| (*t, [c[0], c[1], c[2], 1.0])).collect();
-            let rows = lut_rows(|r, t| if s4.is_empty() { t } else { sample_stops4(&s4, t)[r] }, 3);
+            let sample = |t: f32| if s4.is_empty() { [t, t, t, 1.0] } else { sample_stops4(&s4, t) };
+            let mut rows = lut_rows(|r, t| sample(t)[r], 3);
+            // Checked when planned (`check_gradient_stops`).
+            add_edges(&mut rows, &gradient_edges(stops.iter().map(|s| s.0)).unwrap_or_default(), sample);
             (13, p, Some(rows))
         }
         Adjustment::ColorBalance { shadows, midtones, highlights, preserve_luminosity } => {
@@ -341,30 +345,99 @@ pub fn adjustment_program(adj: &Adjustment, transfer: Transfer, depth: photocraf
     }
 }
 
-/// A gradient's colour and alpha as four 4096-entry LUT rows (`lut_tex`).
+/// A gradient's colour and alpha as four 4096-entry LUT rows (`lut_tex`), with its hard edges
+/// ([`add_edges`]).
 pub(super) fn gradient_rows(g: &Gradient) -> Vec<[f32; 4096]> {
+    let sample = |t: f32| photocraft_compose::effects::sample_gradient(g, t);
     let mut rows = vec![[0.0f32; 4096]; 4];
     for k in 0..4096 {
-        let v = photocraft_compose::effects::sample_gradient(g, k as f32 / 4095.0);
+        let v = sample(k as f32 / 4095.0);
         for (ch, row) in rows.iter_mut().enumerate() {
             row[k] = v[ch];
         }
     }
+    // Checked when planned (`check_gradient_stops`).
+    let edges = gradient_edges(g.stops.iter().map(|s| s.0).chain(g.opacity_stops.iter().map(|s| s.0))).unwrap_or_default();
+    add_edges(&mut rows, &edges, sample);
     rows
 }
 
-/// Linear interpolation between LUT entries cannot preserve a discontinuity. Let the canvas
-/// use the CPU oracle for coincident stops, including opacity stops and unsorted fill ramps
-/// (which `gradient_fill::Ramp` sorts). Check only ramps we will sample: cached fills and
-/// disabled effects can still use the GPU.
-pub(super) fn check_gradient_stops<T>(stops: &[(f32, T)]) -> Result<(), Unsupported> {
-    let mut positions: Vec<f32> = stops.iter().map(|s| s.0).collect();
-    positions.sort_by(f32::total_cmp);
-    // A 4096-entry LUT cannot keep two stops that fall in the same entry apart (#3053).
-    if positions.windows(2).any(|w| (w[1] - w[0]).abs() < 1.0 / 4095.0) {
-        return Err(Unsupported("coincident gradient stops (composited on the CPU)".into()));
+/// The LUT rows past the four colour rows that keep a gradient's hard edges (`glut` in
+/// compose.wgsl): where in each step an edge falls (-1: none), then the colour just before it and
+/// just after it.
+pub const EDGE_ROW: usize = 4;
+pub const EDGE_ROWS: usize = 13;
+/// How far either side of an edge its two colours are read.
+const EDGE_EPS: f32 = 2e-6;
+
+/// Where a gradient has hard edges: runs of stops (colour and opacity together, in any order)
+/// closer than one LUT step, each as (first, last). Linear interpolation between LUT entries
+/// would soften them, so [`add_edges`] keeps them. Two edges in one step can't be kept apart:
+/// those (rare) composite on the CPU (#3053).
+pub(super) fn gradient_edges(positions: impl IntoIterator<Item = f32>) -> Result<Vec<(f32, f32)>, Unsupported> {
+    const STEP: f32 = 1.0 / 4095.0;
+    let mut p: Vec<f32> = positions.into_iter().filter(|t| t.is_finite()).map(|t| t.clamp(0.0, 1.0)).collect();
+    p.sort_by(f32::total_cmp);
+    let crowded = || Unsupported("gradient stops crowded into one step (composited on the CPU)".into());
+    let mut edges: Vec<(f32, f32)> = Vec::new();
+    let mut i = 0;
+    while i < p.len() {
+        let mut j = i;
+        while j + 1 < p.len() && p[j + 1] - p[j] < STEP {
+            j += 1;
+        }
+        if j > i {
+            if p[j] - p[i] >= STEP {
+                return Err(crowded());
+            }
+            edges.push((p[i], p[j]));
+        }
+        i = j + 1;
     }
-    Ok(())
+    // At most one edge per step, and one step clear of each other's (an edge on an entry marks
+    // the steps either side).
+    if edges.windows(2).any(|w| (w[1].0 + w[1].1) * 0.5 - (w[0].0 + w[0].1) * 0.5 < STEP * 2.0) {
+        return Err(crowded());
+    }
+    Ok(edges)
+}
+
+/// Adds the [`EDGE_ROWS`] layout to four colour `rows` (padded to four) for `edges` from
+/// [`gradient_edges`], `sample` giving the colour at a position. Nothing without edges.
+pub(super) fn add_edges(rows: &mut Vec<[f32; 4096]>, edges: &[(f32, f32)], sample: impl Fn(f32) -> [f32; 4]) {
+    if edges.is_empty() {
+        return;
+    }
+    rows.resize(EDGE_ROW, [0.0; 4096]);
+    rows.push([-1.0; 4096]);
+    rows.resize(EDGE_ROWS, [0.0; 4096]);
+    for &(lo, hi) in edges {
+        let (before, after) = (sample((lo - EDGE_EPS).max(0.0)), sample((hi + EDGE_EPS).min(1.0)));
+        let x = (lo + hi) * 0.5 * 4095.0;
+        let k = x.round();
+        // On an entry: the step before ends at it, the step after starts at it.
+        let marks: Vec<(usize, f32)> = if (x - k).abs() < 1e-3 {
+            let k = k as usize;
+            [(k > 0).then(|| (k - 1, 1.0)), (k < 4095).then_some((k, 0.0))].into_iter().flatten().collect()
+        } else {
+            vec![(x.floor() as usize, x - x.floor())]
+        };
+        for (i, at) in marks {
+            if i >= 4096 {
+                continue;
+            }
+            rows[EDGE_ROW][i] = at;
+            for ch in 0..4 {
+                rows[EDGE_ROW + 1 + ch][i] = before[ch];
+                rows[EDGE_ROW + 5 + ch][i] = after[ch];
+            }
+        }
+    }
+}
+
+/// Whether the GPU can draw these stops (colour and opacity together): see [`gradient_edges`].
+pub(super) fn check_gradient_stops(positions: impl IntoIterator<Item = f32>) -> Result<(), Unsupported> {
+    gradient_edges(positions).map(|_| ())
 }
 
 /// Mode index used by the shader (declaration order of [`BlendMode`]).

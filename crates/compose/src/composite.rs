@@ -1,3 +1,4 @@
+// Adapted from wilwal2020/photocraft@2cd950798 (MIT OR Apache-2.0)
 use super::content::{channel_weights, empty_in, render_content, restore_channels, surface_to_buffer};
 use super::ctx::Ctx;
 use super::extents::{effects_frame, mask_k, mask_vals, recycle_mask, shapeless_stroke_bounds};

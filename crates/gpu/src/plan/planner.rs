@@ -1,3 +1,4 @@
+// Adapted from wilwal2020/photocraft@2cd950798 (MIT OR Apache-2.0)
 use super::lower::{
     Paint, adjustment_on_gpu, adjustment_program, check_gradient_stops, gradient_rows, pack_screentone_pass, placement, single_content_pass, stroke_widths,
     style_index,
@@ -188,8 +189,7 @@ fn check_effect_gradients(items: &[&Effect]) -> Result<(), Unsupported> {
             _ => None,
         };
         if let Some(gradient) = gradient {
-            check_gradient_stops(&gradient.stops)?;
-            check_gradient_stops(&gradient.opacity_stops)?;
+            check_gradient_stops(gradient.stops.iter().map(|s| s.0).chain(gradient.opacity_stops.iter().map(|s| s.0)))?;
         }
     }
     Ok(())
@@ -795,8 +795,7 @@ impl<'a> Planner<'a> {
                 p.color = [rgb[0], rgb[1], rgb[2], c.alpha];
             }
             Fill::Gradient { stops, opacity_stops, angle, scale, style, reverse, offset, dither, .. } => {
-                check_gradient_stops(stops)?;
-                check_gradient_stops(opacity_stops)?;
+                let edges = super::lower::gradient_edges(stops.iter().map(|s| s.0).chain(opacity_stops.iter().map(|s| s.0)))?;
                 p.gradient = true;
                 // compose::render_fill: whole-pixel end points (fill_layout).
                 let (angle, scale, offset) = photocraft_compose::fill_layout::gradient_layout(*style, *angle, *scale, *offset, frame);
@@ -813,13 +812,15 @@ impl<'a> Planner<'a> {
                     return Err(Unsupported("too many gradient fills to plan for the GPU (composited on the CPU)".into()));
                 }
                 let ramp = photocraft_compose::gradient_fill::Ramp::new(f);
+                let sample = |t: f32| ramp.as_ref().map_or([0.0; 4], |r| r.sample(t));
                 let mut rows = vec![[0.0f32; 4096]; 4];
                 for k in 0..4096 {
-                    let v = ramp.as_ref().map_or([0.0; 4], |r| r.sample(k as f32 / 4095.0));
+                    let v = sample(k as f32 / 4095.0);
                     for (ch, row) in rows.iter_mut().enumerate() {
                         row[k] = v[ch];
                     }
                 }
+                super::lower::add_edges(&mut rows, &edges, sample);
                 p.lut = Some(rows);
             }
             // Pattern fills fall back to the CPU compositor (see `check`).
@@ -870,7 +871,7 @@ impl<'a> Planner<'a> {
             return Err(Unsupported(format!("{} on CMYK/Lab channels (evaluated on the CPU)", adj.label())));
         }
         if let Adjustment::GradientMap { stops, .. } = adj {
-            check_gradient_stops(stops)?;
+            check_gradient_stops(stops.iter().map(|s| s.0))?;
         }
         let mut p = Pass::new(Kernel::Adjust, 0);
         p.a = Some(src);

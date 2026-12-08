@@ -1,3 +1,4 @@
+// Adapted from wilwal2020/photocraft@2cd950798 (MIT OR Apache-2.0)
 // PhotoCraft GPU compositor kernels.
 //
 // Every pass renders one chunk of the canvas into a straight-alpha RGBA32F accumulator, reading
@@ -110,6 +111,27 @@ fn lut(row: i32, v: f32) -> f32 {
     let j = min(i + 1, 4095);
     let f = x - f32(i);
     return textureLoad(lut_tex, vec2(i, row), 0).r * (1.0 - f) + textureLoad(lut_tex, vec2(j, row), 0).r * f;
+}
+
+// A gradient's LUT: as `lut`, keeping its hard edges when it has the 13-row layout
+// (plan::lower::add_edges): row 4 is where in each step an edge falls (-1: none), rows 5-8 and
+// 9-12 the colour just before and just after it.
+fn glut(row: i32, v: f32) -> f32 {
+    if (textureDimensions(lut_tex).y < 13u) { return lut(row, v); }
+    let x = clamp(v, 0.0, 1.0) * 4095.0;
+    let i = i32(floor(x));
+    let e = textureLoad(lut_tex, vec2(i, 4), 0).r;
+    if (e < 0.0) { return lut(row, v); }
+    let f = x - f32(i);
+    // On the edge itself, the colour before it (as the CPU's stop search).
+    if (f <= e) {
+        let before = textureLoad(lut_tex, vec2(i, 5 + row), 0).r;
+        if (e <= 0.0) { return before; }
+        return mix(textureLoad(lut_tex, vec2(i, row), 0).r, before, f / e);
+    }
+    let after = textureLoad(lut_tex, vec2(i, 9 + row), 0).r;
+    if (e >= 1.0) { return after; }
+    return mix(after, textureLoad(lut_tex, vec2(min(i + 1, 4095), row), 0).r, (f - e) / (1.0 - e));
 }
 
 fn gray(c: vec3<f32>) -> f32 { return 0.299 * c.r + 0.587 * c.g + 0.114 * c.b; }
@@ -813,7 +835,7 @@ fn adjust(c: vec3<f32>) -> vec3<f32> {
         case 13: {                                                             // Gradient map (driven by the W3C luminosity)
             var t = lum(c);
             if (p0.x > 0.5) { t = 1.0 - t; }
-            var o = vec3(lut(0, t), lut(1, t), lut(2, t));
+            var o = vec3(glut(0, t), glut(1, t), glut(2, t));
             if (p0.y > 0.5) { o = clamp(o + bayer4(adj_px) / 255.0, vec3(0.0), vec3(1.0)); }
             return o;
         }
@@ -880,7 +902,7 @@ fn dither_noise(d: vec2<i32>) -> f32 {
 fn layer_texel(d: vec2<i32>) -> vec4<f32> {
     if ((op.flags & F_GRADIENT) != 0u) {
         let t = gradient_t(d);
-        var c = vec4(lut(0, t), lut(1, t), lut(2, t), lut(3, t));
+        var c = vec4(glut(0, t), glut(1, t), glut(2, t), glut(3, t));
         // p2.w: dither (gradient fills), rounded to p2.z levels on integer documents.
         if (op.p2.w > 0.5) {
             var rgb = clamp(c.rgb + (dither_noise(d) - 0.5) / 255.0, vec3(0.0), vec3(1.0));
@@ -921,7 +943,8 @@ fn fs_content(in: VOut) -> @location(0) vec4<f32> {
 fn fs_mask(in: VOut) -> @location(0) vec4<f32> {
     let p = local(in.pos);
     var c = textureLoad(tex_a, p, 0);
-    c.a = c.a * mask_value(doc_px(p));
+    let m = mask_value(doc_px(p));
+    c.a = c.a * m;
     return c;
 }
 
@@ -1238,7 +1261,7 @@ fn fx_color(d: vec2<i32>) -> vec4<f32> {
     let kind = i32(op.p2.z);
     if (kind == 1) {
         let t = gradient_t(d);
-        return vec4(lut(0, t), lut(1, t), lut(2, t), lut(3, t));
+        return vec4(glut(0, t), glut(1, t), glut(2, t), glut(3, t));
     }
     if (kind == 2) {
         return pattern_sample(d);
@@ -1324,7 +1347,7 @@ fn fs_fxpaint(in: VOut) -> @location(0) vec4<f32> {
         let k = min(m * op.p0.x, 1.0) * op.opacity;
         if (k <= 0.0) { return dst; }
         let t = 1.0 - clamp(m, 0.0, 1.0);
-        return fx_composite(d, dst, vec4(lut(0, t), lut(1, t), lut(2, t), lut(3, t) * k));
+        return fx_composite(d, dst, vec4(glut(0, t), glut(1, t), glut(2, t), glut(3, t) * k));
     }
     let k = m * op.opacity;
     if (k <= 0.0) { return dst; }

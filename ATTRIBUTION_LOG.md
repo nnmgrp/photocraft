@@ -21,12 +21,14 @@ Ports from `wilwal2020/photocraft`, branch `photoshop-parity-0.23`, into this re
 
 | Автосейв | Пробуждение кадра к сроку автосейва и опрос фоновой записи | `wilwal2020/photocraft@22a206c49` | wilwal2020 | MIT OR Apache-2.0 | `crates/ui-egui/src/prefs/prefs_ui/save.rs` |
 
+| GPU | Hard-edged gradient (LUT 13 строк, `glut`), planner/lower | `wilwal2020/photocraft@2cd950798` | wilwal2020 | MIT OR Apache-2.0 | `crates/gpu/src/plan/{lower,planner,tests}.rs`, `crates/gpu/src/compose.wgsl`, `crates/gpu/tests/it/parity.rs` |
+
 ## Не перенесено
 
 - `DeviceLossRestart` (TDR-перезапуск) и idle/minimized автосейв (`3ee1f3181`, `0bf3fcbf6`): требуют
   `window_gpu` и обвязки перезапуска в `main.rs`.
-- Коммит 2 (`486a6b5e0` без timelapse, `193b07cf2`, `9bba20756`, `2cd950798`): GPU-путь кистей,
-  `paint/render.rs`, `planner`/`lower`/`compose.wgsl`, hard-edged gradient.
+- GPU-путь крупных кистей из `486a6b5e0` (`paint/render.rs`, +351) не перенесён: 6 глубоких
+  конфликтов в растрировании.
 - `prefetch` (параллельное кодирование слоёв с потолком `PREFETCH_BYTES`) из `e75fc2148`
   требует полей `Ex::pre_pixels` / `Ex::pre_masks` и вызова из `psd_export/document.rs`,
   которых нет на `manga/glm`; перенос отложен до отдельного шага.

@@ -20,9 +20,13 @@ fn nested_pass_through_groups_with_clipped_layers_are_not_planned_exponentially(
 }
 
 #[test]
-fn stops_closer_than_one_lut_step_stay_on_the_cpu() {
-    assert!(check_gradient_stops(&[(0.4999_f32, ()), (0.5, ())]).is_err());
-    assert!(check_gradient_stops(&[(0.0_f32, ()), (1.0, ())]).is_ok());
+fn hard_edges_plan_on_the_gpu_and_only_crowded_stops_stay_on_the_cpu() {
+    assert!(check_gradient_stops([0.0_f32, 1.0]).is_ok());
+    assert!(check_gradient_stops([0.0_f32, 0.5, 0.5, 1.0]).is_ok(), "a hard edge");
+    assert!(check_gradient_stops([0.5_f32, 0.4999, 1.0, 0.0]).is_ok(), "within one step, in any order");
+    assert!(check_gradient_stops([0.5_f32, 0.5002, 0.5004]).is_err(), "a run longer than one step");
+    assert!(check_gradient_stops([0.5_f32, 0.5, 0.5001, 0.5001]).is_ok(), "one edge");
+    assert!(check_gradient_stops([0.5_f32, 0.5, 0.50035, 0.50035]).is_err(), "two edges a step apart");
 }
 
 #[test]

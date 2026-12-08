@@ -723,25 +723,6 @@ pub fn panel(ui: &mut egui::Ui, st: &mut KakeamiPanelUi, target: Option<&Kakeami
 
         ui.separator();
 
-        ui.horizontal_wrapped(|ui| {
-            let mut pencil = st.config.finish_mode == "pencil";
-            if ui.checkbox(&mut pencil, "Shibufude Pencil").changed() {
-                st.config.finish_mode = if pencil { "pencil".into() } else { "clean".into() };
-                edited = true;
-            }
-            if ui.checkbox(&mut st.config.one_bit_mode, "1-bit B&W").changed() {
-                edited = true;
-            }
-            if ui.checkbox(&mut st.dpi_sync, "DPI Sync").changed() {
-                edited = true;
-            }
-            if ui.checkbox(&mut st.clipped, "Clip").changed() {
-                edited = true;
-            }
-        });
-
-        ui.separator();
-
         // 3. Actions: wrapped so `New Kakeami Layer` / `Rasterize` move to the next line on a
         // narrow dock instead of clipping on the right (ТЗ-2 Задача 2).
         ui.horizontal_wrapped(|ui| {

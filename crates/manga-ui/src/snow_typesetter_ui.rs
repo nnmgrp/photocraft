@@ -1773,7 +1773,7 @@ impl TypesetterUi {
             let styles = ui.style_mut();
             styles.text_styles.insert(egui::TextStyle::Body, egui::FontId::monospace(12.0));
             ui.visuals_mut().selection.bg_fill = crate::snow_typer_style::TyperStyle::get(ui.ctx()).blue;
-            ui.visuals_mut().widgets.inactive.bg_fill = Color32::WHITE;
+            ui.visuals_mut().widgets.inactive.bg_fill = if t.is_light() { Color32::WHITE } else { t.field };
             let avail_w = ui.available_width().max(10.0);
             ui.set_max_width(avail_w);
             ui.spacing_mut().extra_text_line_spacing = SCRIPT_LINE_SPACING;

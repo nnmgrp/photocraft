@@ -1362,7 +1362,9 @@ fn ray_polygon_hit(poly: &[P], origin: [f64; 2], dir: [f64; 2], min_dist: f64) -
         let qy = a.1 - origin[1];
         let s = (qx * ey - qy * ex) / denom;
         let u = (qx * dir[1] - qy * dir[0]) / denom;
-        if s >= min_dist && (0.0..=1.0).contains(&u) && s < best {
+        // A ray grazing a 45° chamfer vertex can land at u = -0.0 or 1.0000000001 from f64
+        // rounding; without the epsilon the wall extent collapses to 0 there.
+        if s >= min_dist && (-1e-6..=1.0 + 1e-6).contains(&u) && s < best {
             best = s;
             let len = (ex * ex + ey * ey).sqrt().max(1e-9);
             let mut nrm = (ey / len, -ex / len);
@@ -2847,8 +2849,7 @@ fn build_pencil_ink_subpaths(balloon: &LiveBalloon, welded_base: &Path, detached
     // realistic pencil hairline scaled by the document PPI and the pearl size, while a wider
     // `Width` adds more strands inside `±sw / 2` (up to `PENCIL_STRAND_CEILING`) instead of
     // inflating every strand into a blob.
-    let (min_side, dpi_scale) = pencil_scale(balloon);
-    let w_strand = (1.6 * dpi_scale * (min_side / 900.0).sqrt()).clamp(0.55, min_side / 24.0);
+    let w_strand = pencil_w_strand(balloon);
     let half_w0 = (w_strand * 0.5).max(0.35);
     let strand_gap = (w_strand * 1.35).max(0.5);
     let corridor_strands = (sw / strand_gap).ceil() as u32;
@@ -3040,6 +3041,15 @@ fn pencil_scale(balloon: &LiveBalloon) -> (f64, f64) {
     let min_side = w.abs().min(h.abs()).max(1.0);
     let dpi = if balloon.stroke_dpi.is_finite() && balloon.stroke_dpi > 1.0 { f64::from(balloon.stroke_dpi) } else { 72.0 };
     (min_side, (dpi / 72.0).clamp(1.0, 12.0))
+}
+
+/// Graphite thickness of one Pencil strand: scaled by PPI and the chamber's smaller side, but
+/// never wider than 75% of the `Width` corridor — a 1.5–4 px `Width` must stay a hairline even on
+/// a 600 DPI page, instead of inflating every strand into a 13 px blob.
+fn pencil_w_strand(balloon: &LiveBalloon) -> f64 {
+    let (min_side, dpi_scale) = pencil_scale(balloon);
+    let sw = style_stroke_width(balloon);
+    (1.6 * dpi_scale * (min_side / 900.0).sqrt()).clamp(0.55, min_side / 24.0).min((sw * 0.75).max(0.55))
 }
 
 /// `BalloonLineStyle::Pencil`: coherent multi-pass graphite sketch ribbons along the welded contour.
@@ -6303,6 +6313,16 @@ mod tests {
             }
         }
         assert!(has_left && has_right);
+    }
+
+    #[test]
+    fn pencil_strand_width_is_capped_by_width_at_600_dpi() {
+        let balloon = |stroke_width: f64| LiveBalloon { stroke_dpi: 600.0, stroke_width, ..LiveBalloon::default() };
+        let thin = pencil_w_strand(&balloon(2.0));
+        let wide = pencil_w_strand(&balloon(40.0));
+        assert!(thin <= 1.6, "a 2 px Width must stay a hairline at 600 DPI: {thin}");
+        assert!(thin >= 0.55);
+        assert!(wide > thin, "a wide Width must allow thicker graphite: {wide} vs {thin}");
     }
 
     #[test]

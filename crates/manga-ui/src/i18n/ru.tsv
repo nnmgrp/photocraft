@@ -44,6 +44,7 @@
 	Auto	Авто
 	Size:	Размер:
 	Preset:	Набор:
+	Preset & Grid	Пресет и сетка
 	Preset	Набор
 	Type:	Текст:
 	Style	Стиль
@@ -482,6 +483,7 @@ layers	Fill:	Заливка:
 	Batch balloons from script (one line per balloon):	Пакет баллонов по сценарию (по строке на баллон):
 	Brush contrast:	Контраст кисти:
 	Brush preset:	Пресет кисти:
+	Brush preset (experimental)	Пресет кисти (экспериментально)
 	Chamfer size:	Размер фаски:
 	Corner scoop:	Вырез углов:
 	Dash duty:	Заполнение штриха:

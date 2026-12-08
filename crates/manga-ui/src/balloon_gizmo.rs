@@ -514,8 +514,14 @@ fn apply_drag(updated: &mut LiveBalloon, drag: &BalloonGizmoDrag, dx: f64, dy: f
 fn apply_tail_drag(updated: &mut LiveBalloon, drag: &BalloonGizmoDrag, dx: f64, dy: f64, cur_doc: [f64; 2]) {
     match drag.hit {
         GizmoHit::TailTip { tail_id, .. } => {
-            if let Some(t) = updated.tails.iter_mut().find(|t| t.id == tail_id) {
-                t.tip = [t.tip[0] + dx, t.tip[1] + dy];
+            // The handle is drawn at the clamped `eff_tip`; base the drag on it so a short tail
+            // (tip inside/close to the body) follows the pointer without an initial offset jump.
+            if let Some(init_t) = drag.initial_balloon.tails.iter().find(|t| t.id == tail_id) {
+                let contour = balloon_body_contour(&drag.initial_balloon);
+                let g = photocraft_vector::balloon::resolve_tail_geometry_with(&drag.initial_balloon, init_t, &contour);
+                if let Some(t) = updated.tails.iter_mut().find(|t| t.id == tail_id) {
+                    t.tip = [g.eff_tip[0] + dx, g.eff_tip[1] + dy];
+                }
             }
         }
         GizmoHit::TailBend { tail_id, .. } => {

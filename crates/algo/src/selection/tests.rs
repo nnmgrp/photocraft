@@ -1,3 +1,5 @@
+// Adapted from wilwal2020/photocraft@e632a22ceb4f8808b1223a9a3ab9ff6815b9441b (MIT OR Apache-2.0)
+
 #[test]
 fn color_matcher_bvh_and_transparency() {
     let red = [1.0, 0.0, 0.0, 1.0];
@@ -91,6 +93,31 @@ fn color_matcher_tree_matches_brute_force() {
     }
 }
 use super::*;
+
+/// The tile-by-tile Load Transparency makes exactly the selection the plane path does: soft
+/// alpha, opaque tiles, empty ones, pixels past the canvas, at each depth; a layer without
+/// alpha is left to the plane path.
+#[test]
+fn alpha_selection_matches_the_alpha_plane() {
+    let area = Rect::new(0, 0, 700, 300);
+    for fmt in [PixelFormat::RGBA8, PixelFormat::RGBA16, PixelFormat::RGBA32F] {
+        let mut layer = Surface::new(fmt);
+        layer.fill_rect(Rect::new(0, 0, 600, 260), &[1.0, 0.0, 0.0, 1.0]);
+        layer.fill_rect(Rect::new(40, 20, 90, 50), &[0.0, 0.0, 1.0, 0.37]);
+        layer.fill_rect(Rect::new(650, 280, 900, 400), &[0.0, 1.0, 0.0, 0.8]);
+        layer.fill_rect(Rect::new(-50, -50, 10, 10), &[0.0, 0.0, 0.0, 0.0]);
+        let mut px = vec![[0.0f32; 4]; area.width() as usize * area.height() as usize];
+        layer.read_rgba_into(area, &mut px);
+        let plane: Vec<f32> = px.iter().map(|p| p[3]).collect();
+        let want = combine(None, &plane, area, SelectionMode::Replace).unwrap();
+        let got = alpha_selection(&layer, area).unwrap();
+        assert_eq!(mask_from_surface(Some(&got), area), mask_from_surface(Some(&want), area), "{fmt:?}");
+        assert_eq!(got.tile_count(), want.tile_count(), "{fmt:?}");
+    }
+    assert_eq!(alpha_selection(&Surface::new(PixelFormat::RGBA8), area).map(|s| s.tile_count()), Some(0), "nothing selected");
+    assert!(alpha_selection(&Surface::new(PixelFormat::GRAY8), area).is_none(), "no alpha");
+    assert!(alpha_selection(&Surface::with_default(PixelFormat::RGBA8, &[1.0; 4]), area).is_none(), "opaque where untouched");
+}
 
 fn img(w: usize, h: usize, f: impl Fn(usize, usize) -> [f32; 4]) -> Vec<[f32; 4]> {
     (0..h).flat_map(|y| (0..w).map(move |x| (x, y))).map(|(x, y)| f(x, y)).collect()

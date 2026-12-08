@@ -1,3 +1,5 @@
+// Adapted from wilwal2020/photocraft@e632a22ceb4f8808b1223a9a3ab9ff6815b9441b (MIT OR Apache-2.0)
+
 //! Selection algorithms on coverage masks (`w × h` row-major `f32` in
 //! `0..=1` over an area): magic wand / flood regions, colour range,
 //! modify (expand, contract, border, smooth, feather), anti-aliased lasso,
@@ -129,6 +131,105 @@ fn surface_from_masks(area: Rect, new: &[f32], prev: Option<&[f32]>, f: impl Fn(
     });
     s.put_tiles(built.into_iter().flatten());
     s
+}
+
+/// The selection Load Layer Mask (⌘-click on a mask thumbnail) makes from the gray `mask` over
+/// `area`: each pixel's value, as [`combine`] makes it from the mask's plane, but built tile by
+/// tile from the mask's own tiles; where it stores none, its default (a reveal-all mask selects
+/// everything). The plane cost a 6486 × 7000 page about 100 ms (user report: selecting from a
+/// layer lagged).
+pub fn gray_selection(mask: &Surface, area: Rect) -> Surface {
+    let mut s = Surface::new(PixelFormat::GRAY8);
+    let ts = TILE_SIZE as usize;
+    let n = mask.channels().max(1);
+    // Where the mask stores no tile it reads as its default (a reveal-all mask is white there).
+    let rest = coverage8(mask.default_pixel().first().copied().unwrap_or(0.0));
+    let solid = (rest > 0).then(|| s.solid_tile(&[f32::from(rest) / 255.0]));
+    let blank = s.solid_tile(&[0.0]);
+    let coords: Vec<TileCoord> = area.tiles().collect();
+    let built = par_map(coords.len(), |k| {
+        let tc = coords.get(k)?;
+        let tr = tc.rect().intersect(&area);
+        if mask.tile(*tc).is_none() {
+            // Part of a tile at the area's edge keeps the outside unselected.
+            return match &solid {
+                Some(t) if tr == tc.rect() => Some((*tc, Arc::clone(t))),
+                Some(_) => Some((*tc, edge_tile(&blank, *tc, tr, rest))),
+                None => None,
+            };
+        }
+        let span = tr.width() as usize;
+        let mut v = Vec::new();
+        mask.read_region_into(tr, &mut v);
+        let mut tile = Arc::clone(&blank);
+        let mut data = Arc::make_mut(&mut tile).bytes_mut();
+        let mut hi = 0u8;
+        for (y, row) in (tr.y0..tr.y1).zip(v.chunks_exact((span * n).max(1))) {
+            let o = (y - tc.ty * TILE_SIZE) as usize * ts + (tr.x0 - tc.tx * TILE_SIZE) as usize;
+            let Some(dst) = data.get_mut(o..o + span) else { continue };
+            for (d, p) in dst.iter_mut().zip(row.chunks_exact(n)) {
+                *d = coverage8(p.first().copied().unwrap_or(0.0));
+                hi = hi.max(*d);
+            }
+        }
+        drop(data);
+        (hi > 0).then_some((*tc, tile))
+    });
+    s.put_tiles(built.into_iter().flatten());
+    s
+}
+
+/// A blank GRAY8 tile with `tr` (inside the tile `tc`) set to `value`.
+fn edge_tile(blank: &Arc<photocraft_raster::Tile>, tc: TileCoord, tr: Rect, value: u8) -> Arc<photocraft_raster::Tile> {
+    let ts = TILE_SIZE as usize;
+    let mut tile = Arc::clone(blank);
+    let mut data = Arc::make_mut(&mut tile).bytes_mut();
+    for y in tr.y0..tr.y1 {
+        let o = (y - tc.ty * TILE_SIZE) as usize * ts + (tr.x0 - tc.tx * TILE_SIZE) as usize;
+        if let Some(dst) = data.get_mut(o..o + tr.width() as usize) {
+            dst.fill(value);
+        }
+    }
+    drop(data);
+    tile
+}
+
+/// The selection Load Transparency (⌘-click on a layer thumbnail) makes from `layer` over
+/// `area`: each pixel's alpha, as [`combine`] makes it from the alpha plane, but built tile by tile
+/// from the layer's own tiles. A canvas-sized plane first cost a 22 MP page about 350 MB of
+/// buffers (user report: Photoshop's is faster). `None` for a layer whose untouched pixels aren't
+/// transparent (no alpha, or another default): read it as a plane then. Nothing selected is a
+/// surface with no tiles.
+pub fn alpha_selection(layer: &Surface, area: Rect) -> Option<Surface> {
+    if !layer.format().alpha || layer.default_pixel().last().copied() != Some(0.0) {
+        return None;
+    }
+    let mut s = Surface::new(PixelFormat::GRAY8);
+    let ts = TILE_SIZE as usize;
+    let coords: Vec<TileCoord> = layer.tiles().map(|(c, _)| *c).filter(|c| !c.rect().intersect(&area).is_empty()).collect();
+    let (full, blank) = (s.solid_tile(&[1.0]), s.solid_tile(&[0.0]));
+    let built = par_map(coords.len(), |k| {
+        let tc = coords.get(k)?;
+        let tr = tc.rect().intersect(&area);
+        let span = tr.width() as usize;
+        let mut px = vec![[0.0f32; 4]; span * tr.height() as usize];
+        layer.read_rgba_into(tr, &mut px);
+        let mut tile = Arc::clone(&blank);
+        let mut data = Arc::make_mut(&mut tile).bytes_mut();
+        let (mut lo, mut hi) = (if tr == tc.rect() { u8::MAX } else { 0 }, 0u8);
+        for (y, row) in (tr.y0..tr.y1).zip(px.chunks_exact(span.max(1))) {
+            let o = (y - tc.ty * TILE_SIZE) as usize * ts + (tr.x0 - tc.tx * TILE_SIZE) as usize;
+            let Some(dst) = data.get_mut(o..o + span) else { continue };
+            for (d, p) in dst.iter_mut().zip(row) {
+                *d = coverage8(p[3]);
+            }
+            (lo, hi) = dst.iter().fold((lo, hi), |(lo, hi), b| (lo.min(*b), hi.max(*b)));
+        }
+        drop(data);
+        (hi > 0).then(|| (*tc, if lo == u8::MAX { Arc::clone(&full) } else { tile }))
+    });
+    s.put_tiles(built.into_iter().flatten());
+    Some(s)
 }
 
 /// Builds a GRAY8 selection surface from a mask over `area` (missing samples are 0).
@@ -485,12 +586,34 @@ fn region_by_rule(
     if bx0 == usize::MAX {
         return None;
     }
+    let fringe = |x: usize, y: usize| {
+        let p = img[y * w + x];
+        fringe_coverage((distance.rgb(p, target) - tol) as f32, f32::from(p[3].min(target[3])))
+    };
+    Some(region_from_marks(&marks, w, h, area, (bx0, by0, bx1, by1), anti_alias, Some(&fringe)))
+}
+
+/// The [`Region`] of `marks` (row-major over `area`, `w` × `h`; non-zero = in) whose marked
+/// pixels lie in the inclusive box `(bx0, by0, bx1, by1)`. With `anti_alias`, edge pixels blend
+/// with their 3×3 neighbourhood, adding one pixel of fringe.
+/// `fringe`, when given, is the coverage of an unmarked pixel `(x, y)` touching the region (the
+/// Magic Wand's: by how far its colour is past the tolerance); without it edge pixels blend with
+/// their 3×3 neighbourhood (the Fill tool's region).
+pub(crate) fn region_from_marks(
+    marks: &[u8],
+    w: usize,
+    h: usize,
+    area: Rect,
+    (bx0, by0, bx1, by1): (usize, usize, usize, usize),
+    anti_alias: bool,
+    fringe: Option<&(dyn Fn(usize, usize) -> u8 + Sync)>,
+) -> Region {
     // One pixel of fringe for anti-aliasing, clamped to the area.
     let pad = anti_alias as usize;
     let (x0, y0) = (bx0.saturating_sub(pad), by0.saturating_sub(pad));
     let (x1, y1) = ((bx1 + 1 + pad).min(w), (by1 + 1 + pad).min(h));
     let bw = x1 - x0;
-    let at = |x: usize, y: usize| marks[y * w + x];
+    let at = |x: usize, y: usize| marks.get(y * w + x).copied().unwrap_or(0);
     let mut mask = vec![0u8; bw * (y1 - y0)];
     let fill_row = |yy: usize, out: &mut [u8]| {
         let y = y0 + yy;
@@ -498,11 +621,33 @@ fn region_by_rule(
             let x = x0 + xx;
             let v = at(x, y);
             *o = v;
-            // Same rule as `magic_wand`: the region stays fully selected; a pixel just outside
-            // it gets a fringe by how far its colour is past the tolerance.
-            if anti_alias && v == 0 && touches_region(x, y, w, h, |nx, ny| at(nx, ny) != 0) {
-                let p = img[y * w + x];
-                *o = fringe_coverage((distance.rgb(p, target) - tol) as f32, f32::from(p[3].min(target[3])));
+            if !anti_alias {
+                continue;
+            }
+            if let Some(fringe) = fringe {
+                // Same rule as `magic_wand`: the region stays fully selected; a pixel just outside
+                // it gets a fringe by how far its colour is past the tolerance.
+                if v == 0 && touches_region(x, y, w, h, |nx, ny| at(nx, ny) != 0) {
+                    *o = fringe(x, y);
+                }
+                continue;
+            }
+            // Same rule as `antialias`: edge pixels blend with their 3×3 neighbourhood; neighbours
+            // outside the area count as the pixel itself.
+            let mut sum = 0u32;
+            let mut edge = false;
+            for dy in -1i32..=1 {
+                for dx in -1i32..=1 {
+                    let (nx, ny) = (x as i32 + dx, y as i32 + dy);
+                    let n = if nx < 0 || ny < 0 || nx >= w as i32 || ny >= h as i32 { v } else { at(nx as usize, ny as usize) };
+                    edge |= n != v;
+                    sum += n as u32;
+                }
+            }
+            if edge {
+                let avg = sum as f32 / (9.0 * 255.0);
+                let f = if v > 127 { 0.5 + 0.5 * avg } else { 0.5 * avg };
+                *o = (f * 255.0).round() as u8;
             }
         }
     };
@@ -514,7 +659,7 @@ fn region_by_rule(
     #[cfg(target_arch = "wasm32")]
     mask.chunks_mut(bw).enumerate().for_each(|(yy, row)| fill_row(yy, row));
     let bbox = Rect::new(area.x0 + x0 as i32, area.y0 + y0 as i32, area.x0 + x1 as i32, area.y0 + y1 as i32);
-    Some(Region { bbox, mask })
+    Region { bbox, mask }
 }
 
 /// Combines a [`Region`] with the current selection, touching only the region's box (outside it

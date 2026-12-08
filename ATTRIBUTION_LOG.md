@@ -27,8 +27,9 @@ Ports from `wilwal2020/photocraft`, branch `photoshop-parity-0.23`, into this re
 
 - `DeviceLossRestart` (TDR-перезапуск) и idle/minimized автосейв (`3ee1f3181`, `0bf3fcbf6`): требуют
   `window_gpu` и обвязки перезапуска в `main.rs`.
-- GPU-путь крупных кистей из `486a6b5e0` (`paint/render.rs`, +351) не перенесён: 6 глубоких
-  конфликтов в растрировании.
+- GPU-путь крупных кистей из `486a6b5e0` (`paint/render.rs`, +351): файл опирается на более новый
+  paint-крейт — `falloff_shaped`, `render_stroke_clipped`, `Tile::write_region`,
+  `read_samples(&[u8])`, `CovTile::new(nc)`. Без переноса этих API целиком не собирается.
 - `prefetch` (параллельное кодирование слоёв с потолком `PREFETCH_BYTES`) из `e75fc2148`
   требует полей `Ex::pre_pixels` / `Ex::pre_masks` и вызова из `psd_export/document.rs`,
   которых нет на `manga/glm`; перенос отложен до отдельного шага.

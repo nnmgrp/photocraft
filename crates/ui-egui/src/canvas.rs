@@ -106,7 +106,7 @@ pub(crate) use start_screen::start_screen_drop_hint;
 pub(crate) use strokes::multiple_color_target;
 pub use strokes::paint_target;
 pub(crate) use strokes::{
-    ClonePreviewCache, CommittedStroke, LiveStroke, cancel_mixer_on_context_change, freehand_tool, spread_ms, strokes_live, unsmoothed_line,
+    ClonePreviewCache, CommittedStroke, LiveStroke, cancel_mixer_on_context_change, drop_stroke, freehand_tool, spread_ms, strokes_live, unsmoothed_line,
 };
 use strokes::{
     HOLD_REPEAT_MS, draw_clone_preview, feed_live_stroke, live_stroke_busy, pointer_button_modifiers, pointer_moves, stroke_wants_time, tap_at_peak_pressure,
@@ -1253,7 +1253,7 @@ fn handle_canvas_tool_stroke(
     // and a click (or a long press that never moved) just ends it.
     let physical_right = app.services.right_button_down.as_ref().is_some_and(|f| f());
     let right_down = ui.input(|i| i.pointer.secondary_down()) || physical_right;
-    if (strokes_live(tool) || crate::fill_tool_ui::acts_on_press(app, tool))
+    if (strokes_live(tool) || crate::fill_tool_ui::acts_on_press(app, tool) || crate::fill_tool_ui::drags(app, tool))
         && !right_down
         && !input.menu_dismiss_press
         && app.drag.is_none()
@@ -1275,6 +1275,16 @@ fn handle_canvas_tool_stroke(
         // The action already happened on press. Remember it so the release's `clicked` cannot
         // replay it (a second wand click would land inside the new selection and deselect it).
         app.press_handled = true;
+    }
+    // Smart Fill: the left button pressed while the right one paints fills there (user request).
+    if right_down
+        && ui.input(|i| i.pointer.primary_pressed())
+        && let Some(p) = ui.input(|i| i.pointer.interact_pos()).filter(|p| rect.contains(*p))
+    {
+        crate::fill_tool_ui::chord(app, xf.to_doc(p));
+    }
+    if app.fill_chord_resume {
+        chord_drag_and_release(app, ui, input);
     }
     let press_stroke = app.press_stroke;
     let press_handled = app.press_handled;
@@ -1327,7 +1337,7 @@ fn handle_canvas_tool_stroke(
         let down_at_start = !press_this_frame && (gesture_active_before || buttons.started);
         let mut positions = if app.brush_resize.is_some() {
             response.interact_pointer_pos().into_iter().collect()
-        } else if freehand_tool(tool) {
+        } else if freehand_tool(tool) || crate::fill_tool_ui::drags(app, tool) {
             pointer_moves(&events, button, down_at_start)
         } else if buttons.dragged {
             response.interact_pointer_pos().into_iter().collect()
@@ -1504,6 +1514,23 @@ fn transform_press_release(
         // The id first: reading the viewport inside `data_mut` would wait on its own lock.
         let id = transform_press_id(ctx);
         ctx.data_mut(|m| m.remove::<bool>(id));
+    }
+}
+
+/// Both buttons still held after a both-buttons fill (`fill_tool_ui::chord`): a drag fills on as
+/// the Fill tool's does (user request); the left button let go ends it.
+fn chord_drag_and_release(app: &mut PhotocraftApp, ui: &egui::Ui, input: &CanvasToolInput<'_>) {
+    let xf = input.xf;
+    let (left_down, left_up) = ui.input(|i| (i.pointer.primary_down(), i.pointer.primary_released()));
+    let moves: Vec<Pos2> = ui.input(|i| i.events.iter().filter_map(|e| if let egui::Event::PointerMoved(p) = e { Some(*p) } else { None }).collect());
+    if left_down || left_up {
+        for p in &moves {
+            let d = xf.to_doc(*p);
+            crate::fill_tool_ui::chord_drag(app, d[0], d[1]);
+        }
+    }
+    if left_up || !left_down {
+        crate::fill_tool_ui::chord_release(app);
     }
 }
 
@@ -2219,7 +2246,7 @@ fn draw_default_tool_cursor(app: &mut PhotocraftApp, ui: &mut egui::Ui, input: &
         crate::tool_feedback::draw_badge(painter, p, b, tool == Tool::QuickSelection);
     }
     // ⇧ after a stroke: the straight line a click would paint (#257).
-    crate::stroke_constraint::draw_line_preview(app, painter, xf, p, tool, held.shift);
+    crate::stroke_constraint::draw_line_preview(app, painter, xf, p, crate::fill_tool_ui::line_tool(app, tool), held.shift);
 }
 
 struct CanvasTailInput<'a> {

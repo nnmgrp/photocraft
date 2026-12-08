@@ -1,3 +1,5 @@
+// Adapted from wilwal2020/photocraft@2cd95079829760f21dbdd38923706ce8f3f34d18 (MIT OR Apache-2.0)
+
 //! Select menu and selection tools: Magic Wand, Color Range, Modify
 //! (expand/contract/border/smooth/feather), Grow, Similar, Lasso.
 //! Selections are grayscale coverage surfaces clipped to the canvas.
@@ -99,53 +101,60 @@ fn current_mask(doc: &Document) -> (Rect, Vec<f32>) {
 /// so a white alpha stays one region instead of breaking up along the RGB underneath.
 fn shown_gray(s: &Session) -> Option<(Rect, Vec<[u8; 4]>)> {
     let st = s.active()?;
+    let area = st.doc.bounds();
+    Some((area, sel::rgba8_image(shown_gray_surface(st)?, area)))
+}
+
+/// The one-channel surface behind [`shown_gray`] (the Eyedropper samples it too).
+pub(crate) fn shown_gray_surface(st: &crate::DocState) -> Option<&photocraft_raster::Surface> {
     let doc = &st.doc;
-    let area = doc.bounds();
     let v = &st.channel_view;
     let colors_off = v.visible_colors(crate::channel_cmds::color_count(doc)) == 0;
-    let surf = if let Some((mask, crate::mask_view_cmds::MaskViewMode::Gray)) = v.shown_layer_mask(doc) {
-        &mask.surface
+    if let Some((mask, crate::mask_view_cmds::MaskViewMode::Gray)) = v.shown_layer_mask(doc) {
+        Some(&mask.surface)
     } else if colors_off {
         if let Some(i) = (0..doc.channels.len()).find(|i| v.alpha_shown(*i)) {
-            &doc.channels[i].surface
+            Some(&doc.channels[i].surface)
         } else if let Some(q) = doc.quick_mask.as_ref().filter(|_| !v.quick_mask_hidden) {
-            &q.surface
+            Some(&q.surface)
         } else if let Some((mask, _)) = v.shown_layer_mask(doc) {
-            &mask.surface
+            Some(&mask.surface)
         } else {
-            &st.active_layer.and_then(|id| doc.layer(id))?.mask.as_ref()?.surface
+            Some(&st.active_layer.and_then(|id| doc.layer(id))?.mask.as_ref()?.surface)
         }
     } else {
-        return None;
-    };
-    Some((area, sel::rgba8_image(surf, area)))
+        None
+    }
 }
 
 /// 8-bit RGBA of the active layer (or the composite with `all_layers`) over the canvas.
-pub(crate) fn sample_rgba8(s: &Session, all_layers: bool) -> Result<(Rect, Vec<[u8; 4]>)> {
+pub(crate) fn sample_rgba8(s: &Session, all_layers: bool) -> Result<(Rect, std::sync::Arc<Vec<[u8; 4]>>)> {
     let d = s.active().ok_or(EngineError::NoDocument)?;
     let area = d.doc.bounds();
     let layer = d.active_layer.and_then(|id| d.doc.layer(id)).and_then(|l| l.surface());
     match (all_layers, layer) {
-        (false, Some(surf)) => Ok((area, sel::rgba8_image(surf, area))),
-        _ => {
-            let q = |v: f32| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-            Ok((area, photocraft_compose::render(&d.doc, area).px.iter().map(|p| p.map(q)).collect()))
-        }
+        (false, Some(surf)) => Ok((area, std::sync::Arc::new(sel::rgba8_image(surf, area)))),
+        // The composite, kept between clicks while the layers don't change.
+        _ => Ok((area, crate::cmd::manga_cmds::fill_tool::kept_composite(s, &d.doc, area))),
     }
 }
 
 fn magic_wand(s: &mut Session, p: &Value) -> Result<Value> {
     let (x, y) = (f(p, "x", 0.0).floor() as i32, f(p, "y", 0.0).floor() as i32);
     let gray = shown_gray(s);
-    // With the Fill tool's options (Close Gap, Area Scaling, Refer, a drag's gesture) the wand
-    // selects what that fill would fill, as Clip Studio's Auto Select does.
-    let fill_like = ["closeGap", "areaScaling", "reference", "gesture"].iter().any(|k| p.get(*k).is_some_and(|v| !v.is_null()));
+    // With the Fill tool's options (Close Gap, Area Scaling, Refer) the wand selects what that
+    // fill would fill, as Clip Studio's Auto Select does.
+    let fill_like = ["closeGap", "areaScaling", "reference"].iter().any(|k| p.get(*k).is_some_and(|v| !v.is_null()));
+    let gesture = match p.get("gesture") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(g)) if !g.is_empty() && g.len() <= 64 => Some(g.clone()),
+        Some(_) => return Err(EngineError::BadParams { cmd: "select.magicWand".into(), msg: "`gesture` must be a short string".into() }),
+    };
     let m = mode(p);
     let region = if fill_like && gray.is_none() {
         let mut fp = p.clone();
         if let Some(o) = fp.as_object_mut() {
-            // The wand's tolerance is in levels (0-255), the fill's in percent.
+            // The wand's tolerance is in levels (0–255), the fill's in percent.
             o.insert("tolerance".into(), json!((f(p, "tolerance", 32.0) / 2.55).clamp(0.0, 100.0)));
             if !o.contains_key("reference") {
                 o.insert("reference".into(), json!(if b(p, "sampleAllLayers", false) { "all" } else { "layer" }));
@@ -155,16 +164,37 @@ fn magic_wand(s: &mut Session, p: &Value) -> Result<Value> {
         crate::cmd::manga_cmds::fill_tool::region(s, &fp)?
     } else {
         let (area, img) = match gray {
-            Some(plane) => plane,
+            Some((area, plane)) => (area, std::sync::Arc::new(plane)),
             None => sample_rgba8(s, b(p, "sampleAllLayers", false))?,
         };
+        let tolerance = f(p, "tolerance", 32.0);
+        let at = area.contains(x, y).then(|| (y - area.y0) as usize * area.width() as usize + (x - area.x0) as usize).and_then(|i| img.get(i)).copied();
+        // A drag on from the click (user report: it only went on with Close Gap set): each
+        // further area the pointer reaches is added when it is like the one clicked and not
+        // selected by the drag yet.
+        let doc_id = s.active().map(|d| d.doc.id);
+        if let (Some(g), Some(doc)) = (&gesture, doc_id) {
+            use crate::cmd::manga_cmds::fill_tool::Seen;
+            let like = |a: [u8; 4], c: [u8; 4]| a.iter().zip(&c).all(|(a, c)| f32::from(a.abs_diff(*c)) <= tolerance);
+            match crate::cmd::manga_cmds::fill_tool::gesture_seen(s, g, doc, x, y) {
+                Seen::Done => return Ok(json!({ "selected": s.active().is_some_and(|d| d.doc.selection.is_some()), "added": false })),
+                Seen::Like(c) if !at.is_some_and(|a| like(a, c)) => {
+                    return Ok(json!({ "selected": s.active().is_some_and(|d| d.doc.selection.is_some()), "added": false }));
+                }
+                _ => {}
+            }
+        }
         // Subtract and Intersect grow the region from the seed through the selection only (#11779).
         // A global match (Contiguous off) ignores the limit, so it skips the full-area mask.
         let contiguous = b(p, "contiguous", true);
         let within = (contiguous && matches!(m, SelectionMode::Subtract | SelectionMode::Intersect))
             .then(|| s.active().and_then(|st| st.doc.selection.as_ref()).map(|sel| sel::mask_from_surface(Some(sel), area)))
             .flatten();
-        sel::wand_region_within(&img, area, (x, y), f(p, "tolerance", 32.0), contiguous, b(p, "antiAlias", true), within.as_deref())
+        let region = sel::wand_region_within(&img, area, (x, y), tolerance, contiguous, b(p, "antiAlias", true), within.as_deref());
+        if let (Some(g), Some(doc)) = (&gesture, doc_id) {
+            crate::cmd::manga_cmds::fill_tool::gesture_record(s, g, doc, at, region.as_ref());
+        }
+        region
     };
     if region.is_none() && p.get("gesture").is_some_and(|g| !g.is_null()) {
         // A drag reaching an area it already selected (or one unlike the first): no step.

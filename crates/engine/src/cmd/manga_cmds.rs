@@ -25,6 +25,8 @@ pub mod vector_curve;
 pub struct MangaSessionState {
     pub typesetter: TypesetterState,
     pub(crate) fill_reference: std::sync::Mutex<Option<fill_tool::ReferenceCache>>,
+    /// The composite over black, for the fills that leave the paper out (`fill_tool::over_nothing`).
+    pub(crate) fill_reference_dark: std::sync::Mutex<Option<fill_tool::ReferenceCache>>,
     pub(crate) fill_gesture: std::sync::Mutex<Option<fill_tool::Gesture>>,
     pub timelapse: timelapse::recorder::Recorder,
     pub vector_brushes: vector_brush::VectorBrushLibrary,

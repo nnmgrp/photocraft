@@ -180,7 +180,8 @@ pub fn draw_line_preview(
     }
     use photocraft_engine::prefs::PaintingCursor;
     if matches!(app.session.prefs().cursors.painting, PaintingCursor::Standard | PaintingCursor::Precise) {
-        let r = (app.session.tools.brush.size / 2.0 * xf.zoom).max(1.0);
+        let size = crate::fill_tool_ui::line_size(app).unwrap_or(app.session.tools.brush.size);
+        let r = (size / 2.0 * xf.zoom).max(1.0);
         painter.circle_stroke(pointer, r + 0.5, Stroke::new(1.0, Color32::from_black_alpha(140)));
         painter.circle_stroke(pointer, r, Stroke::new(1.0, Color32::from_white_alpha(220)));
     }

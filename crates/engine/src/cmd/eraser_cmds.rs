@@ -138,7 +138,7 @@ fn magic_eraser(s: &mut Session, p: &Value) -> Result<Value> {
     } else {
         let d = s.active().ok_or(EngineError::NoDocument)?;
         let surf = d.doc.layer(id).and_then(Layer::surface).ok_or(EngineError::NoLayer(id))?;
-        (d.doc.bounds(), sel::rgba8_image(surf, d.doc.bounds()))
+        (d.doc.bounds(), std::sync::Arc::new(sel::rgba8_image(surf, d.doc.bounds())))
     };
     // The reference's colour distance is measured for 8-bit RGB only (#11995).
     let rgb8 = s.active().is_some_and(|d| d.doc.mode == ColorMode::Rgb && d.doc.depth == SampleType::U8);

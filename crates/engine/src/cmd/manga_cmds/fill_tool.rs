@@ -1,6 +1,9 @@
+// Adapted from wilwal2020/photocraft@2cd95079829760f21dbdd38923706ce8f3f34d18 (MIT OR Apache-2.0)
+
 //! The Fill tool (`paint.fill`), after Clip Studio Paint's: a click fill that reads other layers,
 //! closes gaps in line art and tucks under it (Area Scaling), and its Enclose and Fill (a lasso)
-//! and Paint Unfilled Area (a painted stroke), which fill every enclosed area they cover.
+//! and Paint Unfilled Area (a painted stroke), which fill every enclosed area they cover, and the
+//! Smart Fill brush (`smart`, a rough stroke over what to fill: `fill::smart_region_blocked`).
 //! `layer.setReference` marks the layers Reference › Reference Layers reads.
 //!
 //! The composite of the referenced layers is kept between clicks ([`ReferenceCache`]) while the
@@ -13,7 +16,7 @@ use photocraft_algo::fill::{self, FillOptions, Scaling, Target};
 use photocraft_algo::paint::FillMode;
 use photocraft_algo::selection::{Region, rgba8_image};
 use photocraft_color::BlendMode;
-use photocraft_doc::{Document, LayerContent, LayerId};
+use photocraft_doc::{Color, Document, Fill, Layer, LayerContent, LayerId};
 use photocraft_geom::{Rect, TileCoord};
 use photocraft_raster::{Surface, Tile};
 use serde_json::{Value, json};
@@ -106,6 +109,30 @@ fn points(p: &Value, key: &str) -> Result<Option<Vec<(f32, f32)>>> {
         .map(Some)
 }
 
+/// A brush stroke (Paint Unfilled Area, the Smart Fill brush): `[x, y]` points,
+/// or `[x, y, diameter]` where `[` / `]` changed the brush while it was painted, each as
+/// `(x, y, radius)` (`size` the diameter where none is given).
+fn sized_points(p: &Value, key: &str, size: f32) -> Result<Option<Vec<(f32, f32, f32)>>> {
+    let Some(v) = p.get(key).filter(|v| !v.is_null()) else { return Ok(None) };
+    let a = v.as_array().ok_or_else(|| bad(format!("`{key}` must be a list of [x, y] or [x, y, size] points")))?;
+    if a.len() > MAX_POINTS {
+        return Err(bad(format!("`{key}` has more than {MAX_POINTS} points")));
+    }
+    let most = f64::from(fill::MAX_RADIUS) * 2.0;
+    a.iter()
+        .map(|pt| {
+            let xy = pt.as_array().filter(|xy| xy.len() >= 2);
+            let c = |i: usize| xy.and_then(|xy| xy.get(i)).and_then(Value::as_f64).filter(|v| v.is_finite());
+            let d = match xy.and_then(|xy| xy.get(2)) {
+                None | Some(Value::Null) => size,
+                Some(_) => c(2).filter(|d| (1.0..=most).contains(d)).ok_or_else(|| bad(format!("a `{key}` point's size must be 1 to {most} px")))? as f32,
+            };
+            c(0).zip(c(1)).map(|(x, y)| (x as f32, y as f32, d / 2.0)).ok_or_else(|| bad(format!("`{key}` must be a list of [x, y] or [x, y, size] points")))
+        })
+        .collect::<Result<Vec<_>>>()
+        .map(Some)
+}
+
 fn options(p: &Value) -> Result<FillOptions> {
     let scaling = name(p, "scalingMode", "darkest")?;
     Ok(FillOptions {
@@ -116,6 +143,7 @@ fn options(p: &Value) -> Result<FillOptions> {
         scaling: Scaling::from_name(scaling).ok_or_else(|| bad("`scalingMode` must be darkest, round or square"))?,
         anti_alias: flag(p, "antiAlias", true)?,
         image_border: flag(p, "imageBorder", false)?,
+        thin_lines: number(p, "thinLines", 0.0, 0.0..=f64::from(fill::MAX_THIN))?,
         match_color: None,
     })
 }
@@ -259,7 +287,7 @@ struct ReferenceKey {
 /// The last referenced composite and what it was made from.
 pub(crate) struct ReferenceCache {
     key: ReferenceKey,
-    img: Arc<Vec<[u8; 4]>>,
+    pub(crate) img: Arc<Vec<[u8; 4]>>,
 }
 
 /// The key of `doc` (with the layers left out of the reference already hidden), or `None` when a
@@ -400,7 +428,11 @@ fn composite_rgba8(doc: &Document, area: Rect) -> Vec<[u8; 4]> {
 /// composite of the referenced layers (hidden layers are never read), kept for the next click.
 /// With `paper`, the document's Background is left out of a multi-layer reference, as Clip Studio
 /// leaves out its paper layer: Enclose and Fill and Paint Unfilled Area fill transparent areas,
-/// and over an opaque white Background there were none, so they filled nothing.
+/// and over an opaque white Background there were none, so they filled nothing. What the layers
+/// add to the paper is then worked out from their composites over white and over black
+/// ([`over_nothing`]), so paint that doesn't show over paper, such as the white of line art in a
+/// Multiply group, is see-through there too (user report: the Smart Fill brush stopped at a
+/// masked-off white patch in a Multiply group that a click filled over).
 fn reference_image(s: &Session, r: Reference, ex: Exclude, p: &Value, paper: bool) -> Result<(Rect, Arc<Vec<[u8; 4]>>)> {
     let d = s.active().ok_or(EngineError::NoDocument)?;
     let area = d.doc.bounds();
@@ -450,28 +482,92 @@ fn reference_image(s: &Session, r: Reference, ex: Exclude, p: &Value, paper: boo
             .into(),
         ));
     }
-    let key = reference_key(&doc, area);
-    let mut cache = s.manga.fill_reference.lock().unwrap_or_else(PoisonError::into_inner);
+    if !paper {
+        return Ok((area, kept_composite(s, &doc, area)));
+    }
+    let backdrop = |c: Color| {
+        let mut doc = doc.clone();
+        let mut b = Layer::new("Paper", LayerContent::Fill(Fill::Solid(c)));
+        // One id for it, so the kept composites are found again.
+        b.id = LayerId(u64::MAX - 1);
+        doc.layers.insert(0, b);
+        doc
+    };
+    let white = kept_composite_in(&s.manga.fill_reference, &backdrop(Color::WHITE), area);
+    let black = kept_composite_in(&s.manga.fill_reference_dark, &backdrop(Color::BLACK), area);
+    // How near white what shows over the paper may be and still be paper: the fill's own
+    // Tolerance (a click fills over it), up to [`PAPER_NEAR`].
+    let tolerance = p.get("tolerance").and_then(Value::as_f64).filter(|t| t.is_finite()).unwrap_or(10.0).clamp(0.0, 100.0);
+    let near = ((tolerance * 2.55).round() as u8).min(PAPER_NEAR);
+    Ok((area, Arc::new(over_nothing(&white, &black, near))))
+}
+
+/// The most a layer's paint may differ from white (0–255, by its darkest channel) and still count
+/// as the paper it is painted on, to the fills that leave the paper out: an upscaled line-art
+/// layer's own near-white paper (user report: testfill.psd, a masked line-art layer's paper
+/// 229–254 stopped the Smart Fill brush where a click filled over it). Not pale flats.
+const PAPER_NEAR: u8 = 32;
+
+/// The layers alone, straight RGBA8, from their opaque composites over white and over black: how
+/// much they cover is how little the backdrop shows through (one less the largest difference),
+/// their colour what they leave over black, undone by that. Paint that vanishes over white
+/// (white in a Multiply group) comes out see-through, as black in a Screen one, and so does what
+/// shows over white no more than `near` from it (paper painted on a layer).
+fn over_nothing(white: &[[u8; 4]], black: &[[u8; 4]], near: u8) -> Vec<[u8; 4]> {
+    let one = |w: &[u8; 4], k: &[u8; 4]| {
+        if w[..3].iter().all(|c| 255 - c <= near) {
+            return [0; 4];
+        }
+        let shows = (0..3).map(|c| i32::from(w[c]) - i32::from(k[c])).max().unwrap_or(0).clamp(0, 255);
+        let a = 255 - shows;
+        if a == 0 {
+            return [0; 4];
+        }
+        let un = |v: u8| ((i32::from(v) * 255 + a / 2) / a).clamp(0, 255) as u8;
+        [un(k[0]), un(k[1]), un(k[2]), a as u8]
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use rayon::prelude::*;
+        white.par_iter().zip(black.par_iter()).map(|(w, k)| one(w, k)).collect()
+    }
+    #[cfg(target_arch = "wasm32")]
+    white.iter().zip(black).map(|(w, k)| one(w, k)).collect()
+}
+
+/// The composite of `doc` (the active document, or a copy of it with layers hidden) over `area`
+/// as straight RGBA8: the session's kept one while the layers it was made from are unchanged,
+/// patched where only some of their pixels changed, else made again and kept. The Fill tool's
+/// references and Sample All Layers (Magic Wand, Paint Bucket, Magic Eraser) share it: a click
+/// on a document of a hundred layers composited them all each time (1.5 s on 2296 × 3000).
+pub(crate) fn kept_composite(s: &Session, doc: &Document, area: Rect) -> Arc<Vec<[u8; 4]>> {
+    kept_composite_in(&s.manga.fill_reference, doc, area)
+}
+
+/// [`kept_composite`] kept in `cache`.
+fn kept_composite_in(cache: &std::sync::Mutex<Option<ReferenceCache>>, doc: &Document, area: Rect) -> Arc<Vec<[u8; 4]>> {
+    let key = reference_key(doc, area);
+    let mut cache = cache.lock().unwrap_or_else(PoisonError::into_inner);
     if let (Some(key), Some(c)) = (key, cache.as_mut()) {
         match changed_area(&c.key, &key) {
             // Unchanged: the kept composite.
-            Some(d) if d.is_empty() => return Ok((area, c.img.clone())),
+            Some(d) if d.is_empty() => return c.img.clone(),
             // Only some pixels changed (the last fill, with Refer to All Layers): those tiles
             // are composited again and patched in.
             Some(d) if pixels(d) * 2 < pixels(area) => {
-                patch(Arc::make_mut(&mut c.img).as_mut_slice(), area, &doc, d);
+                patch(Arc::make_mut(&mut c.img).as_mut_slice(), area, doc, d);
                 c.key = key;
-                return Ok((area, c.img.clone()));
+                return c.img.clone();
             }
             _ => {}
         }
     }
     // Let go of the old one before making the next.
     *cache = None;
-    let key = reference_key(&doc, area);
-    let img = Arc::new(composite_rgba8(&doc, area));
+    let key = reference_key(doc, area);
+    let img = Arc::new(composite_rgba8(doc, area));
     *cache = key.map(|key| ReferenceCache { key, img: img.clone() });
-    Ok((area, img))
+    img
 }
 
 /// A drag with the Fill tool (or the Magic Wand) going on from its click, `gesture` in the
@@ -484,42 +580,116 @@ pub(crate) struct Gesture {
     filled: Vec<Region>,
 }
 
+/// What a drag `gesture` already knows at a click (x, y) in document `doc`, for the Magic Wand
+/// without the Fill tool's options ([`gesture_seen`]).
+pub(crate) enum Seen {
+    /// A new drag: this is its first click.
+    New,
+    /// The drag has already covered (x, y).
+    Done,
+    /// The drag goes on from a first click on this colour.
+    Like([u8; 4]),
+}
+
+pub(crate) fn gesture_seen(s: &Session, g: &str, doc: photocraft_doc::DocId, x: i32, y: i32) -> Seen {
+    let state = s.manga.fill_gesture.lock().unwrap_or_else(PoisonError::into_inner);
+    match state.as_ref().filter(|st| st.id == g && st.doc == doc) {
+        None => Seen::New,
+        Some(st) if st.filled.iter().any(|r| r.at(x, y) > 0.5) => Seen::Done,
+        Some(st) => Seen::Like(st.color),
+    }
+}
+
+/// Keeps `region` as covered by drag `g` (begun on `first`, the colour clicked, when new).
+pub(crate) fn gesture_record(s: &Session, g: &str, doc: photocraft_doc::DocId, first: Option<[u8; 4]>, region: Option<&Region>) {
+    let mut state = s.manga.fill_gesture.lock().unwrap_or_else(PoisonError::into_inner);
+    if !state.as_ref().is_some_and(|st| st.id == g && st.doc == doc) {
+        *state = first.map(|color| Gesture { id: g.to_string(), doc, color, filled: Vec::new() });
+    }
+    if let (Some(st), Some(r)) = (state.as_mut(), region)
+        && st.filled.len() < 4096
+    {
+        st.filled.push(r.clone());
+    }
+}
+
 /// The area a fill (or the Magic Wand with the Fill tool's options) covers: around the click,
 /// or the enclosed areas inside the lasso or stroke. A click in a drag's `gesture` fills only an
 /// area like the first one's that it hasn't filled yet.
-pub fn region(s: &Session, p: &Value) -> Result<Option<Region>> {
-    Ok(region_blocked(s, p)?.0)
+pub(crate) fn region(s: &Session, p: &Value) -> Result<Option<Region>> {
+    Ok(region_blocked(s, p, None)?.0)
 }
 
-/// The editing layer's alpha over the canvas when `layerBlocks` asks its paint to stop the fill
-/// (a multi-layer reference only: with Editing Layer alone that paint is what the fill reads).
+/// The editing layer's paint already of the fill's colour `c` (straight, 0..=1), over the canvas,
+/// for the Smart Fill brush: the ink between it and the fill fills under too (user report: a hair
+/// strand between two strokes' fills kept the old colour showing through). Mostly opaque pixels
+/// within a few levels of the colour; on a fill layer's mask, its revealed part when the fill
+/// reveals (a light colour).
+fn same_paint(s: &Session, p: &Value, c: [f32; 4]) -> Option<Vec<bool>> {
+    use crate::channel_cmds::Target as Edits;
+    let d = s.active()?;
+    let l = d.active_layer.and_then(|id| d.doc.layer(id))?;
+    let near = |a: u8, b: f32| (f32::from(a) - b * 255.0).abs() <= SAME_LEVELS;
+    match crate::channel_cmds::target_of(p) {
+        Edits::Pixels => {
+            let surf = l.surface()?;
+            Some(
+                rgba8_image(surf, d.doc.bounds()).iter().map(|px| px[3] >= SAME_ALPHA && near(px[0], c[0]) && near(px[1], c[1]) && near(px[2], c[2])).collect(),
+            )
+        }
+        Edits::Mask if c[0].max(c[1]).max(c[2]) >= 0.5 => {
+            let m = l.pixel_mask(crate::commands::is_second_mask_target(p)).filter(|m| m.enabled)?;
+            Some(rgba8_image(&m.surface, d.doc.bounds()).iter().map(|px| px[0] >= SAME_ALPHA).collect())
+        }
+        _ => None,
+    }
+}
+
+/// How far (levels of 255) a pixel's channels may be from the fill's colour for [`same_paint`].
+const SAME_LEVELS: f32 = 6.0;
+/// The alpha (or mask level) from which a pixel counts as painted for [`same_paint`].
+const SAME_ALPHA: u8 = 200;
+
+/// The editing layer's paint over the canvas when `layerBlocks` asks it to stop the fill (a
+/// multi-layer reference only: with Editing Layer alone that paint is what the fill reads): its
+/// pixels' alpha or, on a fill layer (Solid Color, Gradient, Pattern), which has no pixels and
+/// takes the fill in its mask, that mask (user report: the option did nothing there).
 fn layer_block(s: &Session, p: &Value, r: Reference) -> Result<Option<Vec<u8>>> {
+    use crate::channel_cmds::Target as Edits;
     let on = flag(p, "layerBlocks", false)?;
     if r == Reference::Layer || !on {
         return Ok(None);
     }
-    if crate::channel_cmds::target_of(p) != crate::channel_cmds::Target::Pixels {
-        return Ok(None);
-    }
     let d = s.active().ok_or(EngineError::NoDocument)?;
-    let Some(surf) = d.active_layer.and_then(|id| d.doc.layer(id)).and_then(|l| l.surface()) else { return Ok(None) };
-    Ok(Some(rgba8_image(surf, d.doc.bounds()).iter().map(|px| px[3]).collect()))
+    let Some(l) = d.active_layer.and_then(|id| d.doc.layer(id)) else { return Ok(None) };
+    match crate::channel_cmds::target_of(p) {
+        Edits::Pixels => {
+            let Some(surf) = l.surface() else { return Ok(None) };
+            Ok(Some(rgba8_image(surf, d.doc.bounds()).iter().map(|px| px[3]).collect()))
+        }
+        Edits::Mask if matches!(l.content, LayerContent::Fill(_)) => {
+            let Some(m) = l.pixel_mask(crate::commands::is_second_mask_target(p)).filter(|m| m.enabled) else { return Ok(None) };
+            Ok(Some(rgba8_image(&m.surface, d.doc.bounds()).iter().map(|px| px[0]).collect()))
+        }
+        _ => Ok(None),
+    }
 }
 
 /// [`region`], and whether the editing layer's paint stopped it (the fill then goes behind that
 /// paint).
-fn region_blocked(s: &Session, p: &Value) -> Result<(Option<Region>, bool)> {
+fn region_blocked(s: &Session, p: &Value, color: Option<[f32; 4]>) -> Result<(Option<Region>, bool)> {
     let mut o = options(p)?;
     let r = Reference::from_name(name(p, "reference", "layer")?).ok_or_else(|| bad(format!("`reference` must be one of {}", Reference::NAMES.join(", "))))?;
     let target = Target::from_name(name(p, "targetColor", "transparent")?).ok_or_else(|| bad("`targetColor` must be transparent or whiteAndTransparent"))?;
-    let (lasso, stroke) = (points(p, "lasso")?, points(p, "stroke")?);
+    let lasso = points(p, "lasso")?;
     let size = number(p, "size", 20.0, 1.0..=f64::from(fill::MAX_RADIUS) * 2.0)?;
+    let (stroke, smart) = (sized_points(p, "stroke", size)?, sized_points(p, "smart", size)?);
     let seed = match (p.get("x").and_then(Value::as_f64), p.get("y").and_then(Value::as_f64)) {
         (Some(x), Some(y)) if x.is_finite() && y.is_finite() => Some((x.floor().clamp(-1e9, 1e9) as i32, y.floor().clamp(-1e9, 1e9) as i32)),
         _ => None,
     };
-    if seed.is_none() && lasso.is_none() && stroke.is_none() {
-        return Err(bad("give `x` and `y` (a click), `lasso` (Enclose and Fill) or `stroke` (Paint Unfilled Area)"));
+    if seed.is_none() && lasso.is_none() && stroke.is_none() && smart.is_none() {
+        return Err(bad("give `x` and `y` (a click), `lasso` (Enclose and Fill), `stroke` (Paint Unfilled Area) or `smart` (Smart Fill brush)"));
     }
     let gesture = match p.get("gesture") {
         None | Some(Value::Null) => None,
@@ -537,13 +707,46 @@ fn region_blocked(s: &Session, p: &Value) -> Result<(Option<Region>, bool)> {
             o.match_color = Some(st.color);
         }
     }
-    let enclosing = lasso.is_some() || stroke.is_some();
-    let (area, img) = reference_image(s, r, exclusions(p)?, p, enclosing && target == Target::Transparent)?;
+    let enclosing = lasso.is_some() || stroke.is_some() || smart.is_some();
+    let mut ex = exclusions(p)?;
+    // The fill brushes and the lasso go by the line art: the editing layer's own colour (a flat
+    // being painted over again, or erased on its mask) isn't a line to them (user request).
+    ex.layer |= enclosing;
+    let (area, img) = reference_image(s, r, ex, p, enclosing && target == Target::Transparent)?;
+    // With a selection, its edge is a line to them (user request): an area the selection cuts
+    // off fills to the cut, as one closed off by its lines does.
+    let img = match s.active().and_then(|d| d.doc.selection.as_ref()) {
+        Some(sel) if enclosing => {
+            let picked = rgba8_image(sel, area);
+            let mut img = (*img).clone();
+            for (px, m) in img.iter_mut().zip(&picked) {
+                if m[0] < 128 {
+                    *px = [0, 0, 0, 255];
+                }
+            }
+            Arc::new(img)
+        }
+        _ => img,
+    };
     let block = layer_block(s, p, r)?;
+    // A click on the layer's own paint recolours it (user report: purple clicked with orange
+    // turned orange only at its soft edges): the paint doesn't block that fill
+    // (`click_region_blocked`), so it goes over the paint, not behind it.
+    let on_paint = !enclosing
+        && seed.is_some_and(|(x, y)| {
+            area.contains(x, y)
+                && block
+                    .as_ref()
+                    .and_then(|b| b.get((y - area.y0) as usize * area.width() as usize + (x - area.x0) as usize))
+                    .is_some_and(|a| *a >= fill::BLOCK_ALPHA)
+        });
     let region = if let Some(pts) = lasso {
         fill::enclosed_region_blocked(&img, area, &fill::lasso_mask(&pts, area), target, &o, block.as_deref())
+    } else if let Some(pts) = smart {
+        let same = color.and_then(|c| same_paint(s, p, c)).filter(|v| v.iter().any(|b| *b));
+        fill::smart_region_beside(&img, area, &pts, target, &o, block.as_deref(), flag(p, "loops", false)?, same.as_deref(), flag(p, "autoGap", false)?)
     } else if let Some(pts) = stroke {
-        fill::enclosed_region_blocked(&img, area, &fill::stroke_mask(&pts, size / 2.0, area), target, &o, block.as_deref())
+        fill::enclosed_region_painted(&img, area, &fill::stroke_mask_sized(&pts, area), &pts, target, &o, block.as_deref())
     } else {
         seed.and_then(|seed| fill::click_region_blocked(&img, area, seed, &o, block.as_deref()))
     };
@@ -561,7 +764,7 @@ fn region_blocked(s: &Session, p: &Value) -> Result<(Option<Region>, bool)> {
             st.filled.push(r.clone());
         }
     }
-    Ok((region, block.is_some()))
+    Ok((region, block.is_some() && !on_paint))
 }
 
 fn run_fill(s: &mut Session, p: &Value) -> Result<Value> {
@@ -581,11 +784,24 @@ fn run_fill(s: &mut Session, p: &Value) -> Result<Value> {
         "transparent" => (FillMode::Clear, [0.0; 4]),
         _ => return Err(bad("`contents` must be foreground, background, color or transparent")),
     };
-    let (region, blocked) = region_blocked(s, p)?;
+    // Erasing (Transparent, or a dark colour on a mask): the layer's own paint is what goes, so it
+    // doesn't stop the fill and the fill isn't put behind it (user report: black on a fill
+    // layer's mask barely did anything, as Screen with black adds nothing).
+    let erasing = contents == "transparent" || (crate::commands::is_mask_target(p) && c[0].max(c[1]).max(c[2]) < 0.5);
+    let (region, blocked) = if erasing && flag(p, "layerBlocks", false)? {
+        let mut p = p.clone();
+        p["layerBlocks"] = json!(false);
+        region_blocked(s, &p, None)?
+    } else {
+        // Normal paint of a colour: the layer's paint of that colour joins it (Smart Fill brush).
+        region_blocked(s, p, (paint == FillMode::Blend(BlendMode::Normal) && c[3] >= 1.0).then_some(c))?
+    };
     let Some(region) = region else { return Ok(json!({ "filled": false })) };
     // Stopped by the layer's own paint, the fill reaches in under its soft edges: behind it, so
-    // the strokes stay as they are.
-    let paint = if blocked && paint == FillMode::Blend(BlendMode::Normal) { FillMode::Behind } else { paint };
+    // the strokes stay as they are. A fill layer's paint is its mask, which has no alpha to go
+    // behind: Screen adds to it as Behind adds to the alpha.
+    let behind = if crate::commands::is_mask_target(p) { FillMode::Blend(BlendMode::Screen) } else { FillMode::Behind };
+    let paint = if blocked && paint == FillMode::Blend(BlendMode::Normal) { behind } else { paint };
     // A colour picked as CMYK fills a CMYK document with the picked inks (#4196).
     let inks = s.tools.picked_cmyk([c[0], c[1], c[2]]).filter(|_| c[3] >= 1.0 && paint == FillMode::Blend(BlendMode::Normal));
     s.edit("Fill Tool", |doc, active| {
@@ -629,7 +845,7 @@ pub fn specs() -> Vec<CommandSpec> {
             label: "Fill Tool",
             menu: &[],
             shortcut: None,
-            params: r##"{"x":px,"y":px (a click) | "lasso":[[x,y],…] (Enclose and Fill) | "stroke":[[x,y],…] with "size":px=20 (Paint Unfilled Area),"reference":"layer|all|selected|folder|reference"="layer","exclude":["layer"|"text"|"locked"]? (multi-layer references),"tolerance":0..100=10 (% colour margin),"contiguous":bool=true (Follow adjacent pixels),"closeGap":0..100=0 (px),"areaScaling":-100..100=0 (px),"scalingMode":"darkest|round|square"="darkest","antiAlias":bool=true,"imageBorder":bool=false,"layerBlocks":bool=false (multi-layer references: the editing layer's paint stops the fill at any tolerance, and the fill goes in behind it),"targetColor":"transparent|whiteAndTransparent"="transparent" (lasso/stroke),"contents":"foreground|background|color|transparent"="foreground","color":"#rrggbb"?,"opacity":1..100=100,"mode":"normal|multiply|…"="normal","target":"pixels"|"mask"|"quickMask"|{"channel":i}=Channels panel target,"gesture":str? (a drag going on from its click: later clicks with the same gesture fill only areas like the first one's they haven't filled; pass the same \"coalesce\" to make the drag one undo step)} → {"filled":bool,"bounds":[x0,y0,x1,y1]?}"##,
+            params: r##"{"x":px,"y":px (a click) | "lasso":[[x,y],…] (Enclose and Fill) | "stroke":[[x,y,size?],…] with "size":px=20 (Paint Unfilled Area) | "smart":[[x,y,size?],…] with "size":px=20 (Smart Fill brush: fills the areas a rough stroke mostly covers or was painted into, not what it spilled over; a point's own size where it was resized mid-stroke; "loops":bool=false, Fill Loops: a stroke round something fills what it encloses, as the Remove tool does; "autoGap":bool=false, Auto Close Gap: a fill that runs out past the stroke through a gap wider than closeGap tries gaps up to 6 px wider and keeps the one that holds),"reference":"layer|all|selected|folder|reference"="layer","exclude":["layer"|"text"|"locked"]? (multi-layer references),"tolerance":0..100=10 (% colour margin),"contiguous":bool=true (Follow adjacent pixels),"closeGap":0..100=0 (px),"thinLines":0..50=0 (px: ink up to this wide, hatching or speed lines, doesn't stop the fill),"areaScaling":-100..100=0 (px),"scalingMode":"darkest|round|square"="darkest","antiAlias":bool=true,"imageBorder":bool=false,"layerBlocks":bool=false (multi-layer references: the editing layer's paint stops the fill at any tolerance, and the fill goes in behind it),"targetColor":"transparent|whiteAndTransparent"="transparent" (lasso/stroke/smart),"contents":"foreground|background|color|transparent"="foreground","color":"#rrggbb"?,"opacity":1..100=100,"mode":"normal|multiply|…"="normal","target":"pixels"|"mask"|"quickMask"|{"channel":i}=Channels panel target,"gesture":str? (a drag going on from its click: later clicks with the same gesture fill only areas like the first one's they haven't filled; pass the same \"coalesce\" to make the drag one undo step)} → {"filled":bool,"bounds":[x0,y0,x1,y1]?}"##,
             enabled: crate::commands::has_paintable,
             run: run_fill,
             journal: true,

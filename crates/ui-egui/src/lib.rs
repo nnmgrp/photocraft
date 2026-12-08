@@ -790,6 +790,16 @@ pub struct PhotocraftApp {
     pub jobs: jobs_ui::JobsUi,
     /// Interactive Fill Tool drag session and undo gap retry state.
     pub(crate) fill_drag: Option<fill_tool_ui::DragFill>,
+    /// The left button went down while the Smart Fill brush's right button painted, and filled
+    /// (`fill_tool_ui::chord`): that press is the fill's, not the tool's, and the right button
+    /// brushes nothing, until both are let go.
+    pub(crate) fill_chord: bool,
+    /// A both-buttons fill (`fill_chord`) whose left button is still held: its drag fills on
+    /// until it is let go (`fill_tool_ui::chord_release`).
+    pub(crate) fill_chord_resume: bool,
+    /// The history length and label of the step a both-buttons fill made (`fill_tool_ui::
+    /// chord`): a brush that goes on from it without moving joins that step.
+    pub(crate) fill_chord_step: Option<(usize, String)>,
     pub(crate) fill_gap_retry: Option<fill_tool_ui::GapRetry>,
     /// Active Topaz Gigapixel AI round trip waiting for an export file.
     pub(crate) gigapixel: Option<gigapixel_ui::Waiting>,

@@ -619,6 +619,16 @@ pub(super) fn tool_event_with_view(app: &mut PhotocraftApp, ev: ToolEvent, mods:
             if down_special_tool(app, tool, raw, x, y, mods) {
                 return;
             }
+            // The Smart Fill brush's right button set to Brush: a brush stroke (user request: "it
+            // should just function like a normal brush"), with the Smart Fill brush's round tip
+            // and size (`fill_tool_ui::brush_patch`); Transparent erases.
+            let right_brush = tool == Tool::Fill && app.secondary_erase && crate::fill_tool_ui::right_brush(app);
+            let tool = if right_brush {
+                app.secondary_erase = app.ui.tool_options.fill_tool.current().contents == "transparent";
+                Tool::Brush
+            } else {
+                tool
+            };
             crate::paint_mouse::sync_tool_brush(app);
             clear_off_on_background(app, tool);
             // Clear mode (`~` held, or chosen in the options bar) erases with the tool's own brush.
@@ -795,7 +805,10 @@ fn down_special_tool(app: &mut PhotocraftApp, tool: Tool, raw: ToolEvent, x: f64
             return true;
         }
         Tool::Fill if crate::fill_tool_ui::press(app, x, y) => {
-            app.drag = Some(Drag::new(tool, [x, y], vec![[x, y, 1.0]], mods, false));
+            // A right-button press (the Smart Fill brush's right button set to Fill) is marked,
+            // so its release doesn't fill as the brush.
+            let right = std::mem::take(&mut app.secondary_erase);
+            app.drag = Some(Drag::new(tool, [x, y], vec![[x, y, 1.0]], mods, right));
             return true;
         }
         Tool::PaintBucket => {

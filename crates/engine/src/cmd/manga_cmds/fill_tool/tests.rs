@@ -1,9 +1,11 @@
+// Adapted from wilwal2020/photocraft@2cd95079829760f21dbdd38923706ce8f3f34d18 (MIT OR Apache-2.0)
+
 use super::*;
 use photocraft_doc::LayerId;
 
 const RED: &str = "#ff0000";
 
-/// A 40 × 40 document: a white Background, "Lines" (a box with a 3 px gap at the top) and an
+/// A 40 Г— 40 document: a white Background, "Lines" (a box with a 3 px gap at the top) and an
 /// empty "Colour" layer above, which is active.
 fn inked(depth: u32) -> (Session, LayerId, LayerId) {
     let mut s = Session::new();
@@ -135,6 +137,111 @@ fn enclose_and_fill_and_paint_unfilled_area_fill_the_enclosed_areas() {
     assert!(is_red(rgba(&s, colour, 20, 20)));
 }
 
+/// The Smart Fill brush (user request): a rough stroke over most of the box, past its sides,
+/// fills the box to its lines, also where the stroke didn't reach, and nothing past them.
+#[test]
+fn the_smart_fill_brush_fills_what_a_rough_stroke_meant() {
+    let (mut s, _, colour) = inked(8);
+    let p = json!({"reference": "all", "closeGap": 4, "antiAlias": false, "color": RED, "smart": [[3, 20], [37, 20]], "size": 20});
+    assert_eq!(s.execute(FILL_ID, p).unwrap()["filled"], true);
+    for (x, y) in [(20, 20), (8, 8), (20, 32), (33, 33)] {
+        assert!(is_red(rgba(&s, colour, x, y)), "the box at ({x}, {y})");
+    }
+    for (x, y) in [(1, 20), (38, 20), (20, 2)] {
+        assert_eq!(rgba(&s, colour, x, y)[3], 0.0, "past its lines at ({x}, {y})");
+    }
+    // A point's own size, where `[` / `]` changed the brush mid-stroke.
+    s.execute("edit.undo", json!({})).unwrap();
+    let p = json!({"reference": "all", "closeGap": 4, "antiAlias": false, "color": RED, "smart": [[3, 20, 20], [37, 20, 24]], "size": 4});
+    assert_eq!(s.execute(FILL_ID, p).unwrap()["filled"], true);
+    assert!(is_red(rgba(&s, colour, 20, 32)));
+}
+
+/// With a selection, its edge is a line to the Smart Fill brush (user request): a stroke over
+/// most of the selected part of the box fills that part whole, and nothing outside it.
+#[test]
+fn the_smart_fill_brush_takes_the_selection_edge_as_a_line() {
+    let (mut s, _, colour) = inked(8);
+    s.execute("select.rect", json!({"x": 6, "y": 6, "width": 14, "height": 28})).unwrap();
+    // Over most of the selected left half, not reaching its top or bottom.
+    let p = json!({"reference": "all", "closeGap": 4, "antiAlias": false, "color": RED, "smart": [[10, 12], [15, 12], [15, 28], [10, 28]], "size": 8});
+    assert_eq!(s.execute(FILL_ID, p).unwrap()["filled"], true);
+    for (x, y) in [(7, 7), (18, 7), (7, 32), (18, 32), (12, 20)] {
+        assert!(is_red(rgba(&s, colour, x, y)), "the selected part at ({x}, {y})");
+    }
+    for (x, y) in [(22, 20), (30, 30)] {
+        assert_eq!(rgba(&s, colour, x, y)[3], 0.0, "past the selection at ({x}, {y})");
+    }
+}
+
+/// The Smart Fill brush reads the line art, not the editing layer's own colour: painting over a
+/// flat again recolours the box whole (user request).
+#[test]
+fn the_smart_fill_brush_looks_past_the_editing_layers_colour() {
+    let (mut s, _, colour) = inked(8);
+    s.execute(FILL_ID, json!({"x": 20, "y": 20, "reference": "all", "closeGap": 4, "antiAlias": false, "color": "#0000ff"})).unwrap();
+    let p = json!({"reference": "all", "closeGap": 4, "antiAlias": false, "color": RED, "smart": [[3, 20], [37, 20]], "size": 20});
+    assert_eq!(s.execute(FILL_ID, p).unwrap()["filled"], true);
+    for (x, y) in [(20, 20), (8, 8), (33, 33)] {
+        assert!(is_red(rgba(&s, colour, x, y)), "the box at ({x}, {y})");
+    }
+}
+
+/// Black on a fill layer's mask erases it (user report: it barely did anything): the mask's own
+/// paint doesn't stop the fill, and the fill replaces it rather than going behind it.
+#[test]
+fn black_on_a_fill_layers_mask_erases_it() {
+    let (mut s, _, _) = inked(8);
+    let fill = LayerId(s.execute("layer.newFillLayer.solidColor", json!({"color": "#3080ff"})).unwrap()["layer"].as_u64().unwrap());
+    let mask = |s: &Session, x: i32, y: i32| s.active().unwrap().doc.layer(fill).unwrap().mask.as_ref().unwrap().surface.rgba(x, y)[0];
+    s.edit("mask", |doc, _| {
+        let m = &mut doc.layer_mut(fill).unwrap().mask.as_mut().unwrap().surface;
+        m.fill_rect(Rect::new(0, 0, 40, 40), &[0.0]);
+        m.fill_rect(Rect::new(6, 6, 34, 34), &[1.0]);
+        Ok(())
+    })
+    .unwrap();
+    for blocks in [false, true] {
+        let p = json!({"reference": "all", "closeGap": 4, "antiAlias": false, "target": "mask", "color": "#000000", "layerBlocks": blocks, "smart": [[3, 20], [37, 20]], "size": 20});
+        assert_eq!(s.execute(FILL_ID, p).unwrap()["filled"], true, "blocks {blocks}");
+        for (x, y) in [(20, 20), (8, 8), (33, 33)] {
+            assert!(mask(&s, x, y) < 0.01, "erased at ({x}, {y}), blocks {blocks}");
+        }
+        s.execute("edit.undo", json!({})).unwrap();
+    }
+    // A click with black erases too.
+    let p = json!({"x": 20, "y": 20, "reference": "all", "closeGap": 4, "antiAlias": false, "target": "mask", "color": "#000000", "layerBlocks": true});
+    s.execute(FILL_ID, p).unwrap();
+    assert!(mask(&s, 20, 20) < 0.01);
+}
+
+/// Enclose and Fill and Paint Unfilled Area work as the Smart Fill brush does (user request):
+/// the selection's edge is a line to them, they look past the editing layer's own colour, and
+/// black on a fill layer's mask erases with them.
+#[test]
+fn enclose_and_paint_unfilled_take_the_smart_fill_brushs_ways() {
+    let drags = [("lasso", json!([[4, 4], [22, 4], [22, 37], [4, 37]])), ("stroke", json!([[12, 6], [12, 34]]))];
+    for (key, pts) in &drags {
+        // The selection's left half of the box: the drag covers it, not the whole box.
+        let (mut s, _, colour) = inked(8);
+        s.execute("select.rect", json!({"x": 6, "y": 6, "width": 14, "height": 28})).unwrap();
+        let mut p = json!({"reference": "all", "closeGap": 4, "antiAlias": false, "color": RED, "size": 18});
+        p[*key] = pts.clone();
+        assert_eq!(s.execute(FILL_ID, p).unwrap()["filled"], true, "{key}: the selected part");
+        for (x, y) in [(7, 7), (18, 32), (12, 20)] {
+            assert!(is_red(rgba(&s, colour, x, y)), "{key}: the selected part at ({x}, {y})");
+        }
+        assert_eq!(rgba(&s, colour, 25, 20)[3], 0.0, "{key}: past the selection");
+        // Over the box already filled blue on the editing layer: recoloured.
+        let (mut s, _, colour) = inked(8);
+        s.execute(FILL_ID, json!({"x": 20, "y": 20, "reference": "all", "closeGap": 4, "antiAlias": false, "color": "#0000ff"})).unwrap();
+        let mut p = json!({"reference": "all", "closeGap": 4, "antiAlias": false, "color": RED, "size": 60});
+        p[*key] = if *key == "lasso" { json!([[2, 2], [38, 2], [38, 38], [2, 38]]) } else { json!([[2, 20], [38, 20]]) };
+        assert_eq!(s.execute(FILL_ID, p).unwrap()["filled"], true, "{key}: over the editing layer's colour");
+        assert!(is_red(rgba(&s, colour, 20, 20)), "{key}: recoloured");
+    }
+}
+
 #[test]
 fn enclose_and_fill_reads_all_layers_over_a_white_background() {
     // The Fill tool refers to All Layers by default, and a page has a white Background: it is
@@ -193,6 +300,35 @@ fn the_editing_layers_paint_blocks_the_fill_and_the_fill_goes_behind_it() {
     }
 }
 
+/// A Solid Color layer has no pixels: the fill paints its mask, and what the mask shows is its
+/// paint, which then blocks the fill (user report: the option did nothing there).
+#[test]
+fn a_solid_color_layers_mask_blocks_the_fill() {
+    let (mut s, _, _) = inked(8);
+    let fill = LayerId(s.execute("layer.newFillLayer.solidColor", json!({"color": "#f2f2ff"})).unwrap()["layer"].as_u64().unwrap());
+    // A pale colour whose mask hides it all but a stroke across the 3 px gap, with a faint edge
+    // inside the box.
+    s.edit("mask", |doc, _| {
+        let m = &mut doc.layer_mut(fill).unwrap().mask.as_mut().unwrap().surface;
+        m.fill_rect(Rect::new(0, 0, 40, 40), &[0.0]);
+        m.fill_rect(Rect::new(16, 5, 23, 6), &[1.0]);
+        m.fill_rect(Rect::new(16, 6, 23, 7), &[0.3]);
+        Ok(())
+    })
+    .unwrap();
+    let mask = |s: &Session, x: i32, y: i32| s.active().unwrap().doc.layer(fill).unwrap().mask.as_ref().unwrap().surface.rgba(x, y)[0];
+    let p = json!({"x": 20, "y": 20, "reference": "all", "tolerance": 60, "antiAlias": false, "target": "mask", "color": "#ffffff"});
+    s.execute(FILL_ID, p.clone()).unwrap();
+    assert!(mask(&s, 0, 0) > 0.99, "a pale stroke doesn't stop a fill at a high tolerance");
+    s.execute("edit.undo", json!({})).unwrap();
+    let mut blocked = p;
+    blocked["layerBlocks"] = json!(true);
+    s.execute(FILL_ID, blocked).unwrap();
+    assert!(mask(&s, 20, 20) > 0.99);
+    assert!(mask(&s, 0, 0) < 0.01, "the mask's stroke holds");
+    assert!(mask(&s, 20, 6) > 0.99, "the faint edge is filled under, not left as a line");
+}
+
 #[test]
 fn transparent_contents_erase_and_blend_modes_apply() {
     let (mut s, lines, colour) = inked(8);
@@ -232,6 +368,9 @@ fn bad_params_are_errors_that_change_nothing() {
         json!({"lasso": [[1]]}),
         json!({"stroke": [[1, "a"]]}),
         json!({"stroke": [[1, 1]], "size": "big"}),
+        json!({"smart": "scribble"}),
+        json!({"smart": [[1, 1, 0]]}),
+        json!({"smart": [[1, "a"]]}),
         json!({"x": 20, "y": 20, "target": {"channel": 9}}),
     ] {
         assert!(s.execute(FILL_ID, p.clone()).is_err(), "{p}");
@@ -416,4 +555,176 @@ fn the_magic_wand_closes_gaps_like_the_fill() {
     s.execute("select.magicWand", json!({"x": 2, "y": 2, "closeGap": 4, "reference": "all", "gesture": "w", "coalesce": "w", "mode": "add"})).unwrap();
     assert!(sel(&s, 20, 20) > 0.5 && sel(&s, 2, 2) > 0.5);
     assert_eq!(s.active().unwrap().history.past_len(), steps + 1);
+}
+
+/// User report: with Close Gap off, dragging the wand did not go on selecting. The plain wand
+/// takes a drag too: each further area like the first that it reaches is added, once.
+#[test]
+fn the_plain_wand_drags_on_too() {
+    let (mut s, lines, _colour) = inked(8);
+    // Close the box's gap, so the inside and the outside are two areas.
+    s.edit("close", |doc, _| {
+        doc.layer_mut(lines).unwrap().surface_mut().unwrap().fill_rect(Rect::new(18, 5, 21, 6), &[0.0, 0.0, 0.0, 1.0]);
+        Ok(())
+    })
+    .unwrap();
+    let sel = |s: &Session, x: i32, y: i32| s.active().unwrap().doc.selection.as_ref().map_or(0.0, |m| m.sample_channel(x, y, 0));
+    let wand = |s: &mut Session, x: i32, y: i32| {
+        s.execute("select.magicWand", json!({"x": x, "y": y, "sampleAllLayers": true, "antiAlias": false, "gesture": "p", "coalesce": "p", "mode": "add"}))
+            .unwrap()
+    };
+    let steps = s.active().unwrap().history.past_len();
+    wand(&mut s, 20, 20);
+    assert!(sel(&s, 20, 20) > 0.5 && sel(&s, 2, 2) < 0.5, "the click takes the inside only");
+    assert_eq!(wand(&mut s, 25, 25)["added"], false, "already selected by this drag");
+    assert_eq!(wand(&mut s, 5, 12)["added"], false, "a line is unlike the white the drag started on");
+    assert!(sel(&s, 5, 12) < 0.5, "the line stays out");
+    wand(&mut s, 2, 2);
+    assert!(sel(&s, 20, 20) > 0.5 && sel(&s, 2, 2) > 0.5, "the drag added the outside");
+    assert_eq!(s.active().unwrap().history.past_len(), steps + 1, "one undo step for the drag");
+    assert!(s.execute("select.magicWand", json!({"x": 1, "y": 1, "gesture": 5})).is_err());
+}
+
+/// User report: on the colour layer under Multiply line art (Refer All), clicking a purple flat
+/// with orange only recoloured its edges. The whole flat takes the new colour, with or without
+/// the editing layer blocking, Close Gap and Area Scaling.
+#[test]
+fn a_click_on_a_flat_recolours_all_of_it() {
+    for (blocks, gap, scaling) in [(false, 0, 0), (false, 4, 1), (true, 4, 1), (true, 0, 2)] {
+        let (mut s, lines, colour) = inked(8);
+        // The user's setup: line art on top in Multiply, the fill layer under it.
+        s.execute("layer.select", json!({"layer": lines})).unwrap();
+        s.execute("layer.setProps", json!({"layer": lines, "blend": "multiply"})).unwrap();
+        s.execute("layer.arrange.bringToFront", json!({})).unwrap();
+        s.execute("layer.select", json!({"layer": colour})).unwrap();
+        let p = |c: &str| json!({"x": 20, "y": 20, "reference": "all", "closeGap": gap, "areaScaling": scaling, "layerBlocks": blocks, "contents": "color", "color": c});
+        s.execute(FILL_ID, p("#800080")).unwrap();
+        let purple = rgba(&s, colour, 20, 20);
+        assert!(purple[0] > 0.45 && purple[1] < 0.05 && purple[3] > 0.99, "{purple:?}");
+        s.execute(FILL_ID, p("#ff8000")).unwrap();
+        // Anti-aliasing softens the fill's last pixel or two by the lines (where Area Scaling
+        // doesn't tuck it under them); everywhere else the flat is the new colour.
+        for (x, y) in [(20, 20), (10, 10), (29, 29), (20, 29)] {
+            let c = rgba(&s, colour, x, y);
+            assert!(c[0] > 0.99 && (c[1] - 0.5).abs() < 0.02 && c[2] < 0.01, "({x}, {y}) is {c:?} (blocks {blocks}, gap {gap}, scaling {scaling})");
+        }
+    }
+}
+
+/// Where a Fill tool click's time goes in the engine on a real page (ignored; the page as
+/// `photocraft-algo`'s `a_real_page_click_stage_timings` reads it): the user's setup, the page as
+/// a Multiply line layer over a white Background with an empty colour layer between.
+#[test]
+#[ignore]
+fn a_real_page_click_engine_timings() {
+    use std::time::Instant;
+    let Ok(path) = std::env::var("PHOTOCRAFT_FILL_PAGE") else { return };
+    let w: u32 = std::env::var("PHOTOCRAFT_FILL_PAGE_W").unwrap().parse().unwrap();
+    let bytes = std::fs::read(&path).unwrap();
+    let h = (bytes.len() / 4) as u32 / w;
+    let seeds: Vec<(i64, i64)> = std::fs::read_to_string(path.replace(".rgba", ".seeds"))
+        .unwrap()
+        .lines()
+        .filter_map(|l| l.split_once(' ').map(|(x, y)| (x.parse().unwrap(), y.parse().unwrap())))
+        .collect();
+    let mut s = Session::new();
+    s.execute("file.new", json!({"width": w, "height": h, "background": "white"})).unwrap();
+    s.execute("layer.new.layer", json!({"name": "Colour"})).unwrap();
+    let colour = s.active().unwrap().active_layer.unwrap();
+    s.execute("layer.new.layer", json!({"name": "Lines"})).unwrap();
+    let lines = s.active().unwrap().active_layer.unwrap();
+    s.edit("page", |doc, _| {
+        let surf = doc.layer_mut(lines).unwrap().surface_mut().unwrap();
+        let flat: Vec<f32> = bytes.iter().map(|b| f32::from(*b) / 255.0).collect();
+        surf.write_region(Rect::new(0, 0, w as i32, h as i32), &flat);
+        Ok(())
+    })
+    .unwrap();
+    s.execute("layer.setProps", json!({"layer": lines, "blend": "multiply"})).unwrap();
+    s.execute("layer.select", json!({"layer": colour})).unwrap();
+    for (k, (x, y)) in seeds.iter().enumerate() {
+        let p = json!({"x": x, "y": y, "reference": "all", "closeGap": 4, "areaScaling": 1, "contents": "color", "color": format!("#{:06x}", 0x40_4040 + k * 0x05_0a03)});
+        let t = Instant::now();
+        let (region, _) = region_blocked(&s, &p, None).unwrap();
+        let find = t.elapsed().as_secs_f64() * 1000.0;
+        let t = Instant::now();
+        s.execute(FILL_ID, p).unwrap();
+        let whole = t.elapsed().as_secs_f64() * 1000.0;
+        let b = region.map(|r| r.bbox).unwrap_or(Rect::EMPTY);
+        eprintln!("{k:2} {}x{}: region {find:5.0} ms, the whole click {whole:5.0} ms", b.width(), b.height());
+    }
+}
+
+/// User report (2026-12-07): line art in a Multiply group with a patch of opaque white on it (a
+/// layer masked off, white showing through) looks like paper, and a click fills over it, but the
+/// Smart Fill brush (and Enclose and Fill), which leave the paper out, met the white as a solid
+/// thing and left it unfilled. Paint that doesn't show over the paper is see-through to them.
+#[test]
+fn white_in_a_multiply_group_is_paper_to_the_smart_fill_brush() {
+    for grouped in [true, false] {
+        let (mut s, lines, colour) = inked(8);
+        s.edit("white patch", |doc, _| {
+            doc.layer_mut(lines).unwrap().surface_mut().unwrap().fill_rect(Rect::new(12, 12, 24, 24), &[1.0, 1.0, 1.0, 1.0]);
+            Ok(())
+        })
+        .unwrap();
+        if grouped {
+            s.execute("layer.select", json!({"layer": lines.0, "mode": "replace"})).unwrap();
+            s.execute("layer.groupLayers", json!({"name": "Ink"})).unwrap();
+            let group = s.active().unwrap().active_layer.unwrap();
+            assert_ne!(group, lines);
+            s.edit("multiply", |doc, _| {
+                doc.layer_mut(group).unwrap().blend = BlendMode::Multiply;
+                Ok(())
+            })
+            .unwrap();
+            s.execute("layer.select", json!({"layer": colour.0, "mode": "replace"})).unwrap();
+        } else {
+            s.edit("multiply", |doc, _| {
+                doc.layer_mut(lines).unwrap().blend = BlendMode::Multiply;
+                Ok(())
+            })
+            .unwrap();
+        }
+        let p = json!({"reference": "all", "closeGap": 4, "antiAlias": false, "color": RED, "smart": [[3, 20], [37, 20]], "size": 20});
+        assert_eq!(s.execute(FILL_ID, p).unwrap()["filled"], true);
+        for (x, y) in [(8, 8), (18, 18), (13, 22), (30, 30)] {
+            assert!(is_red(rgba(&s, colour, x, y)), "grouped {grouped}: ({x}, {y})");
+        }
+        assert_eq!(rgba(&s, colour, 1, 20)[3], 0.0, "grouped {grouped}: not past the lines");
+        // The lines themselves still stop it: black over white and over black alike.
+        let lasso = json!({"reference": "all", "closeGap": 4, "antiAlias": false, "color": RED, "lasso": [[2, 2], [38, 2], [38, 38], [2, 38]]});
+        s.execute("edit.undo", json!({})).unwrap();
+        assert_eq!(s.execute(FILL_ID, lasso).unwrap()["filled"], true);
+        assert!(is_red(rgba(&s, colour, 18, 18)) && rgba(&s, colour, 1, 1)[3] == 0.0, "grouped {grouped}: Enclose and Fill");
+    }
+}
+
+/// User report (2026-12-07, testfill.psd): line art on its own near-white paper (an upscaled
+/// layer, 229вЂ“254, in a Normal group) is paper to the Smart Fill brush, as to a click; a pale
+/// flat beside it is not.
+#[test]
+fn near_white_paper_on_the_line_layer_is_paper_to_the_smart_fill_brush() {
+    let (mut s, lines, colour) = inked(8);
+    s.edit("paper", |doc, _| {
+        let surf = doc.layer_mut(lines).unwrap().surface_mut().unwrap();
+        surf.fill_rect(Rect::new(6, 6, 34, 34), &[0.92, 0.92, 0.9, 1.0]);
+        Ok(())
+    })
+    .unwrap();
+    let p = json!({"reference": "all", "closeGap": 4, "antiAlias": false, "tolerance": 36, "color": RED, "smart": [[3, 20], [37, 20]], "size": 20});
+    assert_eq!(s.execute(FILL_ID, p).unwrap()["filled"], true);
+    for (x, y) in [(8, 8), (20, 20), (30, 30)] {
+        assert!(is_red(rgba(&s, colour, x, y)), "({x}, {y})");
+    }
+    // A pale flat on the line layer stays a thing of its own.
+    s.execute("edit.undo", json!({})).unwrap();
+    s.edit("pale flat", |doc, _| {
+        doc.layer_mut(lines).unwrap().surface_mut().unwrap().fill_rect(Rect::new(6, 6, 34, 34), &[1.0, 0.8, 0.7, 1.0]);
+        Ok(())
+    })
+    .unwrap();
+    let lasso = json!({"reference": "all", "closeGap": 4, "antiAlias": false, "tolerance": 36, "color": RED, "lasso": [[2, 2], [38, 2], [38, 38], [2, 38]]});
+    s.execute(FILL_ID, lasso).unwrap();
+    assert!(!is_red(rgba(&s, colour, 20, 20)), "the pale flat is not paper");
 }

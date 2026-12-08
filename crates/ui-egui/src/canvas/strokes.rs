@@ -344,6 +344,12 @@ pub(super) fn live_stroke(app: &PhotocraftApp, idx: usize) -> Option<&LiveStroke
 pub(super) fn stroke_params(app: &PhotocraftApp, d: &Drag, points: &[Vec<f64>]) -> serde_json::Value {
     let tool = d.tool;
     let mut p = json!({ "points": points, "erase": d.erase, "zoom": app.point_zoom(), "target": paint_target(app) });
+    // The Smart Fill brush's right button: its round tip and size, not the session brush's.
+    if tool == Tool::Brush
+        && let Some(o) = p.as_object_mut()
+    {
+        o.extend(crate::fill_tool_ui::brush_patch(app));
+    }
     unsmoothed_line(&mut p, d.line);
     if d.clear {
         p["mode"] = json!("clear");
@@ -474,6 +480,14 @@ pub(super) fn begin_live_stroke(app: &PhotocraftApp) -> Option<LiveStroke> {
         fed: if d.tool == Tool::MixerBrush { 1 } else { d.points.len() },
         preview_failed: false,
     })
+}
+
+/// Drop the painting stroke in progress without committing it: nothing it drew stays and History
+/// doesn't hear of it (`fill_tool_ui::chord`).
+pub(crate) fn drop_stroke(app: &mut PhotocraftApp) {
+    app.drag = None;
+    app.live_stroke = None;
+    app.session.clear_live_stroke();
 }
 
 /// Cancel uncommitted mixer paint when its document, tool or input context goes away.

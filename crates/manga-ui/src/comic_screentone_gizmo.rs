@@ -334,20 +334,17 @@ fn hit_with(
     let hs = handles(spec, bounds, xf);
     let p = xf.to_screen(at[0] as f32, at[1] as f32);
     let mut best: Option<(f32, Handle)> = None;
-    for (kind, q, limit) in [
-        (Handle::Origin, hs[0], metrics.origin_hit_r),
-        (Handle::ArmX, hs[1], metrics.hit_r),
-        (Handle::ArmY, hs[2], metrics.hit_r),
-    ] {
+    for (kind, q) in [(Handle::Origin, hs[0]), (Handle::ArmX, hs[1]), (Handle::ArmY, hs[2])] {
         let d = q.distance(p);
-        if d <= limit && best.is_none_or(|(bd, _)| d < bd) {
+        if d <= metrics.hit_r && best.is_none_or(|(bd, _)| d < bd) {
             best = Some((d, kind));
         }
     }
     if let Some([gs, gm, ge]) = grad_handles(spec, bounds, xf) {
         for (kind, q) in [(Handle::GradStart, gs), (Handle::GradMid, gm), (Handle::GradEnd, ge)] {
             let d = q.distance(p);
-            if d <= metrics.density_hit_r && best.is_none_or(|(bd, _)| d < bd) {
+            // Gradient handles are painted on top of the pattern handles, so win exact ties.
+            if d <= metrics.density_hit_r && best.is_none_or(|(bd, _)| d <= bd + 1e-3) {
                 best = Some((d, kind));
             }
         }

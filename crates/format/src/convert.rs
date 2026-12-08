@@ -128,10 +128,23 @@ fn video_m(v: &photocraft_doc::VideoData, sink: &mut dyn Sink) -> crate::manifes
 }
 
 fn layer_m(l: &Layer, sink: &mut dyn Sink) -> LayerM {
+    // Children first, from this small frame: the conversion's large locals stay off the stack
+    // that grows with each nesting level.
+    let children = if let LayerContent::Group(g) = &l.content {
+        g.children.iter().map(|c| layer_m(c, sink)).collect()
+    } else {
+        Vec::new()
+    };
+    layer_m_with(l, children, sink)
+}
+
+/// One layer, given its already converted group children.
+#[inline(never)]
+fn layer_m_with(l: &Layer, children: Vec<LayerM>, sink: &mut dyn Sink) -> LayerM {
     let content = match &l.content {
         LayerContent::Raster(s) => ContentM::Raster { surface: surface_m(s, sink) },
         LayerContent::Group(g) => ContentM::Group {
-            children: g.children.iter().map(|c| layer_m(c, sink)).collect(),
+            children,
             expanded: g.expanded,
             artboard: g.artboard.clone(),
             frame_stroke: g.frame_stroke.clone(),

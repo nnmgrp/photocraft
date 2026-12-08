@@ -276,15 +276,44 @@ pub(crate) fn read_manifest(src: &dyn ByteSource, opts: &LoadOptions) -> Result<
     Ok(m)
 }
 
-/// Decodes layers one at a time, group children first. Decoding the whole tree in one go costs
-/// kilobytes of stack per nesting level; here each level only holds a few pointers.
+/// Decodes layers one at a time, group children first, using an explicit heap stack so deep
+/// nesting (`MAX_GROUP_DEPTH`) stays in O(1) call stack on 1 MiB Windows/wasm threads.
 fn layers_from_json(values: Vec<serde_json::Value>) -> Result<Vec<LayerM>> {
-    let mut out = Vec::with_capacity(values.len());
-    for mut v in values {
-        let children = layers_from_json(take_array(&mut v, "/content/children"))?;
-        out.push(layer_from_json(v, children)?);
+    struct Frame {
+        remaining: std::vec::IntoIter<serde_json::Value>,
+        pending_v: Option<serde_json::Value>,
+        built: Vec<LayerM>,
     }
-    Ok(out)
+    let root_cap = values.len();
+    let mut stack = vec![Frame {
+        remaining: values.into_iter(),
+        pending_v: None,
+        built: Vec::with_capacity(root_cap),
+    }];
+    while let Some(top) = stack.last_mut() {
+        if let Some(mut v) = top.remaining.next() {
+            let child_vals = take_array(&mut v, "/content/children");
+            if child_vals.is_empty() {
+                top.built.push(layer_from_json(v, Vec::new())?);
+            } else {
+                let child_cap = child_vals.len();
+                top.pending_v = Some(v);
+                stack.push(Frame {
+                    remaining: child_vals.into_iter(),
+                    pending_v: None,
+                    built: Vec::with_capacity(child_cap),
+                });
+            }
+        } else if let Some(finished) = stack.pop() {
+            let Some(parent) = stack.last_mut() else {
+                return Ok(finished.built);
+            };
+            if let Some(parent_v) = parent.pending_v.take() {
+                parent.built.push(layer_from_json(parent_v, finished.built)?);
+            }
+        }
+    }
+    Ok(Vec::new())
 }
 
 /// One layer without its children (kept out of line so its large locals stay off the recursion).

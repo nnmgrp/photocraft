@@ -38,7 +38,7 @@ x11rb = { version = "=0.13.2", default-features = false, features = ["xinput"] }
 [target.'cfg(target_os = "windows")'.dependencies]
 log = { workspace = true }
 wintab = "=0.1.1"
-windows = { version = "=0.62.2", features = ["Win32_Foundation"] }
+windows = { version = "=0.62.2", features = ["Win32_Foundation", "Win32_Graphics_Dxgi"] }
 
 # Tests build real tablet NSEvents (from CGEvents) and read them through the monitor's path.
 [target.'cfg(target_os = "macos")'.dev-dependencies]

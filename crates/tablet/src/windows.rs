@@ -113,6 +113,50 @@ unsafe extern "system" {
     fn CallNextHookEx(hhk: *mut std::ffi::c_void, n_code: i32, w_param: usize, l_param: isize) -> isize;
     fn GetCurrentThreadId() -> u32;
     fn GetPointerPenInfo(pointer_id: u32, pen_info: *mut POINTER_PEN_INFO) -> i32;
+    fn RegisterRawInputDevices(devices: *const RAWINPUTDEVICE, count: u32, size: u32) -> i32;
+    fn GetLastError() -> u32;
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct RAWINPUTDEVICE {
+    us_usage_page: u16,
+    us_usage: u16,
+    dw_flags: u32,
+    hwnd_target: *mut std::ffi::c_void,
+}
+
+/// `HID_USAGE_PAGE_GENERIC` / `HID_USAGE_GENERIC_MOUSE` (hidusage.h).
+const HID_USAGE_PAGE_GENERIC: u16 = 0x01;
+const HID_USAGE_GENERIC_MOUSE: u16 = 0x02;
+/// `RIDEV_REMOVE` (winuser.h): stop raw input from this device class (needs a null target).
+const RIDEV_REMOVE: u32 = 0x0000_0001;
+
+/// Stop the raw mouse input (`WM_INPUT`) winit registers this process for. winit asks for every
+/// mouse's raw reports by default, for `DeviceEvent`s PhotoCraft doesn't use, and eframe has no
+/// way to turn that off. A gaming mouse sends 1000-8000 reports a second, each queued as a
+/// `WM_INPUT`, and Windows only sends `WM_PAINT` while the queue is empty: frames starved while
+/// the mouse moved (user report: panning lagged with the mouse, not with a moved cursor; a pan at
+/// 159 fps fell to 59 fps at 1 kHz and 14 fps at 8 kHz). Ordinary mouse messages, which egui
+/// reads, are coalesced and unaffected. Call it on the UI thread once the event loop exists.
+/// Adapted from wilwal2020/photocraft@e2db77349 (MIT OR Apache-2.0).
+pub fn stop_raw_mouse_input() -> Result<(), crate::Error> {
+    let device = RAWINPUTDEVICE {
+        us_usage_page: HID_USAGE_PAGE_GENERIC,
+        us_usage: HID_USAGE_GENERIC_MOUSE,
+        dw_flags: RIDEV_REMOVE,
+        hwnd_target: std::ptr::null_mut(),
+    };
+    // SAFETY: one valid, initialised RAWINPUTDEVICE with its own size; RIDEV_REMOVE with a null
+    // target is the documented way to unregister a device class. GetLastError has no
+    // preconditions.
+    let ok = unsafe { RegisterRawInputDevices(&device, 1, std::mem::size_of::<RAWINPUTDEVICE>() as u32) };
+    if ok == 0 {
+        // SAFETY: see above.
+        let code = unsafe { GetLastError() };
+        return Err(crate::Error::Platform(format!("RegisterRawInputDevices (remove the mouse) failed: error {code}")));
+    }
+    Ok(())
 }
 
 const WH_GETMESSAGE: i32 = 3;

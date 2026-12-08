@@ -80,6 +80,16 @@ pub fn install_wintab(cc: &eframe::CreationContext<'_>, feed: &StylusFeed, enabl
     }))
 }
 
+/// Stop winit's raw mouse input (Windows): a high polling rate mouse's reports starved the
+/// window's frames while it moved. On failure this logs why.
+/// Adapted from wilwal2020/photocraft@e2db77349 (MIT OR Apache-2.0).
+#[cfg(target_os = "windows")]
+pub fn stop_raw_mouse_input() {
+    if let Err(e) = photocraft_tablet::windows::stop_raw_mouse_input() {
+        log::warn!("{e}");
+    }
+}
+
 /// Stylus barrel button down check (Windows). The right mouse button is left to egui, which
 /// reports the logical secondary button (swapped buttons included) for the app's own window only.
 #[cfg(target_os = "windows")]

@@ -746,6 +746,10 @@ fn main() -> eframe::Result {
             if let Some(monitor) = tablet::install_windows() {
                 let _ = tablet_monitor_win.set(monitor);
             }
+            // winit registered every mouse for raw input when it made the event loop; nothing here
+            // reads it, and a fast mouse's reports kept the window from drawing.
+            #[cfg(target_os = "windows")]
+            tablet::stop_raw_mouse_input();
             // With Windows Ink disabled for the tablet, WinTab supplies the pen pressure, tilt,
             // rotation and eraser end; the vendor driver still moves the cursor.
             #[cfg(target_os = "windows")]

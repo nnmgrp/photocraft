@@ -13,6 +13,8 @@ Ports from `wilwal2020/photocraft`, branch `photoshop-parity-0.23`, into this re
 
 | VRAM | Бюджет видеопамяти процесса, предупреждение и перезагрузка холста; защита `DeviceHealth::guard` | `wilwal2020/photocraft@0eff6a147`, `0bf3fcbf6` | wilwal2020 | MIT OR Apache-2.0 | `crates/ui-egui/src/gpu_memory.rs`, `crates/ui-egui/src/services.rs`, `crates/ui-egui/src/lib.rs`, `crates/tablet/src/lib.rs`, `crates/tablet/src/windows.rs`, `apps/photocraft/src/tablet.rs`, `apps/photocraft/src/main.rs`, `crates/ui-egui/src/app.rs`, `crates/ui-egui/src/app/frame.rs`, `crates/gpu/src/health.rs` |
 
+| 240 Hz | Отключение raw mouse input winit на Windows (`stop_raw_mouse_input`) | `wilwal2020/photocraft@e2db77349` | wilwal2020 | MIT OR Apache-2.0 | `crates/tablet/src/windows.rs`, `apps/photocraft/src/tablet.rs`, `apps/photocraft/src/main.rs`, `crates/tablet/Cargo.toml` |
+
 ## Не перенесено
 
 - `prefetch` (параллельное кодирование слоёв с потолком `PREFETCH_BYTES`) из `e75fc2148`

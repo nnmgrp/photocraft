@@ -20,6 +20,8 @@
 	Opacity	Непрозрачность
 	Size	Размер
 	Angle:	Угол:
+	Dot Angle:	Угол точек:
+	Dot Angle	Угол точек
 	Align	Выравнивание
 	OK	OK
 	Cancel	Отмена
@@ -565,6 +567,7 @@ layers	Fill:	Заливка:
 	3-stage kakeami	3-ступенчатый какеами
 	Inner Radius:	Внутр. радиус:
 	Euclidean	Евклидов (CSP)
+	Euclidean halftone: smooth gradient transition through 50% checkerboard (black dots → checkerboard → white dots)	Евклидов растр: плавный переход через шахматное поле 50% (чёрные точки → шахматка → белые точки)
 	Sand Noise	Песок / волокно
 	Custom Texture	Своя текстура
 	Sand Aspect X:	Растяж. песка X:

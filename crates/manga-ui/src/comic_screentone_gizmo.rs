@@ -23,7 +23,7 @@ use photocraft_doc::{Document, Layer, LayerContent, LayerId, Rect};
 use photocraft_raster::Surface;
 use serde_json::json;
 
-use crate::comic_screentone_panel::{CMD_LAYER, ScreentoneTargetInfo, ScreentoneUi, params};
+use crate::comic_screentone_panel::{CMD_LAYER, ScreentoneGizmoMode, ScreentoneTargetInfo, ScreentoneUi, params};
 use crate::view::{CanvasToolEvent, CanvasViewXform, screentone_sheet_bounds};
 use crate::{BridgeDocId, OutCommand};
 
@@ -151,6 +151,20 @@ enum Handle {
     GradMid,
     /// Persistent gradient end point (`Shift` snaps angle relative to `GradStart`).
     GradEnd,
+    /// The rotation handle on the green `X=Y` ring's rim (`Shift` snaps to 15° steps).
+    RingRotate,
+    /// The gradient rotation handle around `GradMid` for non-radial types (`Shift` 15°).
+    GradRotate,
+}
+
+/// Which set of on-canvas handles answers the pointer. A panel/capsule UI state kept in
+/// [`ScreentoneUi`]; a layer without a gradient is effectively `Grid` regardless of it.
+fn effective_mode(st: &ScreentoneUi) -> ScreentoneGizmoMode {
+    if st.spec.grad_type == photocraft_algo::ScreentoneGradientType::None {
+        ScreentoneGizmoMode::Grid
+    } else {
+        st.gizmo_mode
+    }
 }
 
 /// A grab in flight: the handle kind, where the press happened and the spec as it stood at the
@@ -320,32 +334,88 @@ fn handles(spec: &ScreentoneSpec, bounds: Rect, xf: &CanvasViewXform) -> [egui::
 /// target, or `None` between handles.
 #[cfg(test)]
 fn hit(spec: &ScreentoneSpec, bounds: Rect, xf: &CanvasViewXform, at: [f64; 2]) -> Option<Handle> {
-    hit_with(spec, bounds, xf, at, crate::gizmo_style::GizmoMetrics::default())
+    hit_with(spec, bounds, xf, at, crate::gizmo_style::GizmoMetrics::default(), ScreentoneGizmoMode::Grid, false)
+}
+
+/// The on-canvas `[Grid | Grad]` pill toggle next to `Origin`. Returns `(center, half-size)` in
+/// screen space so both hit-testing and drawing share the geometry.
+fn mode_toggle_rect(hs: &[egui::Pos2; 3]) -> egui::Rect {
+    egui::Rect::from_center_size(hs[0] + vec2(0.0, 34.0), vec2(74.0, 22.0))
 }
 
 /// [`hit`] with the handle size chosen in the Nakama Dock settings.
+///
+/// Which handles answer depends on the gizmo mode:
+/// * `Grid`: `Origin / ArmX / ArmY` and, when `link_spacing_xy` holds (`|sx - sy| < 0.5`),
+///   the green ring `RingRotate` rim (priority after the exact pattern handles).
+/// * `Grad`: `GradStart / GradMid / GradEnd` plus `GradRotate` for non-radial types.
+/// The `[Grid | Grad]` pill below `Origin` always wins when the cursor is inside it.
 fn hit_with(
     spec: &ScreentoneSpec,
     bounds: Rect,
     xf: &CanvasViewXform,
     at: [f64; 2],
     metrics: crate::gizmo_style::GizmoMetrics,
+    mode: ScreentoneGizmoMode,
+    link_xy: bool,
 ) -> Option<Handle> {
     let hs = handles(spec, bounds, xf);
     let p = xf.to_screen(at[0] as f32, at[1] as f32);
+    // The `[Grid | Grad]` pill is handled before any drag in `pointer`, not here: hit-tests stay
+    // handle-only so a mode toggle never shadows the real handles under it.
     let mut best: Option<(f32, Handle)> = None;
-    for (kind, q) in [(Handle::Origin, hs[0]), (Handle::ArmX, hs[1]), (Handle::ArmY, hs[2])] {
-        let d = q.distance(p);
-        if d <= metrics.hit_r && best.is_none_or(|(bd, _)| d < bd) {
-            best = Some((d, kind));
+    match mode {
+        ScreentoneGizmoMode::Grid => {
+            for (kind, q) in [(Handle::Origin, hs[0]), (Handle::ArmX, hs[1]), (Handle::ArmY, hs[2])] {
+                let d = q.distance(p);
+                if d <= metrics.hit_r && best.is_none_or(|(bd, _)| d < bd) {
+                    best = Some((d, kind));
+                }
+            }
+            if link_xy && (spec.spacing_x - spec.spacing_y).abs() < 0.5 {
+                let ring_r = spec.spacing_x * xf.zoom;
+                if ring_r >= 26.0 {
+                    let c = hs[0];
+                    let d = c.distance(p);
+                    // The rim + the rotate handle sit outside the origin's own grab radius.
+                    if d >= metrics.origin_hit_r + 2.0 && (d - ring_r).abs() <= metrics.hit_r {
+                        best = Some(((d - ring_r).abs(), Handle::RingRotate));
+                    }
+                    let arm_deg = spec.angle + spec.rot_canvas - 135.0;
+                    let (sin, cos) = f32::to_radians(arm_deg).sin_cos();
+                    let q = c + vec2(cos * (ring_r + 18.0), sin * (ring_r + 18.0));
+                    let dq = q.distance(p);
+                    if dq <= metrics.hit_r && best.is_none_or(|(bd, _)| dq < bd) {
+                        best = Some((dq, Handle::RingRotate));
+                    }
+                }
+            }
         }
-    }
-    if let Some([gs, gm, ge]) = grad_handles(spec, bounds, xf) {
-        for (kind, q) in [(Handle::GradStart, gs), (Handle::GradMid, gm), (Handle::GradEnd, ge)] {
-            let d = q.distance(p);
-            // Gradient handles are painted on top of the pattern handles, so win exact ties.
-            if d <= metrics.density_hit_r && best.is_none_or(|(bd, _)| d <= bd + 1e-3) {
-                best = Some((d, kind));
+        ScreentoneGizmoMode::Grad => {
+            if let Some([gs, gm, ge]) = grad_handles(spec, bounds, xf) {
+                for (kind, q) in [(Handle::GradStart, gs), (Handle::GradMid, gm), (Handle::GradEnd, ge)] {
+                    let d = q.distance(p);
+                    if d <= metrics.density_hit_r && best.is_none_or(|(bd, _)| d <= bd + 1e-3) {
+                        best = Some((d, kind));
+                    }
+                }
+                if spec.grad_type != photocraft_algo::ScreentoneGradientType::Radial
+                    && spec.grad_type != photocraft_algo::ScreentoneGradientType::None
+                {
+                    let (s0, e0) = spec.resolved_grad_segment(bounds.width().max(1) as f32, bounds.height().max(1) as f32);
+                    let lm = [s0[0] + (e0[0] - s0[0]) * 0.5, s0[1] + (e0[1] - s0[1]) * 0.5];
+                    let q = xf.to_screen(local_to_doc(spec, bounds, lm)[0] as f32, local_to_doc(spec, bounds, lm)[1] as f32);
+                    let perp = {
+                        let dx = e0[0] - s0[0];
+                        let dy = e0[1] - s0[1];
+                        let len = dx.hypot(dy).max(1e-6);
+                        vec2(-dy as f32 / len as f32, dx as f32 / len as f32)
+                    };
+                    let rot_q = q + perp * 20.0;
+                    if rot_q.distance(p) <= metrics.hit_r && best.is_none_or(|(bd, _)| rot_q.distance(p) < bd) {
+                        best = Some((rot_q.distance(p), Handle::GradRotate));
+                    }
+                }
             }
         }
     }
@@ -368,7 +438,23 @@ pub fn pointer(
     match ev {
         CanvasToolEvent::Down { x, y, .. } => {
             let Some(bounds) = sheet_bounds(view, gizmo) else { return false };
-            let Some(kind) = hit_with(&st.spec, bounds, view.xf, [x, y], view.metrics) else { return false };
+            let mode = effective_mode(st);
+            // The `[Grid | Grad]` pill sits right below Origin; clicking it flips the mode and
+            // never starts a drag. Checked before the handle hit-test so it wins over the rim.
+            let scr = view.xf.to_screen(x as f32, y as f32);
+            if st.spec.grad_type != photocraft_algo::ScreentoneGradientType::None {
+                let hs = handles(&st.spec, bounds, view.xf);
+                if mode_toggle_rect(&hs).contains(scr) {
+                    st.gizmo_mode = match mode {
+                        ScreentoneGizmoMode::Grid => ScreentoneGizmoMode::Grad,
+                        ScreentoneGizmoMode::Grad => ScreentoneGizmoMode::Grid,
+                    };
+                    return true;
+                }
+            }
+            let Some(kind) = hit_with(&st.spec, bounds, view.xf, [x, y], view.metrics, mode, st.link_spacing_xy) else {
+                return false;
+            };
             let gpu = gizmo_uses_gpu(view, st, gizmo);
             gizmo.drag = Some(Drag::new(kind, [x, y], st.spec.clone(), gpu));
             true
@@ -433,14 +519,56 @@ fn apply_drag(drag: &Drag, at: [f64; 2], shift: bool, bounds: Rect, st: &mut Scr
                     // Normalize into the panel field's −180..180 range.
                     spec.angle = (deg + 180.0).rem_euclid(360.0) - 180.0;
                     spec.spacing_x = dist.clamp(1.0, 2000.0);
-                    st.link_spacing_xy = false;
+                    if st.link_spacing_xy {
+                        // The X=Y lock stays engaged: both axes follow the arm together.
+                        spec.spacing_y = spec.spacing_x;
+                    } else {
+                        st.link_spacing_xy = false;
+                    }
                 }
                 Handle::ArmY => {
                     spec.spacing_y = dist.clamp(1.0, 2000.0);
-                    st.link_spacing_xy = false;
+                    if st.link_spacing_xy {
+                        spec.spacing_x = spec.spacing_y;
+                    } else {
+                        st.link_spacing_xy = false;
+                    }
                 }
                 _ => {}
             }
+        }
+        Handle::RingRotate => {
+            // A green ring rim drag rotates the pattern angle by the pointer's angle delta
+            // around Origin (`Shift` snaps to 15°). Spacings are left untouched.
+            let a = anchor_doc(&drag.spec, bounds);
+            let start_ang = (drag.start_doc[1] - a[1]).atan2(drag.start_doc[0] - a[0]).to_degrees();
+            let cur_ang = (at[1] - a[1]).atan2(at[0] - a[0]).to_degrees();
+            let mut delta = (cur_ang - start_ang + 180.0).rem_euclid(360.0) - 180.0;
+            if shift {
+                delta = (delta / 15.0).round() * 15.0;
+            }
+            spec.angle = ((f64::from(drag.spec.angle) + delta + 180.0).rem_euclid(360.0) - 180.0) as f32;
+        }
+        Handle::GradRotate => {
+            // Non-radial gradient rotation handle around `GradMid`; Radial never moves the center.
+            let bw = bounds.width().max(1) as f32;
+            let bh = bounds.height().max(1) as f32;
+            let (s0, e0) = drag.spec.resolved_grad_segment(bw, bh);
+            let mid = [s0[0] + (e0[0] - s0[0]) * 0.5, s0[1] + (e0[1] - s0[1]) * 0.5];
+            let md = local_to_doc(&drag.spec, bounds, mid);
+            let start_ang = (drag.start_doc[1] - md[1]).atan2(drag.start_doc[0] - md[0]).to_degrees();
+            let cur_ang = (at[1] - md[1]).atan2(at[0] - md[0]).to_degrees();
+            let mut delta = (cur_ang - start_ang + 180.0).rem_euclid(360.0) - 180.0;
+            if shift {
+                delta = (delta / 15.0).round() * 15.0;
+            }
+            let cur = f64::from(drag.spec.grad_angle);
+            spec.grad_angle = ((cur + delta + 180.0).rem_euclid(360.0) - 180.0) as f32;
+            let ang = spec.grad_angle.to_radians();
+            let len = (e0[0] - s0[0]).hypot(e0[1] - s0[1]).max(2.0);
+            let half = len * 0.5;
+            spec.grad_start = Some([mid[0] - ang.cos() * half, mid[1] - ang.sin() * half]);
+            spec.grad_end = Some([mid[0] + ang.cos() * half, mid[1] + ang.sin() * half]);
         }
         Handle::GradStart | Handle::GradMid | Handle::GradEnd => {
             let bw = bounds.width().max(1) as f32;
@@ -704,12 +832,13 @@ pub fn draw(painter: &egui::Painter, view: &GizmoView<'_>, st: &ScreentoneUi, gi
     let Some(bounds) = sheet_bounds(view, gizmo) else { return };
     let hs = handles(&st.spec, bounds, view.xf);
     let tokens = crate::theme::Tokens::get(painter.ctx());
+    let mode = effective_mode(st);
     let active_kind = gizmo.drag.as_ref().map(|d| d.kind);
     let hover_kind = if active_kind.is_none() {
         painter
             .ctx()
             .input(|i| i.pointer.hover_pos())
-            .and_then(|p| hit_with(&st.spec, bounds, view.xf, view.xf.to_doc(p), view.metrics))
+            .and_then(|p| hit_with(&st.spec, bounds, view.xf, view.xf.to_doc(p), view.metrics, mode, st.link_spacing_xy))
     } else {
         None
     };
@@ -723,27 +852,66 @@ pub fn draw(painter: &egui::Painter, view: &GizmoView<'_>, st: &ScreentoneUi, gi
         painter.circle_stroke(hs[0], r_screen, egui::Stroke::new(1.6, tokens.accent.linear_multiply(0.85)));
     }
 
-    // Contrast guide rays + Origin crosshair.
     let origin_col = egui::Color32::from_rgb(37, 99, 235);
     let arm_x_col = egui::Color32::from_rgb(245, 158, 11);
-    crate::gizmo_style::draw_contrast_line(painter, hs[0] - vec2(12.0, 0.0), hs[0] + vec2(12.0, 0.0), view.metrics.line_w, origin_col);
-    crate::gizmo_style::draw_contrast_line(painter, hs[0] - vec2(0.0, 12.0), hs[0] + vec2(0.0, 12.0), view.metrics.line_w, origin_col);
-    crate::gizmo_style::draw_contrast_line(painter, hs[0], hs[1], view.metrics.line_w, arm_x_col);
-    crate::gizmo_style::draw_contrast_line(painter, hs[0], hs[2], view.metrics.line_w, tokens.accent);
+    let green_col = egui::Color32::from_rgb(16, 185, 129);
+    // In `Grad` mode the pattern handles stay visible but muted and are never active/hovered.
+    let dim = |col: egui::Color32| col.linear_multiply(if mode == ScreentoneGizmoMode::Grad { 0.35 } else { 1.0 });
 
-    crate::gizmo_style::draw_metric_circle(painter, hs[0], view.metrics.origin_r, origin_col, state_for(Handle::Origin), view.metrics);
-    crate::gizmo_style::draw_contrast_diamond(painter, hs[1], view.metrics.handle_r, arm_x_col, state_for(Handle::ArmX));
-    crate::gizmo_style::draw_metric_circle(painter, hs[2], view.metrics.handle_r - 0.7, tokens.accent, state_for(Handle::ArmY), view.metrics);
+    if mode == ScreentoneGizmoMode::Grid {
+        crate::gizmo_style::draw_contrast_line(painter, hs[0] - vec2(12.0, 0.0), hs[0] + vec2(12.0, 0.0), view.metrics.line_w, dim(origin_col));
+        crate::gizmo_style::draw_contrast_line(painter, hs[0] - vec2(0.0, 12.0), hs[0] + vec2(0.0, 12.0), view.metrics.line_w, dim(origin_col));
+        crate::gizmo_style::draw_contrast_line(painter, hs[0], hs[1], view.metrics.line_w, dim(arm_x_col));
+        crate::gizmo_style::draw_contrast_line(painter, hs[0], hs[2], view.metrics.line_w, dim(tokens.accent));
+
+        crate::gizmo_style::draw_metric_circle(painter, hs[0], view.metrics.origin_r, dim(origin_col), state_for(Handle::Origin), view.metrics);
+        crate::gizmo_style::draw_contrast_diamond(painter, hs[1], view.metrics.handle_r, dim(arm_x_col), state_for(Handle::ArmX));
+        crate::gizmo_style::draw_metric_circle(painter, hs[2], view.metrics.handle_r - 0.7, dim(tokens.accent), state_for(Handle::ArmY), view.metrics);
+
+        // Green `X=Y` ring + rim rotate handle while the lock holds and the axes match.
+        if st.link_spacing_xy && (st.spec.spacing_x - st.spec.spacing_y).abs() < 0.5 {
+            let ring_r = st.spec.spacing_x * view.xf.zoom;
+            if ring_r >= 26.0 {
+                painter.circle_stroke(hs[0], ring_r, egui::Stroke::new(2.0, dim(green_col)));
+                painter.circle_stroke(hs[0], ring_r, egui::Stroke::new(1.0, egui::Color32::from_rgba_unmultiplied(255, 255, 255, 200)));
+                let arm_deg = st.spec.angle + st.spec.rot_canvas - 135.0;
+                let (sin, cos) = f32::to_radians(arm_deg).sin_cos();
+                let q = hs[0] + vec2(cos * (ring_r + 18.0), sin * (ring_r + 18.0));
+                crate::gizmo_style::draw_contrast_diamond(painter, q, view.metrics.handle_r, dim(green_col), state_for(Handle::RingRotate));
+            }
+        }
+    }
 
     // Persistent `start -> middle -> end` gradient gizmo when a gradient mapping is active.
     if let Some([gs, gm, ge]) = grad_handles(&st.spec, bounds, view.xf) {
-        let grad_col = egui::Color32::from_rgb(16, 185, 129);
-        let grad_start_col = if st.spec.grad_reverse { egui::Color32::from_rgb(240, 253, 244) } else { egui::Color32::from_rgb(6, 95, 70) };
-        let grad_end_col = if st.spec.grad_reverse { egui::Color32::from_rgb(6, 95, 70) } else { egui::Color32::from_rgb(240, 253, 244) };
+        let grad_col = dim(green_col);
+        let grad_start_col = dim(if st.spec.grad_reverse { egui::Color32::from_rgb(240, 253, 244) } else { egui::Color32::from_rgb(6, 95, 70) });
+        let grad_end_col = dim(if st.spec.grad_reverse { egui::Color32::from_rgb(6, 95, 70) } else { egui::Color32::from_rgb(240, 253, 244) });
         crate::gizmo_style::draw_contrast_dashed_line(painter, gs, ge, view.metrics.line_w, grad_col);
-        crate::gizmo_style::draw_metric_circle(painter, gs, view.metrics.density_r, grad_start_col, state_for(Handle::GradStart), view.metrics);
-        crate::gizmo_style::draw_metric_circle(painter, ge, view.metrics.density_r, grad_end_col, state_for(Handle::GradEnd), view.metrics);
-        crate::gizmo_style::draw_contrast_diamond(painter, gm, (view.metrics.handle_r * 0.85).max(4.5), grad_col, state_for(Handle::GradMid));
+        if mode == ScreentoneGizmoMode::Grad {
+            crate::gizmo_style::draw_metric_circle(painter, gs, view.metrics.density_r, grad_start_col, state_for(Handle::GradStart), view.metrics);
+            crate::gizmo_style::draw_metric_circle(painter, ge, view.metrics.density_r, grad_end_col, state_for(Handle::GradEnd), view.metrics);
+            crate::gizmo_style::draw_contrast_diamond(painter, gm, (view.metrics.handle_r * 0.85).max(4.5), grad_col, state_for(Handle::GradMid));
+            if st.spec.grad_type != photocraft_algo::ScreentoneGradientType::Radial {
+                let (s0, e0) = st.spec.resolved_grad_segment(bounds.width().max(1) as f32, bounds.height().max(1) as f32);
+                let lm = [s0[0] + (e0[0] - s0[0]) * 0.5, s0[1] + (e0[1] - s0[1]) * 0.5];
+                let ld = local_to_doc(&st.spec, bounds, lm);
+                let q = view.xf.to_screen(ld[0] as f32, ld[1] as f32);
+                let perp = {
+                    let dx = e0[0] - s0[0];
+                    let dy = e0[1] - s0[1];
+                    let len = dx.hypot(dy).max(1e-6);
+                    vec2(-dy as f32 / len as f32, dx as f32 / len as f32)
+                };
+                crate::gizmo_style::draw_contrast_diamond(painter, q + perp * 20.0, view.metrics.handle_r, grad_col, state_for(Handle::GradRotate));
+            }
+            // Radial: a thin double-contrast circle at `GradStart` with radius `dist(start,end)`.
+            if st.spec.grad_type == photocraft_algo::ScreentoneGradientType::Radial {
+                let r_px = gs.distance(ge);
+                painter.circle_stroke(gs, r_px, egui::Stroke::new(1.6, dim(green_col)));
+                painter.circle_stroke(gs, r_px, egui::Stroke::new(0.8, egui::Color32::from_rgba_unmultiplied(255, 255, 255, 200)));
+            }
+        }
         if state_for(Handle::GradMid) != crate::gizmo_style::HandleVisualState::Idle {
             crate::gizmo_style::draw_hud_pill(painter, gm + vec2(0.0, -22.0), &format!("Mid {:.0}%", st.spec.grad_midpoint * 100.0), grad_col);
         } else if state_for(Handle::GradStart) != crate::gizmo_style::HandleVisualState::Idle {
@@ -751,6 +919,18 @@ pub fn draw(painter: &egui::Painter, view: &GizmoView<'_>, st: &ScreentoneUi, gi
         } else if state_for(Handle::GradEnd) != crate::gizmo_style::HandleVisualState::Idle {
             crate::gizmo_style::draw_hud_pill(painter, ge + vec2(0.0, -22.0), &format!("End ({:.0}°)", st.spec.grad_angle), grad_col);
         }
+    }
+
+    // `[Grid | Grad]` pill: clickable toggle next to Origin whenever a gradient is active.
+    if st.spec.grad_type != photocraft_algo::ScreentoneGradientType::None {
+        let rect = mode_toggle_rect(&hs);
+        let label = match mode {
+            ScreentoneGizmoMode::Grid => "[Grid | Grad]",
+            ScreentoneGizmoMode::Grad => "[Grid | Grad]",
+        };
+        let col = if mode == ScreentoneGizmoMode::Grad { tokens.accent } else { dim(origin_col) };
+        crate::gizmo_style::draw_hud_pill(painter, rect.center(), label, col);
+        painter.rect_stroke(rect, 4.0, egui::Stroke::new(1.0, col), egui::StrokeKind::Inside);
     }
 }
 
@@ -762,7 +942,7 @@ pub fn hover_cursor(view: &GizmoView<'_>, st: &ScreentoneUi, gizmo: &ScreentoneG
     }
     let kind = gizmo.drag.as_ref().map(|d| d.kind).or_else(|| {
         let bounds = sheet_bounds(view, gizmo)?;
-        hit_with(&st.spec, bounds, view.xf, at, view.metrics)
+        hit_with(&st.spec, bounds, view.xf, at, view.metrics, effective_mode(st), st.link_spacing_xy)
     })?;
     Some(cursor_of(kind))
 }
@@ -777,6 +957,7 @@ fn cursor_of(kind: Handle) -> egui::CursorIcon {
         Handle::ArmY => egui::CursorIcon::AllScroll,
         Handle::GradStart | Handle::GradEnd => egui::CursorIcon::PointingHand,
         Handle::GradMid => egui::CursorIcon::ResizeHorizontal,
+        Handle::RingRotate | Handle::GradRotate => egui::CursorIcon::Alias,
     }
 }
 
@@ -790,8 +971,10 @@ mod tests {
 
     use super::{
         CMD_LAYER, Drag, GizmoView, HIT_PX, Handle, PREVIEW_CAP, PreviewInput, ScreentoneGizmoState, anchor_doc, apply_drag, arm_dir, cancel_drag, cursor_of,
-        doc_to_local, escape, gizmo_uses_gpu, grad_handles, handles, hit, pointer, preview_rect, refresh_preview, render_preview, spec_with,
+        doc_to_local, effective_mode, escape, gizmo_uses_gpu, grad_handles, handles, hit, hit_with, mode_toggle_rect, pointer, preview_rect,
+        refresh_preview, render_preview, spec_with,
     };
+    use crate::comic_screentone_panel::ScreentoneGizmoMode;
     use crate::view::{CanvasToolEvent, CanvasViewXform};
     use crate::{BridgeDocId, comic_screentone_panel::ScreentoneUi};
 
@@ -851,6 +1034,11 @@ mod tests {
 
     fn close(a: Pos2, b: [f32; 2]) -> bool {
         (a.x - b[0]).abs() < 1e-3 && (a.y - b[1]).abs() < 1e-3
+    }
+
+    /// A grid-mode hit test (the default for non-gradient tests).
+    fn hit_grid(spec: &ScreentoneSpec, bounds: DocRect, xf: &CanvasViewXform, at: [f64; 2], link_xy: bool) -> Option<Handle> {
+        hit_with(spec, bounds, xf, at, crate::gizmo_style::GizmoMetrics::default(), ScreentoneGizmoMode::Grid, link_xy)
     }
 
     #[test]
@@ -927,7 +1115,7 @@ mod tests {
 
     #[test]
     fn an_arm_drag_sets_angle_and_spacing_but_not_the_other_axis() {
-        let mut st = ScreentoneUi::default();
+        let mut st = ScreentoneUi { link_spacing_xy: false, ..Default::default() };
         let before = spec();
         let drag = Drag::new(Handle::ArmX, [56.0, 36.0], before.clone(), false);
         apply_drag(&drag, [68.0, 20.0], false, DocRect::new(0, 0, 96, 72), &mut st);
@@ -939,7 +1127,7 @@ mod tests {
 
     #[test]
     fn shift_snaps_the_arm_angle_to_fifteen_degree_steps() {
-        let mut st = ScreentoneUi::default();
+        let mut st = ScreentoneUi { link_spacing_xy: false, ..Default::default() };
         let drag = Drag::new(Handle::ArmX, [56.0, 36.0], spec(), false);
         apply_drag(&drag, [68.0, 20.0], true, DocRect::new(0, 0, 96, 72), &mut st);
         assert!(((st.spec.angle / 15.0).round() * 15.0 - st.spec.angle).abs() < 1e-4, "{}", st.spec.angle);
@@ -1222,9 +1410,10 @@ mod tests {
         assert!(close(hs[0], [100.0, 200.0]), "start at -100+200: {:?}", hs[0]);
         assert!(close(hs[1], [200.0, 200.0]), "mid at 0.5: {:?}", hs[1]);
         assert!(close(hs[2], [300.0, 200.0]), "end at +100+200: {:?}", hs[2]);
-        assert_eq!(hit(&st.spec, bounds, &xf, [100.0, 200.0]), Some(Handle::GradStart));
-        assert_eq!(hit(&st.spec, bounds, &xf, [200.0, 200.0]), Some(Handle::GradMid));
-        assert_eq!(hit(&st.spec, bounds, &xf, [300.0, 200.0]), Some(Handle::GradEnd));
+        let metrics = crate::gizmo_style::GizmoMetrics::default();
+        assert_eq!(hit_with(&st.spec, bounds, &xf, [100.0, 200.0], metrics, ScreentoneGizmoMode::Grad, false), Some(Handle::GradStart));
+        assert_eq!(hit_with(&st.spec, bounds, &xf, [200.0, 200.0], metrics, ScreentoneGizmoMode::Grad, false), Some(Handle::GradMid));
+        assert_eq!(hit_with(&st.spec, bounds, &xf, [300.0, 200.0], metrics, ScreentoneGizmoMode::Grad, false), Some(Handle::GradEnd));
 
         // Drag GradMid right to 75% along [-100..+100].
         let d_mid = Drag::new(Handle::GradMid, [200.0, 200.0], st.spec.clone(), false);
@@ -1236,5 +1425,128 @@ mod tests {
         apply_drag(&d_end, [300.0, 300.0], false, bounds, &mut st);
         assert_eq!(st.spec.grad_end, Some([100.0, 100.0]));
         assert!((st.spec.grad_angle - 26.565).abs() < 0.05, "got {}", st.spec.grad_angle);
+    }
+
+    #[test]
+    fn link_xy_syncs_both_arms_and_keeps_the_toggle_engaged() {
+        let bounds = DocRect::new(0, 0, 96, 72);
+        let mut st = ScreentoneUi {
+            spec: ScreentoneSpec { angle: 0.0, spacing_x: 8.0, spacing_y: 8.0, ..Default::default() },
+            link_spacing_xy: true,
+            ..Default::default()
+        };
+        // ArmX drag sets both axes and does not unlink: from Origin (48,36) to (80,36) is 32 px.
+        let d_x = Drag::new(Handle::ArmX, [56.0, 36.0], spec(), false);
+        apply_drag(&d_x, [80.0, 36.0], false, bounds, &mut st);
+        assert!(st.link_spacing_xy, "the X=Y lock stays engaged");
+        assert!((st.spec.spacing_x - 32.0).abs() < 1e-3, "x spacing {}", st.spec.spacing_x);
+        assert_eq!(st.spec.spacing_x, st.spec.spacing_y, "both axes follow ArmX");
+
+        // ArmY drag syncs back to X: from Origin to (48,12) is 24 px.
+        let d_y = Drag::new(Handle::ArmY, [48.0, 60.0], st.spec.clone(), false);
+        apply_drag(&d_y, [48.0, 12.0], false, bounds, &mut st);
+        assert!(st.link_spacing_xy);
+        assert!((st.spec.spacing_y - 24.0).abs() < 1e-3, "y spacing {}", st.spec.spacing_y);
+        assert_eq!(st.spec.spacing_x, st.spec.spacing_y, "ArmY syncs back to X");
+    }
+
+    #[test]
+    fn unlinked_arms_stay_independent() {
+        let bounds = DocRect::new(0, 0, 96, 72);
+        let mut st = ScreentoneUi { link_spacing_xy: false, ..Default::default() };
+        let before = spec();
+        st.spec = before.clone();
+        let d_x = Drag::new(Handle::ArmX, [56.0, 36.0], before.clone(), false);
+        apply_drag(&d_x, [80.0, 36.0], false, bounds, &mut st);
+        // `spacing_y` stays from the snapshot when the lock is off.
+        assert_eq!(st.spec.spacing_y, before.spacing_y);
+        assert!(!st.link_spacing_xy, "an unlinked drag must not turn the lock on");
+    }
+
+    #[test]
+    fn ring_rotate_drags_the_pattern_angle_without_touching_spacings() {
+        let bounds = DocRect::new(0, 0, 96, 72);
+        let xf = one_to_one();
+        let mut st = ScreentoneUi {
+            spec: ScreentoneSpec { angle: 0.0, spacing_x: 30.0, spacing_y: 30.0, ..Default::default() },
+            link_spacing_xy: true,
+            ..Default::default()
+        };
+        // The ring has radius 30 px around Origin (48,36). A point at 135° on the rim is not an
+        // arm handle, so it answers RingRotate when X=Y and nothing when unlinked.
+        let rim_135 = [(48.0 + 30.0 * 135.0_f64.to_radians().cos()), (36.0 + 30.0 * 135.0_f64.to_radians().sin())];
+        assert_eq!(hit_grid(&st.spec, bounds, &xf, rim_135, true), Some(Handle::RingRotate), "the rim answers when X=Y");
+        assert_eq!(hit_grid(&st.spec, bounds, &xf, rim_135, false), None, "no ring without the lock");
+        // Drag the right rim (0°) down to the bottom (+90°) around Origin -> angle goes to +90.
+        let d = Drag::new(Handle::RingRotate, [78.0, 36.0], st.spec.clone(), false);
+        apply_drag(&d, [48.0, 66.0], false, bounds, &mut st);
+        assert!((st.spec.angle - 90.0).abs() < 1e-2, "got {}", st.spec.angle);
+        assert_eq!(st.spec.spacing_x, 30.0, "ring rotation never moves the spacing");
+        assert_eq!(st.spec.spacing_y, 30.0);
+    }
+
+    #[test]
+    fn the_grid_grad_pill_flips_the_mode_and_radial_rounds_the_start() {
+        use photocraft_algo::ScreentoneGradientType;
+        let bounds = DocRect::new(0, 0, 400, 400);
+        let xf = CanvasViewXform {
+            rect: Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 400.0)),
+            zoom: 1.0,
+            center: [200.0, 200.0],
+            flip: false,
+            rotation: 0.0,
+            aspect: 1.0,
+        };
+        let make = |grad_type: ScreentoneGradientType| ScreentoneUi {
+            spec: ScreentoneSpec {
+                grad_type,
+                grad_start: Some([-120.0, 0.0]),
+                grad_end: Some([120.0, 0.0]),
+                grad_midpoint: 0.5,
+                grad_angle: 0.0,
+                ..spec()
+            },
+            gizmo_mode: ScreentoneGizmoMode::Grid,
+            ..Default::default()
+        };
+
+        let mut st = make(ScreentoneGradientType::Linear);
+        let hs = handles(&st.spec, bounds, &xf);
+        let pill = mode_toggle_rect(&hs);
+        let metrics = crate::gizmo_style::GizmoMetrics::default();
+        // The pill is a pointer-level toggle, not a handle: plain hit tests never see it.
+        assert_eq!(hit_grid(&st.spec, bounds, &xf, [f64::from(pill.center().x), f64::from(pill.center().y)], false), None, "the pill is not a handle");
+        assert_eq!(hit_grid(&st.spec, bounds, &xf, [200.0, 60.0], false), None, "outside handles falls through");
+
+        // Switch via pointer Down on the pill. The gizmo must be showing: use a real tone layer.
+        let (doc, id) = tone_doc(ScreentoneBackend::Cpu, (400, 400));
+        let mut g = ScreentoneGizmoState::default();
+        g.bind_layer(BridgeDocId(1), id);
+        let v = view(&doc, &xf, id);
+        let _ = pointer(
+            CanvasToolEvent::Down { x: f64::from(pill.center().x), y: f64::from(pill.center().y), pressure: 1.0 },
+            egui::Modifiers::NONE,
+            &v,
+            &mut st,
+            &mut g,
+            &mut Vec::new(),
+        );
+        assert_eq!(st.gizmo_mode, ScreentoneGizmoMode::Grad, "the pill flips to Grad");
+        assert_eq!(effective_mode(&st), ScreentoneGizmoMode::Grad);
+
+        // In Grad mode the gradient endpoints answer; the pattern arms do not.
+        assert_eq!(hit_with(&st.spec, bounds, &xf, [80.0, 200.0], metrics, ScreentoneGizmoMode::Grad, false), Some(Handle::GradStart));
+        assert_eq!(hit_with(&st.spec, bounds, &xf, [320.0, 200.0], metrics, ScreentoneGizmoMode::Grad, false), Some(Handle::GradEnd));
+
+        // Radial: the GradMode hits start/end; the draw path draws a double circle (just smoke-checks).
+        let mut radial = make(ScreentoneGradientType::Radial);
+        radial.gizmo_mode = ScreentoneGizmoMode::Grad;
+        assert_eq!(hit_with(&radial.spec, bounds, &xf, [80.0, 200.0], metrics, ScreentoneGizmoMode::Grad, false), Some(Handle::GradStart));
+        let ctx = egui::Context::default();
+        let (rdoc, rid) = tone_doc(ScreentoneBackend::Cpu, (400, 400));
+        let rv = view(&rdoc, &xf, rid);
+        let mut out = ctx.run_ui(Default::default(), |ui| super::draw(ui.painter(), &rv, &radial, &g));
+        assert!(!out.shapes.is_empty(), "the radial gizmo draws shapes");
+        out.textures_delta.clear();
     }
 }

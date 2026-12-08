@@ -3049,6 +3049,9 @@ mod native {
         let previous_mode = dock.mode;
         let mut config = std::mem::take(&mut app.manga.ui.nakama_dock);
         let mut capsule_state = std::mem::take(&mut app.manga.ui.canvas_capsule);
+        // The capsule edits its own tone copy; keep the `X=Y` lock in sync with the active
+        // screentone layer even when the full Screentones panel is not open.
+        app.manga.ui.screentone_ui.sync_lock_to_layer(frame.as_ref().and_then(|f| f.screentone_target.as_ref()));
         let mut tone = app.manga.ui.screentone_ui.clone();
         let out = match frame.as_ref().filter(|_| embed) {
             Some(frame) => {
@@ -3098,6 +3101,7 @@ mod native {
         let Some(frame) = build_capsule_frame(app) else { return };
         let view = frame.view();
         let mut capsule = std::mem::take(&mut app.manga.ui.canvas_capsule);
+        app.manga.ui.screentone_ui.sync_lock_to_layer(frame.screentone_target.as_ref());
         let mut tone = app.manga.ui.screentone_ui.clone();
         let dock = app.manga.ui.nakama_dock.clone();
         // A pinned macOS bar sits at the bottom edge; raise the capsule above it.

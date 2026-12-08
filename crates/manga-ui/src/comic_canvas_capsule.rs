@@ -442,14 +442,18 @@ fn draw_screentone(ui: &mut Ui, screentone: &mut ScreentoneUi, view: &CapsuleVie
             ui.label(RichText::new(format!("{doc_dpi:.0} DPI")).small());
         }
     });
-    let angle_label = ui.label(tl!("Angle:"));
+    let angle_label = ui.label(tl!("Dot Angle:"));
     let angle = ui.add(DragValue::new(&mut screentone.spec.angle).speed(1.0).suffix("°")).labelled_by(angle_label.id);
     if angle.changed() {
         screentone.spec.angle = screentone.spec.angle.rem_euclid(360.0);
         changed = true;
     }
     let is_eucl = screentone.spec.pattern_type == PatternType::Dots && screentone.spec.dot_shape == DotShape::Euclidean;
-    if ui.selectable_label(is_eucl, tl!("Euclidean")).clicked() {
+    if ui
+        .selectable_label(is_eucl, tl!("Euclidean"))
+        .on_hover_text(tl!("Euclidean halftone: smooth gradient transition through 50% checkerboard (black dots → checkerboard → white dots)"))
+        .clicked()
+    {
         toggle_euclidean_dot_shape(&mut screentone.spec);
         changed = true;
     }

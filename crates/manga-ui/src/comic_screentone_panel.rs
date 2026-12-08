@@ -78,6 +78,19 @@ pub struct ScreentoneUi {
     /// change exactly once and never overrides a manual click on the same layer.
     #[serde(skip)]
     pub synced_layer_id: Option<(crate::BridgeDocId, photocraft_doc::LayerId)>,
+    /// Which half of the gizmo answers the pointer: `Grid` (pattern arms + X=Y ring) or
+    /// `Grad` (gradient endpoints + rotation handle). A panel-only / capsule state; a layer
+    /// with no gradient is effectively `Grid`.
+    #[serde(skip)]
+    pub gizmo_mode: ScreentoneGizmoMode,
+}
+
+/// Which set of on-canvas handles is interactive right now.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ScreentoneGizmoMode {
+    #[default]
+    Grid,
+    Grad,
 }
 
 fn default_link_spacing_xy() -> bool {
@@ -107,6 +120,7 @@ impl Default for ScreentoneUi {
             link_spacing_xy: true,
             doc_dpi: 600.0,
             synced_layer_id: None,
+            gizmo_mode: ScreentoneGizmoMode::default(),
         }
     }
 }
@@ -390,14 +404,22 @@ fn draw_core_grid(ui: &mut egui::Ui, st: &mut ScreentoneUi, t: Tokens) {
         }
         let is_eucl = st.spec.pattern_type == PatternType::Dots && st.spec.dot_shape == DotShape::Euclidean;
         if !narrow_grid {
-            if ui.selectable_label(is_eucl, tl!("Euclidean")).clicked() {
+            if ui
+                .selectable_label(is_eucl, tl!("Euclidean"))
+                .on_hover_text(tl!("Euclidean halftone: smooth gradient transition through 50% checkerboard (black dots → checkerboard → white dots)"))
+                .clicked()
+            {
                 crate::comic_canvas_capsule::toggle_euclidean_dot_shape(&mut st.spec);
             }
         }
         ui.end_row();
         if narrow_grid {
             row(ui, t, "");
-            if ui.selectable_label(is_eucl, tl!("Euclidean")).on_hover_text(tl!("Euclidean")).clicked() {
+            if ui
+                .selectable_label(is_eucl, tl!("Euclidean"))
+                .on_hover_text(tl!("Euclidean halftone: smooth gradient transition through 50% checkerboard (black dots → checkerboard → white dots)"))
+                .clicked()
+            {
                 crate::comic_canvas_capsule::toggle_euclidean_dot_shape(&mut st.spec);
             }
             ui.end_row();
@@ -532,7 +554,7 @@ fn draw_core_grid(ui: &mut egui::Ui, st: &mut ScreentoneUi, t: Tokens) {
         crate::widgets::value_field(ui, &mut st.spec.row_offset, -1.0..=1.0, "", 76.0);
         ui.end_row();
 
-        row(ui, t, &crate::i18n::param_label("angle"));
+        row(ui, t, tl!("Dot Angle"));
         if crate::widgets::value_field(ui, &mut st.spec.angle, 0.0..=360.0, "°", 76.0).changed() {
             st.spec.angle = st.spec.angle.rem_euclid(360.0);
         }

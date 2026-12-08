@@ -17,6 +17,13 @@ Ports from `wilwal2020/photocraft`, branch `photoshop-parity-0.23`, into this re
 
 ## Не перенесено
 
+- `Ctrl+ЛКМ` / `Pick From %` (`22a206c49`, `2cd950798`): полный `pick_cmds.rs` компилируется, но
+  меняет поведение запертых групп (`a_selection_locked_layer_or_group_is_clicked_through`), поэтому
+  не включён до отдельного разбора семантики блокировок.
+- `DeviceLossRestart` (TDR-перезапуск) и idle/minimized автосейв (`3ee1f3181`, `0bf3fcbf6`): требуют
+  `window_gpu` и обвязки перезапуска в `main.rs`.
+- Коммит 2 (`486a6b5e0` без timelapse, `193b07cf2`, `9bba20756`, `2cd950798`): GPU-путь кистей,
+  `paint/render.rs`, `planner`/`lower`/`compose.wgsl`, hard-edged gradient.
 - `prefetch` (параллельное кодирование слоёв с потолком `PREFETCH_BYTES`) из `e75fc2148`
   требует полей `Ex::pre_pixels` / `Ex::pre_masks` и вызова из `psd_export/document.rs`,
   которых нет на `manga/glm`; перенос отложен до отдельного шага.

@@ -19,6 +19,8 @@ Ports from `wilwal2020/photocraft`, branch `photoshop-parity-0.23`, into this re
 
 | Pick | `Pick From %` в панели Move: слайдер, `minOpacity` в `layer.pickAt` | `wilwal2020/photocraft@22a206c49` | wilwal2020 | MIT OR Apache-2.0 | `crates/ui-egui/src/state/tool_options.rs`, `crates/ui-egui/src/panels/options_bar.rs`, `crates/ui-egui/src/canvas/{quick_pick,tool_input}.rs`, `crates/manga-ui/src/i18n/ru.tsv` |
 
+| Автосейв | Пробуждение кадра к сроку автосейва и опрос фоновой записи | `wilwal2020/photocraft@22a206c49` | wilwal2020 | MIT OR Apache-2.0 | `crates/ui-egui/src/prefs/prefs_ui/save.rs` |
+
 ## Не перенесено
 
 - `DeviceLossRestart` (TDR-перезапуск) и idle/minimized автосейв (`3ee1f3181`, `0bf3fcbf6`): требуют

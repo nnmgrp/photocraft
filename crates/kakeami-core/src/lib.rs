@@ -16,7 +16,7 @@ pub mod math;
 mod nawa;
 pub mod raster;
 
-pub use config::{KakeamiConfig, KEY_ORDER};
+pub use config::{preset_has_density_axis, KakeamiConfig, KEY_ORDER};
 pub use density::{sample_density, RAMP_9, RAMP_WHITE};
 pub use geometry::{build_ribbons, PreparedScene, RibbonBatch, RibbonMeta};
 pub use grid::{Grid, Rect};

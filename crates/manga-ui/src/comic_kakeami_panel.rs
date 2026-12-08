@@ -3,7 +3,7 @@
 //! Emits [`OutCommand`](crate::OutCommand)s (`layer.kakeami.create`, `layer.kakeami.update`,
 //! `layer.rasterize.layer`) without touching engine internals directly.
 
-use photocraft_doc::{KakeamiConfig, KakeamiLayer, LayerId};
+use photocraft_doc::{KakeamiConfig, KakeamiLayer, LayerId, preset_has_density_axis};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -288,11 +288,10 @@ fn on_family_changed(st: &mut KakeamiPanelUi) {
     }
 }
 
-/// When the density map preset is switched to a non-gradient style (`solid`, `bokeh` or a
-/// `ramp-*`), a user-placed gradient axis no longer makes sense and is dropped.
+/// When the density map preset is switched to one without a directional/radial axis, a
+/// user-placed gradient axis no longer makes sense and is dropped.
 fn on_density_preset_changed(st: &mut KakeamiPanelUi) {
-    let p = st.config.preset.as_str();
-    if p == "solid" || p == "bokeh" || p.starts_with("ramp-") {
+    if !preset_has_density_axis(&st.config.preset) {
         st.config.grad_axis_start = None;
         st.config.grad_axis_end = None;
     }

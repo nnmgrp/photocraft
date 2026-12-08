@@ -24,7 +24,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::comic_screentone_panel::{
-    ScreentoneTargetInfo, ScreentoneUi, apply_lpi, apply_mode, apply_spacing_x, freeze_layer_command, lpi_from_spacing, sync_spec_command,
+    ScreentoneTargetInfo, ScreentoneUi, apply_lpi, apply_mode, apply_spacing_x, freeze_layer_command, lpi_from_spacing, set_link_xy, sync_spec_command,
 };
 use crate::theme::Tokens;
 use crate::{BridgeDocId, OutCommand};
@@ -425,10 +425,7 @@ fn draw_screentone(ui: &mut Ui, screentone: &mut ScreentoneUi, view: &CapsuleVie
     ui.horizontal(|ui| {
         let mut linked = screentone.link_spacing_xy;
         if ui.checkbox(&mut linked, "🔗 X=Y").on_hover_text(tl!("Link X=Y")).changed() {
-            screentone.link_spacing_xy = linked;
-            if linked {
-                screentone.spec.spacing_y = screentone.spec.spacing_x;
-            }
+            set_link_xy(&mut screentone.spec, &mut screentone.link_spacing_xy, linked);
             changed = true;
         }
         if screentone.spec.pattern_type != PatternType::FocusLines {

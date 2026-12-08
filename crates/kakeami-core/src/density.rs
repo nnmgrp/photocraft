@@ -1,7 +1,7 @@
 //! Continuous density field d(x, y) in [0, 1].
 //! Exact port of `KDensity.sample` in `src/01-core.js` (including v3/v7/v8 presets).
 
-use crate::config::KakeamiConfig;
+use crate::config::{preset_has_density_axis, KakeamiConfig};
 use crate::grid::Grid;
 use crate::math::{clamp, mod_f64, smoothstep, ValueNoise2D};
 
@@ -118,31 +118,36 @@ pub fn sample_density(cfg: &KakeamiConfig, grid: &Grid, x: f64, y: f64, noise: &
     };
 
     // A user-placed density axis (normalized [0..1] frame coordinates) overrides the preset's
-    // built-in ramp: linear/radial presets project onto the real segment in aspect-corrected
-    // space, while `wave` and the remaining `grad_start/end` %, `gamma`, `darken_cap` and the
-    // `density_shift` (applied through `sx_frame/sy_frame` above) still apply unchanged.
-    let raw_axis = match (cfg.grad_axis_start, cfg.grad_axis_end) {
-        (Some(s), Some(e)) => {
-            let (x0, y0) = (f64::from(s[0]), f64::from(s[1]));
-            let (x1, y1) = (f64::from(e[0]), f64::from(e[1]));
-            let dx = x1 - x0;
-            let dy = y1 - y0;
-            let ax = dx * aspect;
-            let len = (ax * ax + dy * dy).max(1e-9).sqrt();
-            let px = (nx2 - x0) * aspect;
-            let py = ny2 - y0;
-            match cfg.preset.as_str() {
-                "radial" => {
-                    let r = (px * px + py * py).sqrt() / len;
-                    let ring = ((r - 0.5) * 2.5).clamp(-1.0, 1.0);
-                    // Fold the circular distance into a 0..1 ramp: center 0, ring ~0.25,
-                    // midsphere ~0.5, far rim ~1.0 (preserves the old radial feel).
-                    (r * 0.5 + ring * 0.25).clamp(0.0, 1.0) + wave
+    // built-in ramp only for presets that actually have one: project onto the real segment in
+    // aspect-corrected space, while `wave` and the remaining `grad_start/end` %, `gamma`,
+    // `darken_cap` and the `density_shift` (via `sx_frame/sy_frame` above) still apply.
+    let raw_axis = if preset_has_density_axis(&cfg.preset) {
+        match (cfg.grad_axis_start, cfg.grad_axis_end) {
+            (Some(s), Some(e)) => {
+                let (x0, y0) = (f64::from(s[0]), f64::from(s[1]));
+                let (x1, y1) = (f64::from(e[0]), f64::from(e[1]));
+                let dx = x1 - x0;
+                let dy = y1 - y0;
+                let ax = dx * aspect;
+                let len = (ax * ax + dy * dy).max(1e-9).sqrt();
+                let px = (nx2 - x0) * aspect;
+                let py = ny2 - y0;
+                if cfg.preset == "radial" {
+                    // 0 at `Start` (the centre), 1 exactly at `End` (the rim), then `wave`.
+                    (px * px + py * py).sqrt() / len
+                } else {
+                    // The drag presets are dense at the START (e.g. "linear-rl" = 1 - nx), while
+                    // the projection is 0 at `Start`: invert so a dragged axis does not flip the
+                    // light/dense ends when it replaces the preset ramp.
+                    1.0 - (px * ax + py * dy) / (len * len)
                 }
-                _ => (px * ax + py * dy) / (len * len) + wave,
+                .clamp(0.0, 1.0)
+                    + wave
             }
+            _ => raw_axis,
         }
-        _ => raw_axis,
+    } else {
+        raw_axis
     };
 
     let s0 = cfg.grad_start as f64 * 0.01;

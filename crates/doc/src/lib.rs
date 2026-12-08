@@ -45,7 +45,7 @@ pub use pattern::Pattern;
 pub use photocraft_color::{BlendMode, Color, ColorMode, PixelFormat, SampleType};
 pub use photocraft_geom::{Affine, Rect, Size};
 pub use photocraft_raster::Surface;
-pub use kakeami_core::KakeamiConfig;
+pub use kakeami_core::{preset_has_density_axis, KakeamiConfig};
 pub use photocraft_tone::{DotShape, PatternType, SatelliteLayout, ScreentoneBackend, ScreentoneGradientType, ScreentoneMode, ScreentoneSpec};
 use serde::{Deserialize, Serialize};
 pub use sfx::{

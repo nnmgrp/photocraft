@@ -14,7 +14,7 @@
 #![forbid(unsafe_code)]
 
 use egui::{Color32, CursorIcon, Pos2, Rect, Vec2, pos2, vec2};
-use photocraft_doc::{Document, KakeamiLayer, LayerContent, LayerId, Rect as DocRect};
+use photocraft_doc::{Document, KakeamiLayer, LayerContent, LayerId, Rect as DocRect, preset_has_density_axis};
 use serde_json::json;
 
 use crate::gizmo_style::{
@@ -135,7 +135,9 @@ fn is_active_on_canvas(gizmo: &KakeamiGizmoState, view: &KakeamiView<'_>) -> boo
     active_target(view).is_some() && (view.tool_is_screentone || view.panel_open || view.kakeami_tab_active)
 }
 
-fn sheet_frame(doc: &Document, k: &KakeamiLayer) -> DocRect {
+/// The document-space sheet frame a layer renders into (its `fill_frame` clipped to the
+/// canvas, or the whole canvas). Shared with `ui-egui` so drag normalization matches the gizmo.
+pub fn sheet_frame(doc: &Document, k: &KakeamiLayer) -> DocRect {
     let canvas = DocRect::new(0, 0, doc.size.width.max(1) as i32, doc.size.height.max(1) as i32);
     k.fill_frame
         .map(|f| f.intersect(&canvas))
@@ -144,7 +146,50 @@ fn sheet_frame(doc: &Document, k: &KakeamiLayer) -> DocRect {
 }
 
 fn has_density_axis(k: &KakeamiLayer) -> bool {
-    matches!(k.config.preset.as_str(), "linear-bt" | "linear-tb" | "diagonal" | "linear-lr" | "linear-rl" | "radial")
+    preset_has_density_axis(&k.config.preset)
+}
+
+/// Default normalized `(start, end)` for a preset without a user-placed axis. `start` is the
+/// dense end, matching `kakeami_gradient_preset_for_drag` (dragging right/down gives a dense
+/// start, so the axis never flips the light/dense ends when it replaces the preset ramp).
+pub fn default_density_axis(preset: &str) -> ([f32; 2], [f32; 2]) {
+    match preset {
+        "linear-tb" => ([0.5, 0.85], [0.5, 0.15]),
+        "linear-lr" => ([0.85, 0.5], [0.15, 0.5]),
+        "linear-rl" => ([0.15, 0.5], [0.85, 0.5]),
+        "diagonal" => ([0.85, 0.85], [0.15, 0.15]),
+        "radial" => ([0.5, 0.5], [0.5, 0.15]),
+        _ => ([0.5, 0.15], [0.5, 0.85]),
+    }
+}
+
+/// The axis actually shown/hit: the configured endpoints when present, otherwise the preset's
+/// defaults (so the handles exist before the first drag writes them into the config).
+fn effective_axis(k: &KakeamiLayer) -> Option<([f32; 2], [f32; 2])> {
+    if !preset_has_density_axis(&k.config.preset) {
+        return None;
+    }
+    let (d0, d1) = default_density_axis(&k.config.preset);
+    Some((k.config.grad_axis_start.unwrap_or(d0), k.config.grad_axis_end.unwrap_or(d1)))
+}
+
+/// Polyline of the `radial` density ring in screen space: the ring is a circle in the
+/// aspect-corrected normalized frame, so it maps to an ellipse through `sheet_frame`.
+fn radial_ring_points(frame: DocRect, p0: [f32; 2], p1: [f32; 2], xf: &CanvasViewXform) -> Vec<Pos2> {
+    let w = f64::from(frame.width()).max(1.0);
+    let h = f64::from(frame.height()).max(1.0);
+    let aspect = (w / h).max(1e-6);
+    let r = (((f64::from(p1[0]) - f64::from(p0[0])) * aspect).powi(2) + (f64::from(p1[1]) - f64::from(p0[1])).powi(2)).sqrt();
+    (0..48)
+        .map(|i| {
+            let a = std::f64::consts::TAU * (i as f64) / 48.0;
+            let nx = f64::from(p0[0]) + r * a.cos() / aspect;
+            let ny = f64::from(p0[1]) + r * a.sin();
+            let x = f64::from(frame.x0) + nx * w;
+            let y = f64::from(frame.y0) + ny * h;
+            xf.to_screen(x as f32, y as f32)
+        })
+        .collect()
 }
 
 struct ScreenHandles {
@@ -182,34 +227,32 @@ fn compute_handles(doc: &Document, k: &KakeamiLayer, xf: &CanvasViewXform, ray_s
     let seed_rect = Rect::from_center_size(pos2(origin_scr.x - 25.0, btn_y), vec2(46.0, 24.0));
     let reset_rect = Rect::from_center_size(pos2(origin_scr.x + 25.0, btn_y), vec2(38.0, 24.0));
 
-    let (density_low_scr, density_high_scr) = match k.config.preset.as_str() {
-        "linear-tb" => (origin_scr + vec2(148.0, -90.0), origin_scr + vec2(148.0, 90.0)),
-        "diagonal" => (origin_scr + vec2(96.0, 84.0), origin_scr + vec2(196.0, -84.0)),
-        "linear-lr" => (origin_scr + vec2(74.0, 62.0), origin_scr + vec2(226.0, 62.0)),
-        "linear-rl" => (origin_scr + vec2(226.0, 62.0), origin_scr + vec2(74.0, 62.0)),
-        _ => (origin_scr + vec2(148.0, 90.0), origin_scr + vec2(148.0, -90.0)),
+    // The density axis is the active `Start -> End` segment (configured or the preset default),
+    // anchored to the sheet frame rather than to `k.origin`.
+    let to_frame_scr = |p: [f32; 2]| {
+        let x = f64::from(frame.x0) + f64::from(frame.width()) * f64::from(p[0]);
+        let y = f64::from(frame.y0) + f64::from(frame.height()) * f64::from(p[1]);
+        xf.to_screen(x as f32, y as f32)
+    };
+    let axis = effective_axis(k);
+    let (density_low_scr, density_high_scr) = match axis {
+        Some((p0, p1)) => (to_frame_scr(p0), to_frame_scr(p1)),
+        None => (origin_scr, origin_scr),
     };
 
     let fade_t = ((k.config.kake_fade_threshold - 0.05) / 0.60).clamp(0.0, 1.0) as f32;
     let cap_t = ((f64::from(k.config.darken_cap) - 5.0) / 95.0).clamp(0.0, 1.0) as f32;
-    let axis = density_high_scr - density_low_scr;
+    let axis_vec = density_high_scr - density_low_scr;
     // Separate parameter spans on the emerald dashed axis (`0..=0.42` for Fade, `0.55..=1.0` for Cap)
     // ensure the two knobs never overlap under the pen.
-    let density_fade_scr = density_low_scr + axis * (fade_t * 0.42);
-    let density_cap_scr = density_low_scr + axis * (0.55 + cap_t * 0.45);
+    let density_fade_scr = density_low_scr + axis_vec * (fade_t * 0.42);
+    let density_cap_scr = density_low_scr + axis_vec * (0.55 + cap_t * 0.45);
 
-    // Positionable gradient axis endpoints in frame-normalized `[0..1]` space. They anchor to
-    // the sheet frame (not `k.origin`), matching `sample_density`'s frame coordinates.
-    let grad_start_scr = k.config.grad_axis_start.map(|p| {
-        let fx = f64::from(frame.x0) + f64::from(frame.width()) * f64::from(p[0]);
-        let fy = f64::from(frame.y0) + f64::from(frame.height()) * f64::from(p[1]);
-        xf.to_screen(fx as f32, fy as f32)
-    });
-    let grad_end_scr = k.config.grad_axis_end.map(|p| {
-        let fx = f64::from(frame.x0) + f64::from(frame.width()) * f64::from(p[0]);
-        let fy = f64::from(frame.y0) + f64::from(frame.height()) * f64::from(p[1]);
-        xf.to_screen(fx as f32, fy as f32)
-    });
+    // Gradient endpoint knobs: shown even before the first drag writes the defaults.
+    let (grad_start_scr, grad_end_scr) = match axis {
+        Some((p0, p1)) => (Some(to_frame_scr(p0)), Some(to_frame_scr(p1))),
+        None => (None, None),
+    };
 
     ScreenHandles {
         origin_scr,
@@ -368,22 +411,30 @@ fn apply_handle_drag(
             let frame = sheet_frame(doc, &drag.initial);
             let w = f64::from(frame.width()).max(1.0);
             let h = f64::from(frame.height()).max(1.0);
-            let norm = |doc_pt: [f64; 2]| -> [f32; 2] {
-                [
-                    ((doc_pt[0] - f64::from(frame.x0)) / w).clamp(0.0, 1.0) as f32,
-                    ((doc_pt[1] - f64::from(frame.y0)) / h).clamp(0.0, 1.0) as f32,
-                ]
+            let aspect = (w / h).max(1e-6);
+            let clamp_norm = |x: f64, y: f64| -> [f64; 2] { [x.clamp(-1.0, 2.0), y.clamp(-1.0, 2.0)] };
+            let mut nx = (at_doc[0] - f64::from(frame.x0)) / w;
+            let mut ny = (at_doc[1] - f64::from(frame.y0)) / h;
+            // The other endpoint exists: `Down` writes the preset defaults before the drag.
+            let other = match drag.handle {
+                KakeamiHandle::GradStart => drag.initial.config.grad_axis_end.unwrap_or([0.5, 0.5]),
+                _ => drag.initial.config.grad_axis_start.unwrap_or([0.5, 0.5]),
             };
+            if shift {
+                // Snap the direction from the fixed endpoint to 15° in aspect-corrected space.
+                let dx0 = (nx - f64::from(other[0])) * aspect;
+                let dy0 = ny - f64::from(other[1]);
+                let len = dx0.hypot(dy0);
+                let ang = (dy0.atan2(dx0).to_degrees() / 15.0).round() * 15.0;
+                let (sin, cos) = ang.to_radians().sin_cos();
+                nx = f64::from(other[0]) + cos * len / aspect;
+                ny = f64::from(other[1]) + sin * len;
+            }
+            let p = clamp_norm(nx, ny);
+            let p = [p[0] as f32, p[1] as f32];
             match drag.handle {
-                KakeamiHandle::GradStart => {
-                    next.config.grad_axis_start = Some(norm(at_doc));
-                    next.config.grad_axis_end = drag.initial.config.grad_axis_end;
-                }
-                KakeamiHandle::GradEnd => {
-                    next.config.grad_axis_start = drag.initial.config.grad_axis_start;
-                    next.config.grad_axis_end = Some(norm(at_doc));
-                }
-                _ => {}
+                KakeamiHandle::GradStart => next.config.grad_axis_start = Some(p),
+                _ => next.config.grad_axis_end = Some(p),
             }
         }
         KakeamiHandle::SeedButton | KakeamiHandle::ResetButton => {}
@@ -434,17 +485,31 @@ pub fn pointer(gizmo: &mut KakeamiGizmoState, view: &KakeamiView<'_>, ev: Canvas
                 None => return out,
             };
 
+            // A gradient-endpoint drag writes the preset defaults first, so a release always
+            // commits both endpoints even if the user never placed an axis before.
+            let mut initial = layer_k.clone();
+            if matches!(handle, KakeamiHandle::GradStart | KakeamiHandle::GradEnd) {
+                let (d0, d1) = default_density_axis(&initial.config.preset);
+                if initial.config.grad_axis_start.is_none() {
+                    initial.config.grad_axis_start = Some(d0);
+                }
+                if initial.config.grad_axis_end.is_none() {
+                    initial.config.grad_axis_end = Some(d1);
+                }
+            }
+            // Writing the defaults itself is a change worth committing on release.
+            let wrote_defaults = initial.config != layer_k.config;
             let coalesce = format!("kakeami-gizmo:{}:{}", doc_id.0, layer_id.0);
             gizmo.drag = Some(ActiveDrag {
                 doc_id,
                 layer_id,
                 coalesce,
                 start_doc: [x, y],
-                initial: layer_k.clone(),
-                preview: layer_k.clone(),
+                initial: initial.clone(),
+                preview: initial,
                 handle,
                 last_emit_s: 0.0,
-                dirty: false,
+                dirty: wrote_defaults,
             });
             out.handled = true;
             out
@@ -563,9 +628,9 @@ pub fn draw(painter: &egui::Painter, gizmo: &KakeamiGizmoState, view: &KakeamiVi
     draw_mini_pill_button(painter, h.seed_rect, "Seed", vis(KakeamiHandle::SeedButton), COLOR_ORIGIN);
     draw_mini_pill_button(painter, h.reset_rect, "1:1", vis(KakeamiHandle::ResetButton), COLOR_ANGLE);
 
-    // 4. Emerald Density Map axis (both Kakeami & Nawa-ami when directional).
+    // 4. Density Fade / Cap knobs, placed along the active `Start -> End` axis. The axis line
+    // itself is drawn in 4B (a straight dashed line, or the radial ring).
     if has_density_axis(k) {
-        draw_contrast_dashed_line(painter, h.density_low_scr, h.density_high_scr, 1.8, COLOR_EMERALD);
         let fade_st = vis(KakeamiHandle::DensityFade);
         let cap_st = vis(KakeamiHandle::DensityCap);
         crate::gizmo_style::draw_metric_circle(painter, h.density_fade_scr, view.metrics.density_r, COLOR_EMERALD, fade_st, view.metrics);
@@ -589,18 +654,20 @@ pub fn draw(painter: &egui::Painter, gizmo: &KakeamiGizmoState, view: &KakeamiVi
         }
     }
 
-    // 4B. Positionable gradient axis: emerald dashed line + start/end knobs, and the radial ring.
+    // 4B. Positionable gradient axis: the straight dashed axis (non-radial) and the endpoint
+    // knobs; `radial` draws its radius ring as a polyline instead of the straight line.
     if let (Some(gs), Some(ge)) = (h.grad_start_scr, h.grad_end_scr) {
-        draw_contrast_dashed_line(painter, gs, ge, 1.6, COLOR_EMERALD.gamma_multiply(0.85));
+        if k.config.preset == "radial" {
+            let (p0, p1) = effective_axis(k).unwrap_or(([0.5, 0.5], [0.5, 0.15]));
+            let ring = radial_ring_points(sheet_frame(doc, k), p0, p1, &view.view_xform);
+            crate::gizmo_style::draw_contrast_polyline(painter, &ring, 1.6, COLOR_EMERALD.gamma_multiply(0.85));
+        } else {
+            draw_contrast_dashed_line(painter, gs, ge, 1.6, COLOR_EMERALD.gamma_multiply(0.85));
+        }
         let start_st = vis(KakeamiHandle::GradStart);
         let end_st = vis(KakeamiHandle::GradEnd);
         crate::gizmo_style::draw_metric_circle(painter, gs, (view.metrics.density_r * 0.9).max(5.0), COLOR_EMERALD, start_st, view.metrics);
         crate::gizmo_style::draw_metric_circle(painter, ge, (view.metrics.density_r * 0.9).max(5.0), COLOR_EMERALD, end_st, view.metrics);
-        if k.config.preset == "radial" {
-            let r_px = gs.distance(ge);
-            painter.circle_stroke(gs, r_px, egui::Stroke::new(1.6, COLOR_EMERALD.gamma_multiply(0.8)));
-            painter.circle_stroke(gs, r_px, egui::Stroke::new(0.8, egui::Color32::from_rgba_unmultiplied(255, 255, 255, 190)));
-        }
         if start_st != HandleVisualState::Idle {
             draw_hud_pill(painter, gs + vec2(0.0, -18.0), "Start", COLOR_EMERALD);
         } else if end_st != HandleVisualState::Idle {
@@ -770,6 +837,32 @@ mod tests {
         assert_eq!(up.commands.len(), 1);
         assert_eq!(up.commands[0].params["preview"], json!(false));
         assert!(!gizmo.has_active_drag());
+    }
+
+    #[test]
+    fn density_axis_defaults_show_and_are_written_on_the_first_press() {
+        // `nawa-60l-normal` is `linear-bt` with no placed axis: the default segment is shown.
+        let (doc, id) = make_kake_doc(preset_config("nawa-60l-normal"));
+        let LayerContent::Kakeami(k) = &doc.layer(id).unwrap().content else { unreachable!() };
+        let xf = one_to_one();
+        let h = compute_handles(&doc, k, &xf, 1.0);
+        assert!(k.config.grad_axis_start.is_none() && k.config.grad_axis_end.is_none());
+        let gs = h.grad_start_scr.expect("the default start handle is shown");
+        let ge = h.grad_end_scr.expect("the default end handle is shown");
+        assert_eq!(hit_test(&doc, k, &xf, 1.0, gs), Some(KakeamiHandle::GradStart));
+        assert_eq!(hit_test(&doc, k, &xf, 1.0, ge), Some(KakeamiHandle::GradEnd));
+
+        // A press on the default end writes both endpoints; the release commits them even
+        // without movement.
+        let mut gizmo = KakeamiGizmoState::default();
+        let view = view_for(&doc, id, true, true, 1.0);
+        let down = pointer(&mut gizmo, &view, CanvasToolEvent::Down { x: f64::from(ge.x), y: f64::from(ge.y), pressure: 1.0 }, Modifiers::NONE);
+        assert!(down.handled);
+        let up = pointer(&mut gizmo, &view, CanvasToolEvent::Up { x: f64::from(ge.x), y: f64::from(ge.y) }, Modifiers::NONE);
+        assert!(up.handled);
+        let released = up.updated_kakeami.expect("the written defaults are committed");
+        assert!(released.config.grad_axis_start.is_some(), "start written");
+        assert!(released.config.grad_axis_end.is_some(), "end written");
     }
 
     #[test]

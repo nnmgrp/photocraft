@@ -293,6 +293,15 @@ pub(crate) fn apply_spacing_y(spec: &mut ScreentoneSpec, link_xy: bool, value: f
     }
 }
 
+/// Applies the `X=Y` toggle. Turning the lock on immediately aligns `spacing_y` to `spacing_x`
+/// when the two differ, so the panel's next `sync_spec_command` emits the aligned layer update.
+pub(crate) fn set_link_xy(spec: &mut ScreentoneSpec, link: &mut bool, value: bool) {
+    *link = value;
+    if value && (spec.spacing_x - spec.spacing_y).abs() > 1e-4 {
+        spec.spacing_y = spec.spacing_x;
+    }
+}
+
 /// Converts an LPI entry into the screen step. With the lock off, `Spacing Y` keeps its ratio to
 /// `Spacing X`; with it on, both axes become the new step.
 pub(crate) fn apply_lpi(spec: &mut ScreentoneSpec, doc_dpi: f32, lpi: f32, link_xy: bool) {
@@ -475,10 +484,7 @@ fn draw_core_grid(ui: &mut egui::Ui, st: &mut ScreentoneUi, t: Tokens) {
             }
             let linked = st.link_spacing_xy;
             if ui.selectable_label(linked, "🔗 X=Y").on_hover_text(tl!("Link X=Y")).clicked() {
-                st.link_spacing_xy = !linked;
-                if st.link_spacing_xy {
-                    st.spec.spacing_y = st.spec.spacing_x;
-                }
+                set_link_xy(&mut st.spec, &mut st.link_spacing_xy, !linked);
             }
         });
         ui.end_row();
@@ -1477,6 +1483,25 @@ mod tests {
         assert_eq!(st.spec.mode, ScreentoneMode::Sheet);
         assert!(!st.spec.use_source_luminance);
         assert_eq!(st.spec.background[3], 0.0);
+    }
+
+    #[test]
+    fn turning_on_the_xy_lock_aligns_the_axes_and_emits_an_update() {
+        use super::set_link_xy;
+        let before = ScreentoneSpec { spacing_x: 12.0, spacing_y: 7.0, ..ScreentoneSpec::default() };
+        let mut st = ScreentoneUi { spec: before.clone(), link_spacing_xy: false, ..Default::default() };
+        set_link_xy(&mut st.spec, &mut st.link_spacing_xy, true);
+        assert!(st.link_spacing_xy, "the toggle turns on");
+        assert_eq!(st.spec.spacing_y, 12.0, "Y is aligned to X");
+        assert_eq!(st.spec.spacing_x, before.spacing_x, "X is untouched");
+        let active = ScreentoneTargetInfo { doc_id: crate::BridgeDocId(7), layer_id: photocraft_doc::LayerId(3), spec: before };
+        assert!(sync_spec_command(&st, &active).is_some(), "the aligned spec emits a layer update");
+
+        // Already equal: nothing changes.
+        let mut aligned = ScreentoneSpec { spacing_x: 9.0, spacing_y: 9.0, ..ScreentoneSpec::default() };
+        let mut link = false;
+        set_link_xy(&mut aligned, &mut link, true);
+        assert_eq!((aligned.spacing_x, aligned.spacing_y), (9.0, 9.0));
     }
 
     #[test]

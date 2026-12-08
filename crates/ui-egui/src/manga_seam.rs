@@ -2002,9 +2002,25 @@ mod native {
         // `[0..1]` frame coordinates; a short click (solid) drops any previously placed axis.
         if dragging {
             if let Some(st) = app.session.active() {
-                let w = f64::from(st.doc.size.width.max(1));
-                let h = f64::from(st.doc.size.height.max(1));
-                let norm = |p: [f64; 2]| -> [f32; 2] { [(p[0] / w).clamp(0.0, 1.0) as f32, (p[1] / h).clamp(0.0, 1.0) as f32] };
+                // Normalize against the same sheet frame the gizmo uses (`fill_frame` clipped to
+                // the canvas), never the raw document size.
+                let canvas = photocraft_doc::Rect::new(0, 0, st.doc.size.width.max(1) as i32, st.doc.size.height.max(1) as i32);
+                let frame = st
+                    .active_layer
+                    .and_then(|id| st.doc.layer(id))
+                    .and_then(|l| match &l.content {
+                        LayerContent::Kakeami(k) => Some(kakeami_gizmo::sheet_frame(&st.doc, k)),
+                        _ => None,
+                    })
+                    .unwrap_or(canvas);
+                let w = f64::from(frame.width()).max(1.0);
+                let h = f64::from(frame.height()).max(1.0);
+                let norm = |p: [f64; 2]| -> [f32; 2] {
+                    [
+                        ((p[0] - f64::from(frame.x0)) / w).clamp(0.0, 1.0) as f32,
+                        ((p[1] - f64::from(frame.y0)) / h).clamp(0.0, 1.0) as f32,
+                    ]
+                };
                 cfg.grad_axis_start = Some(norm(start));
                 cfg.grad_axis_end = Some(norm(end));
             }

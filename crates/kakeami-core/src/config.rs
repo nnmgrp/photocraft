@@ -171,10 +171,10 @@ pub struct KakeamiConfig {
 
     // --- v9 positionable gradient axis (optional; never serialized when None) ----
     /// Normalized `[0..1]` frame-space start of the user-placed density axis.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grad_axis_start: Option<[f32; 2]>,
     /// Normalized `[0..1]` frame-space end of the user-placed density axis.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grad_axis_end: Option<[f32; 2]>,
 }
 
@@ -201,6 +201,19 @@ pub const KEY_ORDER: &[&str] = &[
     // v8 (69..74)
     "kakePatchStyle", "kakeGridDivs", "kakeOccludeMode", "kakeFadeMode", "kakeFadeThreshold",
 ];
+
+/// Formats one normalized axis coordinate with four decimals, normalizing `-0.0` to `0.0` so
+/// the canonical string never carries a stray minus zero.
+fn fmt_axis_coord(v: f32) -> String {
+    let v = if v == 0.0 { 0.0 } else { v };
+    format!("{v:.4}")
+}
+
+/// Whether a density preset has a directional/radial axis and therefore accepts the optional
+/// user-positioned `grad_axis_start/end` override.
+pub fn preset_has_density_axis(preset: &str) -> bool {
+    matches!(preset, "linear-bt" | "linear-tb" | "linear-lr" | "linear-rl" | "diagonal" | "radial")
+}
 
 impl KakeamiConfig {
     /// FNV-1a over the low byte of every char of the canonical JSON string.
@@ -334,17 +347,22 @@ impl KakeamiConfig {
             kv!(KEY_ORDER[71], string!(self.kake_occlude_mode));
             kv!(KEY_ORDER[72], string!(self.kake_fade_mode));
             kv!(KEY_ORDER[73], num!(&self.kake_fade_threshold));
+        }
 
-            // Optional positionable gradient axis. Both endpoints are needed; emitting them only
-            // when present keeps the legacy 38/74-key canonical strings bit-identical for None.
-            if let (Some(gs), Some(ge)) = (self.grad_axis_start, self.grad_axis_end) {
-                s.push(',');
-                s.push_str("\"gradAxisStart\":[");
-                s.push_str(&format!("{:.4},{:.4}", gs[0], gs[1]));
-                s.push_str("],\"gradAxisEnd\":[");
-                s.push_str(&format!("{:.4},{:.4}", ge[0], ge[1]));
-                s.push(']');
-            }
+        // Optional positionable gradient axis. Both endpoints are needed, and it is appended for
+        // every schema version: a user drag must invalidate the `SceneKey`/`SurfaceKey` cache even
+        // on a v2 config. When both are `None` the legacy 38/74-key strings stay bit-identical.
+        if let (Some(gs), Some(ge)) = (self.grad_axis_start, self.grad_axis_end) {
+            s.push(',');
+            s.push_str("\"gradAxisStart\":[");
+            s.push_str(&fmt_axis_coord(gs[0]));
+            s.push(',');
+            s.push_str(&fmt_axis_coord(gs[1]));
+            s.push_str("],\"gradAxisEnd\":[");
+            s.push_str(&fmt_axis_coord(ge[0]));
+            s.push(',');
+            s.push_str(&fmt_axis_coord(ge[1]));
+            s.push(']');
         }
 
         s.push('}');
@@ -451,15 +469,14 @@ mod tests {
     fn canonical_json_stays_bit_identical_without_a_gradient_axis() {
         let plain = KakeamiConfig::default();
         let json = plain.canonical_json();
-        // 74 keys when schemaVersion >= 3 and no optional axis.
         assert!(!json.contains("gradAxisStart"), "None axis must not be serialized");
         assert!(!json.contains("gradAxisEnd"), "None axis must not be serialized");
-        let mut v2 = KakeamiConfig { schema_version: 2, ..KakeamiConfig::default() };
+        // Golden hash: adding optional fields must never move the legacy config's cache key.
+        assert_eq!(plain.config_hash(), 3_450_756_777, "golden hash of KakeamiConfig::default()");
+        let v2 = KakeamiConfig { schema_version: 2, ..KakeamiConfig::default() };
         let json_v2 = v2.canonical_json();
         assert!(!json_v2.contains("patternFamily"), "v2 stays on the legacy 38-key slice");
-        assert!(!json_v2.contains("gradAxisStart"), "v2 never carries the optional axis");
-        // Stable hash for the same config.
-        assert_eq!(plain.config_hash(), plain.config_hash());
+        assert!(!json_v2.contains("gradAxisStart"), "v2 without an axis is unchanged");
     }
 
     #[test]
@@ -470,12 +487,27 @@ mod tests {
         let json = c.canonical_json();
         assert!(json.contains("gradAxisStart"), "axis start serialized: {json}");
         assert!(json.contains("gradAxisEnd"), "axis end serialized: {json}");
+        // A v2 config still appends the axis so its cache key changes too.
+        let mut v2 = c.clone();
+        v2.schema_version = 2;
+        assert!(v2.canonical_json().contains("gradAxisStart"), "v2 carries the axis when present");
         // Changing the endpoints changes the cache hash.
         let mut c2 = c.clone();
         c2.grad_axis_end = Some([0.9, 0.9]);
         assert_ne!(c.config_hash(), c2.config_hash(), "a drag must invalidate the scene key");
-        // The default (None) hash is untouched by adding fields.
-        assert_eq!(KakeamiConfig::default().config_hash(), KakeamiConfig::default().config_hash());
+        // -0.0 is normalized so the canonical string never carries a stray minus zero.
+        let mut zero = c.clone();
+        zero.grad_axis_start = Some([-0.0, 0.0]);
+        assert!(!zero.canonical_json().contains("-0.0000"), "no negative zero in the canonical json");
+    }
+
+    #[test]
+    fn preset_has_density_axis_covers_exactly_the_axis_presets() {
+        for p in ["linear-bt", "linear-tb", "linear-lr", "linear-rl", "diagonal", "radial"] {
+            assert!(preset_has_density_axis(p), "{p}");
+        }
+        for p in ["solid", "bokeh", "ramp-9", "ramp-white", "vignette", "tutorial-sheet", "isolated-5", ""] {
+            assert!(!preset_has_density_axis(p), "{p}");
+        }
     }
 }
-

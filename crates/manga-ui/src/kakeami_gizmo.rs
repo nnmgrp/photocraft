@@ -62,6 +62,8 @@ pub enum KakeamiHandle {
     AngleScale,
     DensityFade,
     DensityCap,
+    GradStart,
+    GradEnd,
     SeedButton,
     ResetButton,
 }
@@ -142,7 +144,7 @@ fn sheet_frame(doc: &Document, k: &KakeamiLayer) -> DocRect {
 }
 
 fn has_density_axis(k: &KakeamiLayer) -> bool {
-    matches!(k.config.preset.as_str(), "linear-bt" | "linear-tb" | "diagonal" | "linear-lr" | "linear-rl")
+    matches!(k.config.preset.as_str(), "linear-bt" | "linear-tb" | "diagonal" | "linear-lr" | "linear-rl" | "radial")
 }
 
 struct ScreenHandles {
@@ -155,6 +157,8 @@ struct ScreenHandles {
     density_high_scr: Pos2,
     density_fade_scr: Pos2,
     density_cap_scr: Pos2,
+    grad_start_scr: Option<Pos2>,
+    grad_end_scr: Option<Pos2>,
 }
 
 fn compute_handles(doc: &Document, k: &KakeamiLayer, xf: &CanvasViewXform, ray_sign: f32) -> ScreenHandles {
@@ -194,6 +198,19 @@ fn compute_handles(doc: &Document, k: &KakeamiLayer, xf: &CanvasViewXform, ray_s
     let density_fade_scr = density_low_scr + axis * (fade_t * 0.42);
     let density_cap_scr = density_low_scr + axis * (0.55 + cap_t * 0.45);
 
+    // Positionable gradient axis endpoints in frame-normalized `[0..1]` space. They anchor to
+    // the sheet frame (not `k.origin`), matching `sample_density`'s frame coordinates.
+    let grad_start_scr = k.config.grad_axis_start.map(|p| {
+        let fx = f64::from(frame.x0) + f64::from(frame.width()) * f64::from(p[0]);
+        let fy = f64::from(frame.y0) + f64::from(frame.height()) * f64::from(p[1]);
+        xf.to_screen(fx as f32, fy as f32)
+    });
+    let grad_end_scr = k.config.grad_axis_end.map(|p| {
+        let fx = f64::from(frame.x0) + f64::from(frame.width()) * f64::from(p[0]);
+        let fy = f64::from(frame.y0) + f64::from(frame.height()) * f64::from(p[1]);
+        xf.to_screen(fx as f32, fy as f32)
+    });
+
     ScreenHandles {
         origin_scr,
         angle_scale_scr,
@@ -204,6 +221,8 @@ fn compute_handles(doc: &Document, k: &KakeamiLayer, xf: &CanvasViewXform, ray_s
         density_high_scr,
         density_fade_scr,
         density_cap_scr,
+        grad_start_scr,
+        grad_end_scr,
     }
 }
 
@@ -241,6 +260,12 @@ pub fn hit_test_with(
     if has_density_axis(k) {
         consider(h.density_fade_scr, metrics.density_hit_r, KakeamiHandle::DensityFade);
         consider(h.density_cap_scr, metrics.density_hit_r, KakeamiHandle::DensityCap);
+    }
+    if let Some(gs) = h.grad_start_scr
+        && let Some(ge) = h.grad_end_scr
+    {
+        consider(gs, metrics.density_hit_r, KakeamiHandle::GradStart);
+        consider(ge, metrics.density_hit_r, KakeamiHandle::GradEnd);
     }
     consider(h.angle_scale_scr, metrics.hit_r, KakeamiHandle::AngleScale);
     consider(h.origin_scr, metrics.origin_hit_r, KakeamiHandle::Origin);
@@ -338,6 +363,28 @@ fn apply_handle_drag(
             let t_full = (cursor_scr - h.density_low_scr).dot(axis) / len_sq;
             let t_cap = ((t_full - 0.55) / 0.45).clamp(0.0, 1.0);
             next.config.darken_cap = (5.0 + f64::from(t_cap) * 95.0).round().clamp(5.0, 100.0) as u32;
+        }
+        KakeamiHandle::GradStart | KakeamiHandle::GradEnd => {
+            let frame = sheet_frame(doc, &drag.initial);
+            let w = f64::from(frame.width()).max(1.0);
+            let h = f64::from(frame.height()).max(1.0);
+            let norm = |doc_pt: [f64; 2]| -> [f32; 2] {
+                [
+                    ((doc_pt[0] - f64::from(frame.x0)) / w).clamp(0.0, 1.0) as f32,
+                    ((doc_pt[1] - f64::from(frame.y0)) / h).clamp(0.0, 1.0) as f32,
+                ]
+            };
+            match drag.handle {
+                KakeamiHandle::GradStart => {
+                    next.config.grad_axis_start = Some(norm(at_doc));
+                    next.config.grad_axis_end = drag.initial.config.grad_axis_end;
+                }
+                KakeamiHandle::GradEnd => {
+                    next.config.grad_axis_start = drag.initial.config.grad_axis_start;
+                    next.config.grad_axis_end = Some(norm(at_doc));
+                }
+                _ => {}
+            }
         }
         KakeamiHandle::SeedButton | KakeamiHandle::ResetButton => {}
     }
@@ -473,6 +520,7 @@ pub fn hover_cursor(gizmo: &KakeamiGizmoState, view: &KakeamiView<'_>, cursor_sc
             KakeamiHandle::Origin => CursorIcon::Grabbing,
             KakeamiHandle::AngleScale => CursorIcon::Alias,
             KakeamiHandle::DensityFade | KakeamiHandle::DensityCap => CursorIcon::ResizeVertical,
+            KakeamiHandle::GradStart | KakeamiHandle::GradEnd => CursorIcon::PointingHand,
             KakeamiHandle::SeedButton | KakeamiHandle::ResetButton => CursorIcon::PointingHand,
         });
     }
@@ -482,6 +530,7 @@ pub fn hover_cursor(gizmo: &KakeamiGizmoState, view: &KakeamiView<'_>, cursor_sc
         KakeamiHandle::Origin => CursorIcon::AllScroll,
         KakeamiHandle::AngleScale => CursorIcon::Alias,
         KakeamiHandle::DensityFade | KakeamiHandle::DensityCap => CursorIcon::ResizeVertical,
+        KakeamiHandle::GradStart | KakeamiHandle::GradEnd => CursorIcon::PointingHand,
         KakeamiHandle::SeedButton | KakeamiHandle::ResetButton => CursorIcon::PointingHand,
     })
 }
@@ -537,6 +586,25 @@ pub fn draw(painter: &egui::Painter, gizmo: &KakeamiGizmoState, view: &KakeamiVi
                 &format!("Cap {}%", k.config.darken_cap),
                 COLOR_EMERALD,
             );
+        }
+    }
+
+    // 4B. Positionable gradient axis: emerald dashed line + start/end knobs, and the radial ring.
+    if let (Some(gs), Some(ge)) = (h.grad_start_scr, h.grad_end_scr) {
+        draw_contrast_dashed_line(painter, gs, ge, 1.6, COLOR_EMERALD.gamma_multiply(0.85));
+        let start_st = vis(KakeamiHandle::GradStart);
+        let end_st = vis(KakeamiHandle::GradEnd);
+        crate::gizmo_style::draw_metric_circle(painter, gs, (view.metrics.density_r * 0.9).max(5.0), COLOR_EMERALD, start_st, view.metrics);
+        crate::gizmo_style::draw_metric_circle(painter, ge, (view.metrics.density_r * 0.9).max(5.0), COLOR_EMERALD, end_st, view.metrics);
+        if k.config.preset == "radial" {
+            let r_px = gs.distance(ge);
+            painter.circle_stroke(gs, r_px, egui::Stroke::new(1.6, COLOR_EMERALD.gamma_multiply(0.8)));
+            painter.circle_stroke(gs, r_px, egui::Stroke::new(0.8, egui::Color32::from_rgba_unmultiplied(255, 255, 255, 190)));
+        }
+        if start_st != HandleVisualState::Idle {
+            draw_hud_pill(painter, gs + vec2(0.0, -18.0), "Start", COLOR_EMERALD);
+        } else if end_st != HandleVisualState::Idle {
+            draw_hud_pill(painter, ge + vec2(0.0, -18.0), "End", COLOR_EMERALD);
         }
     }
 
@@ -702,5 +770,41 @@ mod tests {
         assert_eq!(up.commands.len(), 1);
         assert_eq!(up.commands[0].params["preview"], json!(false));
         assert!(!gizmo.has_active_drag());
+    }
+
+    #[test]
+    fn grad_axis_handles_hit_drag_and_radial_draws_the_ring() {
+        let mut cfg = preset_config("nawa-60l-normal");
+        cfg.preset = "radial".into();
+        cfg.grad_axis_start = Some([0.25, 0.30]);
+        cfg.grad_axis_end = Some([0.75, 0.70]);
+        let (doc, id) = make_kake_doc(cfg);
+        let LayerContent::Kakeami(k) = &doc.layer(id).unwrap().content else { unreachable!() };
+        let xf = one_to_one();
+        let h = compute_handles(&doc, k, &xf, 1.0);
+        let gs = h.grad_start_scr.expect("radial exposes the start handle");
+        let ge = h.grad_end_scr.expect("radial exposes the end handle");
+        assert_eq!(hit_test(&doc, k, &xf, 1.0, gs + vec2(12.0, 0.0)), Some(KakeamiHandle::GradStart));
+        assert_eq!(hit_test(&doc, k, &xf, 1.0, ge + vec2(12.0, 0.0)), Some(KakeamiHandle::GradEnd));
+
+        // Drag the end handle to a new normalized position and commit.
+        let mut gizmo = KakeamiGizmoState::default();
+        let view = view_for(&doc, id, true, true, 1.0);
+        let down = pointer(&mut gizmo, &view, CanvasToolEvent::Down { x: f64::from(ge.x), y: f64::from(ge.y), pressure: 1.0 }, Modifiers::NONE);
+        assert!(down.handled);
+        let drag_doc = xf.to_doc(ge + vec2(0.0, 60.0));
+        let mv = pointer(&mut gizmo, &view_for(&doc, id, true, true, 1.1), CanvasToolEvent::Move { x: drag_doc[0], y: drag_doc[1], pressure: 1.0 }, Modifiers::NONE);
+        assert!(mv.handled);
+        assert_eq!(mv.commands.len(), 1);
+        assert_eq!(mv.commands[0].params["preview"], json!(true));
+        let moved = mv.updated_kakeami.unwrap();
+        assert!(moved.config.grad_axis_end.is_some(), "a drag writes the normalized end");
+        assert_eq!(moved.config.grad_axis_start, k.config.grad_axis_start, "the start stays put");
+
+        // Draw succeeds and renders the radial ring + axis (smoke test).
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(Default::default(), |ui| draw(ui.painter(), &gizmo, &view));
+        assert!(!out.shapes.is_empty());
+        out.textures_delta.clear();
     }
 }

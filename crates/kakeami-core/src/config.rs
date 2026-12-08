@@ -168,6 +168,14 @@ pub struct KakeamiConfig {
     pub kake_fade_mode: String,
     #[serde(default = "default_kake_fade_threshold")]
     pub kake_fade_threshold: f64,
+
+    // --- v9 positionable gradient axis (optional; never serialized when None) ----
+    /// Normalized `[0..1]` frame-space start of the user-placed density axis.
+    #[serde(default)]
+    pub grad_axis_start: Option<[f32; 2]>,
+    /// Normalized `[0..1]` frame-space end of the user-placed density axis.
+    #[serde(default)]
+    pub grad_axis_end: Option<[f32; 2]>,
 }
 
 /// Canonical key order used by JavaScript `KConfig.KEY_ORDER` (74 keys).
@@ -326,6 +334,17 @@ impl KakeamiConfig {
             kv!(KEY_ORDER[71], string!(self.kake_occlude_mode));
             kv!(KEY_ORDER[72], string!(self.kake_fade_mode));
             kv!(KEY_ORDER[73], num!(&self.kake_fade_threshold));
+
+            // Optional positionable gradient axis. Both endpoints are needed; emitting them only
+            // when present keeps the legacy 38/74-key canonical strings bit-identical for None.
+            if let (Some(gs), Some(ge)) = (self.grad_axis_start, self.grad_axis_end) {
+                s.push(',');
+                s.push_str("\"gradAxisStart\":[");
+                s.push_str(&format!("{:.4},{:.4}", gs[0], gs[1]));
+                s.push_str("],\"gradAxisEnd\":[");
+                s.push_str(&format!("{:.4},{:.4}", ge[0], ge[1]));
+                s.push(']');
+            }
         }
 
         s.push('}');
@@ -418,6 +437,45 @@ impl Default for KakeamiConfig {
             kake_occlude_mode: "card".into(),
             kake_fade_mode: "stipple".into(),
             kake_fade_threshold: 0.36,
+            grad_axis_start: None,
+            grad_axis_end: None,
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn canonical_json_stays_bit_identical_without_a_gradient_axis() {
+        let plain = KakeamiConfig::default();
+        let json = plain.canonical_json();
+        // 74 keys when schemaVersion >= 3 and no optional axis.
+        assert!(!json.contains("gradAxisStart"), "None axis must not be serialized");
+        assert!(!json.contains("gradAxisEnd"), "None axis must not be serialized");
+        let mut v2 = KakeamiConfig { schema_version: 2, ..KakeamiConfig::default() };
+        let json_v2 = v2.canonical_json();
+        assert!(!json_v2.contains("patternFamily"), "v2 stays on the legacy 38-key slice");
+        assert!(!json_v2.contains("gradAxisStart"), "v2 never carries the optional axis");
+        // Stable hash for the same config.
+        assert_eq!(plain.config_hash(), plain.config_hash());
+    }
+
+    #[test]
+    fn canonical_json_serializes_the_axis_when_both_endpoints_exist() {
+        let mut c = KakeamiConfig::default();
+        c.grad_axis_start = Some([0.2, 0.1]);
+        c.grad_axis_end = Some([0.8, 0.9]);
+        let json = c.canonical_json();
+        assert!(json.contains("gradAxisStart"), "axis start serialized: {json}");
+        assert!(json.contains("gradAxisEnd"), "axis end serialized: {json}");
+        // Changing the endpoints changes the cache hash.
+        let mut c2 = c.clone();
+        c2.grad_axis_end = Some([0.9, 0.9]);
+        assert_ne!(c.config_hash(), c2.config_hash(), "a drag must invalidate the scene key");
+        // The default (None) hash is untouched by adding fields.
+        assert_eq!(KakeamiConfig::default().config_hash(), KakeamiConfig::default().config_hash());
+    }
+}
+

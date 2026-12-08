@@ -1996,7 +1996,22 @@ mod native {
         let dist_px = dx.hypot(dy) * zoom;
         let mut cfg = app.manga.ui.kakeami_ui.config.clone();
         cfg.seamless = cfg.pattern_family == "nawa-ami";
-        cfg.preset = if dist_px < 4.0 { "solid".into() } else { kakeami_gradient_preset_for_drag(dx, dy).into() };
+        let dragging = dist_px >= 4.0;
+        cfg.preset = if dragging { kakeami_gradient_preset_for_drag(dx, dy).into() } else { "solid".into() };
+        // A real drag places the density axis from the press to the release in normalized
+        // `[0..1]` frame coordinates; a short click (solid) drops any previously placed axis.
+        if dragging {
+            if let Some(st) = app.session.active() {
+                let w = f64::from(st.doc.size.width.max(1));
+                let h = f64::from(st.doc.size.height.max(1));
+                let norm = |p: [f64; 2]| -> [f32; 2] { [(p[0] / w).clamp(0.0, 1.0) as f32, (p[1] / h).clamp(0.0, 1.0) as f32] };
+                cfg.grad_axis_start = Some(norm(start));
+                cfg.grad_axis_end = Some(norm(end));
+            }
+        } else {
+            cfg.grad_axis_start = None;
+            cfg.grad_axis_end = None;
+        }
         let name = if app.manga.ui.kakeami_ui.name.trim().is_empty() {
             if cfg.pattern_family == "nawa-ami" { "Nawa-ami" } else { "Kakeami" }.to_owned()
         } else {

@@ -117,6 +117,34 @@ pub fn sample_density(cfg: &KakeamiConfig, grid: &Grid, x: f64, y: f64, noise: &
         }
     };
 
+    // A user-placed density axis (normalized [0..1] frame coordinates) overrides the preset's
+    // built-in ramp: linear/radial presets project onto the real segment in aspect-corrected
+    // space, while `wave` and the remaining `grad_start/end` %, `gamma`, `darken_cap` and the
+    // `density_shift` (applied through `sx_frame/sy_frame` above) still apply unchanged.
+    let raw_axis = match (cfg.grad_axis_start, cfg.grad_axis_end) {
+        (Some(s), Some(e)) => {
+            let (x0, y0) = (f64::from(s[0]), f64::from(s[1]));
+            let (x1, y1) = (f64::from(e[0]), f64::from(e[1]));
+            let dx = x1 - x0;
+            let dy = y1 - y0;
+            let ax = dx * aspect;
+            let len = (ax * ax + dy * dy).max(1e-9).sqrt();
+            let px = (nx2 - x0) * aspect;
+            let py = ny2 - y0;
+            match cfg.preset.as_str() {
+                "radial" => {
+                    let r = (px * px + py * py).sqrt() / len;
+                    let ring = ((r - 0.5) * 2.5).clamp(-1.0, 1.0);
+                    // Fold the circular distance into a 0..1 ramp: center 0, ring ~0.25,
+                    // midsphere ~0.5, far rim ~1.0 (preserves the old radial feel).
+                    (r * 0.5 + ring * 0.25).clamp(0.0, 1.0) + wave
+                }
+                _ => (px * ax + py * dy) / (len * len) + wave,
+            }
+        }
+        _ => raw_axis,
+    };
+
     let s0 = cfg.grad_start as f64 * 0.01;
     let s1 = (s0 + 0.02).max(cfg.grad_end as f64 * 0.01);
     let t = clamp((raw_axis - s0) / (s1 - s0), 0.0, 1.0);

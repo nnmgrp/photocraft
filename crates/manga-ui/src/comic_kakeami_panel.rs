@@ -288,6 +288,16 @@ fn on_family_changed(st: &mut KakeamiPanelUi) {
     }
 }
 
+/// When the density map preset is switched to a non-gradient style (`solid`, `bokeh` or a
+/// `ramp-*`), a user-placed gradient axis no longer makes sense and is dropped.
+fn on_density_preset_changed(st: &mut KakeamiPanelUi) {
+    let p = st.config.preset.as_str();
+    if p == "solid" || p == "bokeh" || p.starts_with("ramp-") {
+        st.config.grad_axis_start = None;
+        st.config.grad_axis_end = None;
+    }
+}
+
 /// Builds the `layer.kakeami.update` command carrying the whole panel draft plus the
 /// `preview` flag and the mandatory coalesce key (ТЗ-2 Задача 1).
 fn kakeami_update_cmd(info: &KakeamiTargetInfo, st: &KakeamiPanelUi, preview: bool) -> crate::OutCommand {
@@ -394,7 +404,11 @@ fn params_compact(ui: &mut egui::Ui, st: &mut KakeamiPanelUi, t: Tokens) -> bool
     row_label(ui, t, "Density Map");
     let mut density_opts = DENSITY_PRESETS.to_vec();
     density_opts.push(("ramp-9", "9-Step Ramp"));
-    edited |= combo_str(ui, "kake_density_preset", &mut st.config.preset, &density_opts);
+    let density_changed = combo_str(ui, "kake_density_preset", &mut st.config.preset, &density_opts);
+    if density_changed {
+        on_density_preset_changed(st);
+    }
+    edited |= density_changed;
 
     if st.config.pattern_family == "nawa-ami" {
         row_label(ui, t, "Nawa Style");
@@ -519,7 +533,11 @@ fn params_grid(ui: &mut egui::Ui, st: &mut KakeamiPanelUi, t: Tokens) -> bool {
         row_label(ui, t, "Density Map");
         let mut density_opts = DENSITY_PRESETS.to_vec();
         density_opts.push(("ramp-9", "9-Step Ramp"));
-        edited |= combo_str(ui, "kake_density_preset", &mut st.config.preset, &density_opts);
+        let density_changed = combo_str(ui, "kake_density_preset", &mut st.config.preset, &density_opts);
+        if density_changed {
+            on_density_preset_changed(st);
+        }
+        edited |= density_changed;
         ui.end_row();
 
         if st.config.pattern_family == "nawa-ami" {

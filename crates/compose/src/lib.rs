@@ -13,6 +13,7 @@
 //! currently happens in display RGB. CMYK layers are read through the document's CMYK profile
 //! (the built-in coated CMYK when untagged) and composited in sRGB; mode-native (CMYK/Lab)
 //! compositing arrives with ICC in M8.
+// Adapted from wilwal2020/photocraft@e75fc2148 (MIT OR Apache-2.0)
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
@@ -61,7 +62,7 @@ use composite::{blend_into_fill, blend_into_g, branchless_floor, composite_layer
 use composite::{composite_atop, composite_layer, composite_stack_at, dissolve_noise};
 #[cfg(test)]
 use content::render_fill;
-pub use content::{RENDER_TILE, channel_weights, fill_frame, layer_shape, render_fill_content, stroke_frame, surface_to_buffer};
+pub use content::{RENDER_TILE, channel_weights, fill_frame, layer_shape, render_fill_content, render_fill_content_bands, stroke_frame, surface_to_buffer};
 use content::{empty_in, render_content};
 use ctx::{Ctx, prepare_effects};
 #[cfg(test)]

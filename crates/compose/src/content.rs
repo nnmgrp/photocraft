@@ -1,3 +1,4 @@
+// Adapted from wilwal2020/photocraft@e75fc2148 (MIT OR Apache-2.0)
 use super::composite::{adjustment_quantum, blend_into, composite_stack};
 use super::ctx::Ctx;
 use super::extents::{effect_shape, effect_source_bounds, mask_vals, recycle_mask, shapeless_stroke_bounds, transparent_outside};
@@ -143,6 +144,20 @@ pub fn fill_frame(layer: &Layer, canvas: Rect) -> Rect {
 pub fn render_fill_content(layer: &Layer, f: &Fill, canvas: Rect, patterns: &[Pattern]) -> Buffer {
     let prepared = pattern::PreparedPatterns::new(patterns, pattern::PREPARED_PATTERN_BYTES);
     render_fill(f, canvas, fill_frame(layer, canvas), &prepared, None)
+}
+
+/// [`render_fill_content`] in bands of `rows` rows, each handed to `sink` in turn: the same pixels
+/// without a float copy of the whole canvas (a 6486 × 7000 fill is 726 MB as one buffer, and a
+/// PSD save renders one fill layer per core at once: user report, a save ran out of memory).
+pub fn render_fill_content_bands(layer: &Layer, f: &Fill, canvas: Rect, rows: i32, patterns: &[Pattern], mut sink: impl FnMut(Buffer)) {
+    let prepared = pattern::PreparedPatterns::new(patterns, pattern::PREPARED_PATTERN_BYTES);
+    let frame = fill_frame(layer, canvas);
+    let mut y = canvas.y0;
+    while y < canvas.y1 {
+        let y1 = y.saturating_add(rows.max(1)).min(canvas.y1);
+        sink(render_fill(f, Rect::new(canvas.x0, y, canvas.x1, y1), frame, &prepared, None));
+        y = y1;
+    }
 }
 
 /// `quantum`: the document depth's levels, which a dithered gradient is rounded to

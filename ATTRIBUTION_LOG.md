@@ -1,0 +1,21 @@
+# Attribution log — ported code
+
+Ports from `wilwal2020/photocraft`, branch `photoshop-parity-0.23`, into this repository
+(`manga/glm`). Upstream is licensed `MIT OR Apache-2.0`; each ported block keeps a short
+`// Adapted from wilwal2020/photocraft@<sha> (MIT OR Apache-2.0)` comment in the file header.
+
+| Пакет | Блок | Источник (repo@sha) | Автор | Лицензия | Целевые файлы |
+|---|---|---|---|---|---|
+| Память | Сжатие холодных тайлов в RAM (`CompressedRam`, LZ4, бюджет, тесты) | `wilwal2020/photocraft@22a206c49` | wilwal2020 | MIT OR Apache-2.0 | `crates/raster/src/spill.rs`, `crates/raster/src/memory.rs`, `crates/raster/src/lib.rs`, `crates/raster/src/tests.rs`, `crates/raster/tests/tile_compression.rs` |
+| PSD | Открытие: заливка своим цветом не хранит копию полотна | `wilwal2020/photocraft@1806cce5b` | wilwal2020 | MIT OR Apache-2.0 | `crates/io/src/psd_import.rs`, `crates/io/tests/it/psd_structure.rs` |
+| PSD | Сохранение: сплошная заливка одним шагом, полосы на месте | `wilwal2020/photocraft@ca874cf51` | wilwal2020 | MIT OR Apache-2.0 | `crates/io/src/psd_export.rs`, `crates/io/src/psd_export/tests.rs` |
+| PSD | Сохранение: заливки полосами (`render_fill_content_bands`) | `wilwal2020/photocraft@e75fc2148` | wilwal2020 | MIT OR Apache-2.0 | `crates/compose/src/content.rs`, `crates/compose/src/lib.rs`, `crates/compose/src/tests.rs` |
+
+## Не перенесено
+
+- `prefetch` (параллельное кодирование слоёв с потолком `PREFETCH_BYTES`) из `e75fc2148`
+  требует полей `Ex::pre_pixels` / `Ex::pre_masks` и вызова из `psd_export/document.rs`,
+  которых нет на `manga/glm`; перенос отложен до отдельного шага.
+- Посторонние фичи перечисленных коммитов (AI Remove / LaMa / SDXL / Nano Banana,
+  Chromatic Aberration, Shading/Lighting, Line Weight/Thinning, Timelapse, Topaz,
+  Camera Raw, Photoshop UI-рестайлинг) не переносились.

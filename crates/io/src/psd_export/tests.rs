@@ -1,3 +1,4 @@
+// Adapted from wilwal2020/photocraft@ca874cf51 (MIT OR Apache-2.0)
 use super::*;
 
 fn document(width: u32, height: u32) -> Document {
@@ -902,4 +903,29 @@ fn unbaked_screentone_sheet_and_shading_survive_psd_and_png_export() {
     let re_png = crate::import("tone.png", &png_bytes).unwrap().document;
     let flat_px = re_png.layers[0].surface().unwrap().read_region(bounds);
     assert!(flat_px.chunks_exact(4).any(|p| p[0] < 0.05), "exported PNG must include unbaked screentone dots");
+}
+
+/// A solid fill layer's pixels, filled as one colour, are the pixels its rendering wrote pixel by
+/// pixel before (the bytes a save stores), in every mode and depth.
+#[test]
+fn a_solid_fill_is_stored_as_its_rendering_pixel_by_pixel() {
+    use photocraft_color::Color;
+    let canvas = photocraft_geom::Rect::new(0, 0, 300, 70);
+    for mode in [ColorMode::Rgb, ColorMode::Grayscale, ColorMode::Lab, ColorMode::Cmyk] {
+        for depth in [SampleType::U8, SampleType::U16, SampleType::F32] {
+            let mut doc = Document::new("fill", photocraft_geom::Size::new(300, 70), mode, depth);
+            let fill = photocraft_doc::Fill::Solid(Color::rgb(0.31, 0.57, 0.83));
+            let layer = Layer::new("f", LayerContent::Fill(fill.clone()));
+            doc.layers.push(layer.clone());
+            let fmt = doc.pixel_format();
+            let rendered = photocraft_compose::render_fill_content(&layer, &fill, canvas, &[]);
+            let vals: Vec<f32> = rendered.px.iter().flat_map(|p| photocraft_raster::from_rgba(&fmt, *p)).collect();
+            let mut pixels = Layer::raster("p", fmt);
+            pixels.surface_mut().unwrap().write_region(canvas, &vals);
+            doc.layers.push(pixels);
+            let file = document_to_psd(&doc).unwrap();
+            let layers = &file.layer_info.as_ref().unwrap().layers;
+            assert_eq!(layers[0].channels, layers[1].channels, "{mode:?} {depth:?}");
+        }
+    }
 }

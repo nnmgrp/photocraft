@@ -1,4 +1,5 @@
 //! [`Document`] → PSD/PSB.
+// Adapted from wilwal2020/photocraft@ca874cf51, e75fc2148 (MIT OR Apache-2.0)
 
 use craft_psd::file::{GlobalLayerMask, LayerInfoPlacement};
 use craft_psd::layer::{BlendingRanges, ChannelData, LayerFlags, LayerInfo, LayerMask as PsdMask, MaskData, MaskParameters};
@@ -44,6 +45,8 @@ const PSD_MAX_FILE_SIZE: u64 = 2 * 1024 * 1024 * 1024;
 /// Room kept under [`PSD_MAX_FILE_SIZE`] for what the save adds after the conversion (the image
 /// preview resource, a few KB).
 const PSD_SAVE_HEADROOM: u64 = 1024 * 1024;
+/// Rows of a fill layer rendered at once when it is saved (`fill_pixels`).
+const FILL_BAND_ROWS: i32 = 256;
 
 /// Options for [`document_to_psd_with`].
 #[derive(Debug, Clone)]
@@ -1103,10 +1106,26 @@ impl Ex<'_> {
         // In the frame the layer's masks give it, like the compositor (masks are stored apart).
         // Readers composite these pixels (ours keeps them as the fill's rendering), so a pattern
         // fill must be rendered from the document's patterns, not left transparent (#1907).
-        let buf = photocraft_compose::render_fill_content(l, f, self.canvas, &self.patterns);
         let mut s = Surface::new(self.fmt);
-        let vals: Vec<f32> = buf.px.iter().flat_map(|p| photocraft_raster::from_rgba(&self.fmt, *p)).collect();
-        s.write_region(self.canvas, &vals);
+        if let photocraft_doc::Fill::Solid(c) = f {
+            // One colour (as `render_fill` gives it): filled as such, not pixel by pixel (5 s
+            // for a 6486 × 7000 canvas).
+            let rgb = c.to_rgb();
+            s.fill_rect(self.canvas, &photocraft_raster::from_rgba(&self.fmt, [rgb[0], rgb[1], rgb[2], c.alpha]));
+            s.prune();
+            return s;
+        }
+        // Band by band: a save encodes a fill per core at once, and a canvas-sized float copy
+        // each ran a 6486 × 7000 document out of memory (user report).
+        let n = self.fmt.channels();
+        let mut vals = Vec::new();
+        photocraft_compose::render_fill_content_bands(l, f, self.canvas, FILL_BAND_ROWS, &self.patterns, |buf| {
+            vals.resize(buf.px.len() * n, 0.0);
+            for (p, out) in buf.px.iter().zip(vals.chunks_exact_mut(n)) {
+                photocraft_raster::from_rgba_into(&self.fmt, *p, out);
+            }
+            s.write_region(buf.rect, &vals);
+        });
         s.prune();
         s
     }

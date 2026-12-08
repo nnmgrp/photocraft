@@ -44,6 +44,7 @@ impl PhotocraftApp {
             session,
             ui: UiState::default(),
             services,
+            gpu_memory: Default::default(),
             canvases: HashMap::new(),
             navigator_textures: HashMap::new(),
             display_memo: HashMap::new(),

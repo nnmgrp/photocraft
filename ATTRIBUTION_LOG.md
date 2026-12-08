@@ -11,6 +11,8 @@ Ports from `wilwal2020/photocraft`, branch `photoshop-parity-0.23`, into this re
 | PSD | Сохранение: сплошная заливка одним шагом, полосы на месте | `wilwal2020/photocraft@ca874cf51` | wilwal2020 | MIT OR Apache-2.0 | `crates/io/src/psd_export.rs`, `crates/io/src/psd_export/tests.rs` |
 | PSD | Сохранение: заливки полосами (`render_fill_content_bands`) | `wilwal2020/photocraft@e75fc2148` | wilwal2020 | MIT OR Apache-2.0 | `crates/compose/src/content.rs`, `crates/compose/src/lib.rs`, `crates/compose/src/tests.rs` |
 
+| VRAM | Бюджет видеопамяти процесса, предупреждение и перезагрузка холста; защита `DeviceHealth::guard` | `wilwal2020/photocraft@0eff6a147`, `0bf3fcbf6` | wilwal2020 | MIT OR Apache-2.0 | `crates/ui-egui/src/gpu_memory.rs`, `crates/ui-egui/src/services.rs`, `crates/ui-egui/src/lib.rs`, `crates/tablet/src/lib.rs`, `crates/tablet/src/windows.rs`, `apps/photocraft/src/tablet.rs`, `apps/photocraft/src/main.rs`, `crates/ui-egui/src/app.rs`, `crates/ui-egui/src/app/frame.rs`, `crates/gpu/src/health.rs` |
+
 ## Не перенесено
 
 - `prefetch` (параллельное кодирование слоёв с потолком `PREFETCH_BYTES`) из `e75fc2148`

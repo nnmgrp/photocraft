@@ -34,6 +34,7 @@ pub mod file_dialog;
 pub mod file_open;
 pub mod frame_stages;
 pub mod gpu_memo;
+pub mod gpu_memory;
 pub mod gpu_status;
 pub mod home_recent_ui;
 pub mod i18n;
@@ -269,7 +270,7 @@ pub use services::{
     ClipboardSetFn, ClipboardUnreadableFn, CursorPosFn, DiscardAutosaveFn, EncodePngFn, ExportFn, ExportSettings, ExternalSvgEditor, ExternalSvgSession,
     ExternalVectorSave, ExternalVectorSource, FileStamp, FileStampFn, FormatChoices, ImportFn, Inbox, LastUpdateFn, LoadTextFn, OpenExternalSvgFn, OpenUrlFn,
     OsEventsFn, PenEndFn, PenScreenFn, PhotoshopShortcutsFn, PlaceInbox, QuitFn, RecoverFn, Recoverable, RightButtonDownFn, SameFileFn, SaveFileFn, SaveTextFn,
-    Services, SystemThemeFn, TabletPollFn, WindowFrameFn, WriteFn,
+    Services, SystemThemeFn, TabletPollFn, VideoMemoryFn, WindowFrameFn, WriteFn,
 };
 pub(crate) use services::{opaque_layer, saves_flat_in_place};
 pub use text::bidi_text;
@@ -544,6 +545,8 @@ pub struct PhotocraftApp {
     pub(crate) proxy: Option<(DocId, u64, u32, std::sync::Arc<Document>)>,
     /// Key of the preview currently uploaded to the GPU (doc, params hash).
     pub(crate) proxy_uploaded: Option<(DocId, u64)>,
+    /// Graphics memory other programs leave the card; see `gpu_memory`.
+    gpu_memory: gpu_memory::Watch,
     /// Selection outline cache: (doc, revision, segments).
     /// Live filter preview (proxy document with the filter applied).
     pub(crate) guide_edit: Option<guide_edit::Draft>,

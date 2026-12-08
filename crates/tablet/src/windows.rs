@@ -361,6 +361,34 @@ pub fn take_pen_end() -> Option<bool> {
     decode_end(CONTACT_END.swap(encode_end(None), Ordering::Relaxed)).or_else(pen_end)
 }
 
+/// The local (on-card) memory budget and usage of this process on the adapter with PCI `vendor`
+/// and `device` ids (DXGI's `QueryVideoMemoryInfo`), or `None` where there's no such adapter or
+/// the system doesn't report it (before Windows 10).
+/// Adapted from wilwal2020/photocraft@0eff6a147 (MIT OR Apache-2.0).
+pub fn video_memory(vendor: u32, device: u32) -> Option<crate::VideoMemory> {
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, DXGI_QUERY_VIDEO_MEMORY_INFO, IDXGIAdapter3, IDXGIFactory1};
+    use windows::core::Interface;
+    // SAFETY: creating a DXGI factory has no preconditions; the result is a reference-counted
+    // COM object released on drop.
+    let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1() }.ok()?;
+    // Adapters are numbered from 0; the first index without one ends the list (an error).
+    for i in 0..64 {
+        // SAFETY: EnumAdapters1 on a live factory returns an owned adapter or an error.
+        let adapter = unsafe { factory.EnumAdapters1(i) }.ok()?;
+        // SAFETY: GetDesc1 on a live adapter fills a plain struct.
+        let desc = unsafe { adapter.GetDesc1() }.ok()?;
+        if desc.VendorId != vendor || desc.DeviceId != device {
+            continue;
+        }
+        let adapter: IDXGIAdapter3 = adapter.cast().ok()?;
+        let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+        // SAFETY: node 0 always exists; `info` is a valid struct the call writes.
+        unsafe { adapter.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut info) }.ok()?;
+        return Some(crate::VideoMemory { budget: info.Budget, usage: info.CurrentUsage });
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

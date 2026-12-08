@@ -540,6 +540,10 @@ pub type TabletPollFn = Box<dyn FnMut(bool)>;
 /// could not be installed, `None` when there is nothing to report ([`Services::last_update`]).
 pub type LastUpdateFn = fn() -> Option<Result<String, String>>;
 
+/// This process's memory budget and usage (bytes) on the graphics adapter with the given PCI
+/// vendor and device ids ([`Services::video_memory`]).
+pub type VideoMemoryFn = Box<dyn Fn(u32, u32) -> Option<(u64, u64)>>;
+
 /// Platform services injected by the app binary (file dialogs, codecs), keeping this crate free of
 /// I/O dependencies.
 #[derive(Default)]
@@ -548,6 +552,9 @@ pub struct Services {
     pub open_external_svg: Option<OpenExternalSvgFn>,
     /// User-initiated desktop/browser pixel sampling.
     pub screen_pick: Option<screen_picker::Service>,
+    /// The graphics memory the system leaves this process on the canvas's card (Windows), read
+    /// by `gpu_memory` to warn and keep less there while other programs hold it.
+    pub video_memory: Option<VideoMemoryFn>,
     /// Decode a file's bytes into a document (PSD, PNG, JPEG, …).
     pub import: Option<ImportFn>,
     /// Encode a document for a file name (format chosen by extension).

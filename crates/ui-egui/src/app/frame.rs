@@ -242,6 +242,8 @@ impl PhotocraftApp {
         self.issue_captures(&ctx);
         // Last, after everything drawn this frame: a lost window device can't draw it (#3438).
         gpu_status::check_window(self, &ctx);
+        // Other programs holding the graphics card's memory: warn, keep less there, reload.
+        crate::gpu_memory::watch(self, &ctx);
     }
 
     /// The frame's UI, between `ui_start` and `finish_frame`. False when the screen picker's

@@ -47,6 +47,15 @@ pub mod x11;
 
 /// One pen reading. Tilt is in degrees (-90..90, W3C Pointer Events convention: +x tilts to the
 /// right, +y towards the user), rotation in degrees 0..360 (clockwise).
+/// This process's graphics memory on an adapter: what the system lets it keep there
+/// (`budget`, which shrinks while other programs hold the card's memory) and what it uses
+/// (`usage`). Past the budget, the system moves the process's textures to system memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VideoMemory {
+    pub budget: u64,
+    pub usage: u64,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Sample {
     /// Tip (or eraser) pressure 0..1; 0 while hovering.

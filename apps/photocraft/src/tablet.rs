@@ -483,3 +483,15 @@ mod tests {
         assert!(!Stylus::sync_eraser_tool(&mut app), "out of range");
     }
 }
+
+/// The graphics memory Windows leaves PhotoCraft on an adapter (DXGI's per-process budget).
+/// Adapted from wilwal2020/photocraft@0eff6a147 (MIT OR Apache-2.0).
+#[cfg(target_os = "windows")]
+pub fn video_memory_service() -> Option<photocraft_ui_egui::VideoMemoryFn> {
+    Some(Box::new(|vendor, device| photocraft_tablet::windows::video_memory(vendor, device).map(|m| (m.budget, m.usage))))
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn video_memory_service() -> Option<photocraft_ui_egui::VideoMemoryFn> {
+    None
+}

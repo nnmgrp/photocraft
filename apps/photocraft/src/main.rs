@@ -688,6 +688,7 @@ fn main() -> eframe::Result {
             app.agent_link.mcp_flag = flags.enabled(&craft_flags::AI_MCP);
             if app.agent_link.mcp_flag {
                 app.services.launcher_agents = Some(agent_link::launcher_watch(&cc.egui_ctx));
+                app.services.video_memory = tablet::video_memory_service();
             }
             if let Some((listener, token, _)) = control {
                 app.agent_link.launch_flags = true;

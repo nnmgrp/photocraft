@@ -56,10 +56,15 @@ impl PhotocraftApp {
     }
 
     fn run_command_at_depth(&mut self, id: &str, params: Value) -> Result<Value, String> {
-        if id != "sfx.update"
-            && !id.starts_with("view.")
-            && !matches!(id, "command.list" | "document.info" | "document.pixel" | "inspect.document")
-        {
+        // `[` / `]` size the Fill tool's brushes (Paint Unfilled Area, the Smart Fill brush), not
+        // the painting brush, as they size Clip Studio's fill sub tools.
+        if matches!(id, "tools.decreaseBrushSize" | "tools.increaseBrushSize") && self.active_tool() == Tool::Fill && self.ui.tool_options.fill_tool.brush() {
+            let o = self.ui.tool_options.fill_tool.current_mut();
+            let size = photocraft_engine::brush_key_cmds::size_step(o.size, id == "tools.increaseBrushSize").min(2000.0);
+            o.size = size;
+            return Ok(json!({ "size": size }));
+        }
+        if id != "sfx.update" && !id.starts_with("view.") && !matches!(id, "command.list" | "document.info" | "document.pixel" | "inspect.document") {
             crate::manga_seam::flush_pending_sfx_bake(self);
         }
         if !vector_ui::cancel_stale(self) {

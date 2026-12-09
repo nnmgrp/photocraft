@@ -5,7 +5,7 @@ use photocraft_doc::LayerId;
 
 const RED: &str = "#ff0000";
 
-/// A 40 Г— 40 document: a white Background, "Lines" (a box with a 3 px gap at the top) and an
+/// A 40 × 40 document: a white Background, "Lines" (a box with a 3 px gap at the top) and an
 /// empty "Colour" layer above, which is active.
 fn inked(depth: u32) -> (Session, LayerId, LayerId) {
     let mut s = Session::new();
@@ -701,7 +701,7 @@ fn white_in_a_multiply_group_is_paper_to_the_smart_fill_brush() {
 }
 
 /// User report (2026-12-07, testfill.psd): line art on its own near-white paper (an upscaled
-/// layer, 229вЂ“254, in a Normal group) is paper to the Smart Fill brush, as to a click; a pale
+/// layer, 229–254, in a Normal group) is paper to the Smart Fill brush, as to a click; a pale
 /// flat beside it is not.
 #[test]
 fn near_white_paper_on_the_line_layer_is_paper_to_the_smart_fill_brush() {

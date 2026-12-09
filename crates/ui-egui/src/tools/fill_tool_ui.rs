@@ -727,7 +727,7 @@ pub fn options_bar(app: &mut PhotocraftApp, ui: &mut Ui) {
                     "Draw round something to fill it: a stroke that comes back to where it began fills what it encloses, as the Remove tool does"
                 ));
                 widgets::checkbox(ui, &mut o.auto_gap, tl!("Auto Close Gap"))
-                    .on_hover_text(tl!("When the fill runs out through a gap past where you painted, close a wider gap than Close Gap, up to 6 px more"));
+                    .on_hover_text(tl!("When the fill runs out through a gap past where you painted, close a wider gap than Close Gap, up to 16 px more"));
             }
         }
     }

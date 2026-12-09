@@ -1314,6 +1314,9 @@ fn handle_canvas_tool_stroke(
     // A stroke started on the press takes its moves from the press on, not only once egui
     // recognises a drag (past its click distance): otherwise the first few points are lost
     // and the stroke starts with a straight segment and no pressure ramp.
+    if buttons.started && !gesture_active_before && app.drag.is_some() {
+        right_stroke_start(app, ui, input, mods, right_down);
+    }
     let press_stroke_moving = press_stroke && app.drag.is_some();
     if !input.menu_dismiss_press && (buttons.dragged || buttons.stopped || press_stroke_moving) {
         // Feed every pointer move the OS delivered this frame, not just the latest position, so
@@ -1434,6 +1437,7 @@ fn handle_canvas_tool_stroke(
     if transform_press {
         transform_press_release(app, ui, input, mods, buttons);
     }
+    keep_right_pre_moves(app, ui, response, tool);
 }
 
 /// Marks a Free Transform drag started on the press (`transform_press_moves`).
@@ -1515,6 +1519,78 @@ fn transform_press_release(
         let id = transform_press_id(ctx);
         ctx.data_mut(|m| m.remove::<bool>(id));
     }
+}
+
+/// Where the moves of a right-button press that has not yet become a stroke are kept
+/// ([`keep_right_pre_moves`]).
+fn right_pre_moves_id(response: &egui::Response) -> egui::Id {
+    response.id.with("right-pre-moves")
+}
+
+/// The right button drives a stroke (an erasing right stroke, the Smart Fill brush's right button)
+/// only once egui sees a drag, a few points from the press: until then its moves are kept here, and
+/// the stroke takes them first. Dropped once the stroke is under way or the button is up.
+fn keep_right_pre_moves(app: &PhotocraftApp, ui: &egui::Ui, response: &egui::Response, tool: Tool) {
+    let id = right_pre_moves_id(response);
+    let waiting = app.drag.is_none() && crate::paint_mouse::right_drags(app, tool);
+    let events = ui
+        .input(|i| if waiting && (i.pointer.secondary_down() || i.pointer.button_released(PointerButton::Secondary)) { Some(i.events.clone()) } else { None });
+    let Some(events) = events else {
+        ui.ctx().data_mut(|d| d.remove_temp::<Vec<Pos2>>(id));
+        return;
+    };
+    let mut kept = ui.ctx().data_mut(|d| d.remove_temp::<Vec<Pos2>>(id));
+    for e in &events {
+        match e {
+            egui::Event::PointerButton { button: PointerButton::Secondary, pressed, .. } => kept = pressed.then(Vec::new),
+            egui::Event::PointerMoved(p) => {
+                if let Some(k) = kept.as_mut().filter(|k| k.len() < 512) {
+                    k.push(*p);
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(k) = kept {
+        ui.ctx().data_mut(|d| d.insert_temp(id, k));
+    }
+}
+
+/// A stroke that began this frame starts where its button went down: the moves egui saw before it
+/// recognised the drag ([`keep_right_pre_moves`]) are fed first, so a right-button stroke takes the
+/// pointer's path from the press, not a straight jump to where the drag was seen (user report: the
+/// Smart Fill brush's right button "will like jump a distance right when brushing"). Only a right
+/// stroke takes them; a left press drops them.
+fn right_stroke_start(app: &mut PhotocraftApp, ui: &egui::Ui, input: &CanvasToolInput<'_>, mods: egui::Modifiers, right_down: bool) {
+    let ctx = input.ctx;
+    let mut moves = ctx.data_mut(|d| d.remove_temp::<Vec<Pos2>>(right_pre_moves_id(input.response))).unwrap_or_default();
+    let right = right_down && !ui.input(|i| i.pointer.primary_down());
+    if right {
+        let events = ui.input(|i| i.events.clone());
+        moves.extend(pointer_moves(&events, PointerButton::Secondary, true));
+    } else {
+        moves.clear();
+    }
+    if moves.is_empty() {
+        return;
+    }
+    let xf = input.xf;
+    let now_ms = ui.input(|i| i.time) * 1000.0;
+    let n = moves.len();
+    app.defer_live_stroke = true;
+    for (k, p) in moves.into_iter().enumerate() {
+        app.stylus.clock_ms = spread_ms(now_ms, now_ms, k, n);
+        let d = xf.to_doc(p);
+        tool_input::tool_event_with_view(
+            app,
+            ToolEvent::Move { x: d[0], y: d[1], pressure: app.stylus.pressure() },
+            mods,
+            Some(tool_input::ToolViewContext::new(xf, Some(ctx.viewport_id()))),
+        );
+    }
+    app.stylus.clock_ms = now_ms;
+    app.defer_live_stroke = false;
+    feed_live_stroke(app);
 }
 
 /// Both buttons still held after a both-buttons fill (`fill_tool_ui::chord`): a drag fills on as

@@ -284,7 +284,7 @@
 	Fill Loops	Заливать петли
 	Draw round something to fill it: a stroke that comes back to where it began fills what it encloses, as the Remove tool does	Обведите что-нибудь, чтобы залить это: штрих, вернувшийся к началу, заливает то, что он обвёл, как инструмент «Удаление»
 	Auto Close Gap	Авто: закрывать зазоры
-	When the fill runs out through a gap past where you painted, close a wider gap than Close Gap, up to 6 px more	Если заливка вытекает через зазор за пределами нарисованного, закрывать зазор шире «Закрыть зазоры», до 6 пикс. больше
+	When the fill runs out through a gap past where you painted, close a wider gap than Close Gap, up to 16 px more	Если заливка вытекает через зазор за пределами нарисованного, закрывать зазор шире «Закрыть зазоры», до 16 пикс. больше
 	Ignore Thin Lines	Игнорировать тонкие линии
 	Lines up to this wide (hatching, speed lines, tone dots) don't stop the fill: it runs on under them to the bolder lines. 0 is off	Линии до этой ширины (штриховка, скоростные линии, точки тона) не останавливают заливку: она проходит под ними до более жирных линий. 0 — выключено
 	Screentone…	Полутон…

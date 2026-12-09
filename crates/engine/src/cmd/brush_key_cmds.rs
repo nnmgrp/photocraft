@@ -21,7 +21,7 @@ pub const MAX_SIZE: f32 = 5000.0;
 /// `[` / `]`: the next diameter in the key's direction, following the measured size table
 /// through 1500 px (#12936), then continuing in 100 px steps to the maximum. Intermediate
 /// sizes snap in that direction, and the 1 px endpoint stays reachable (#3229).
-fn size_step(size: f32, up: bool) -> f32 {
+pub fn size_step(size: f32, up: bool) -> f32 {
     let mut steps = [
         1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 15.0, 20.0, 25.0, 30.0, 35.0, 40.0, 45.0, 50.0, 60.0, 70.0, 80.0, 90.0, 100.0, 125.0, 150.0, 175.0,
         200.0, 250.0, 300.0,

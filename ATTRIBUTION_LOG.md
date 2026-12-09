@@ -10,21 +10,13 @@ Ports from `wilwal2020/photocraft`, branch `photoshop-parity-0.23`, into this re
 | PSD | Открытие: заливка своим цветом не хранит копию полотна | `wilwal2020/photocraft@1806cce5b` | wilwal2020 | MIT OR Apache-2.0 | `crates/io/src/psd_import.rs`, `crates/io/tests/it/psd_structure.rs` |
 | PSD | Сохранение: сплошная заливка одним шагом, полосы на месте | `wilwal2020/photocraft@ca874cf51` | wilwal2020 | MIT OR Apache-2.0 | `crates/io/src/psd_export.rs`, `crates/io/src/psd_export/tests.rs` |
 | PSD | Сохранение: заливки полосами (`render_fill_content_bands`) | `wilwal2020/photocraft@e75fc2148` | wilwal2020 | MIT OR Apache-2.0 | `crates/compose/src/content.rs`, `crates/compose/src/lib.rs`, `crates/compose/src/tests.rs` |
-
 | VRAM | Бюджет видеопамяти процесса, предупреждение и перезагрузка холста; защита `DeviceHealth::guard` | `wilwal2020/photocraft@0eff6a147`, `0bf3fcbf6` | wilwal2020 | MIT OR Apache-2.0 | `crates/ui-egui/src/gpu_memory.rs`, `crates/ui-egui/src/services.rs`, `crates/ui-egui/src/lib.rs`, `crates/tablet/src/lib.rs`, `crates/tablet/src/windows.rs`, `apps/photocraft/src/tablet.rs`, `apps/photocraft/src/main.rs`, `crates/ui-egui/src/app.rs`, `crates/ui-egui/src/app/frame.rs`, `crates/gpu/src/health.rs` |
-
 | 240 Hz | Отключение raw mouse input winit на Windows (`stop_raw_mouse_input`) | `wilwal2020/photocraft@e2db77349` | wilwal2020 | MIT OR Apache-2.0 | `crates/tablet/src/windows.rs`, `apps/photocraft/src/tablet.rs`, `apps/photocraft/src/main.rs`, `crates/tablet/Cargo.toml` |
-
 | Pick | Точность `Ctrl+ЛКМ`: видимость, альфа, clipping base, `selection`-замок, `minOpacity` | `wilwal2020/photocraft@22a206c49505ca92d11c151199292b66fb6eca93`, `2cd950798` | wilwal2020 | MIT OR Apache-2.0 | `crates/engine/src/cmd/pick_cmds.rs`, `crates/engine/src/cmd/layer_multi_cmds/structure.rs` |
-
 | Pick | `Pick From %` в панели Move: слайдер, `minOpacity` в `layer.pickAt` | `wilwal2020/photocraft@22a206c49505ca92d11c151199292b66fb6eca93` | wilwal2020 | MIT OR Apache-2.0 | `crates/ui-egui/src/state/tool_options.rs`, `crates/ui-egui/src/panels/options_bar.rs`, `crates/ui-egui/src/canvas/{quick_pick,tool_input}.rs`, `crates/manga-ui/src/i18n/ru.tsv` |
-
 | Автосейв | Пробуждение кадра к сроку автосейва и опрос фоновой записи | `wilwal2020/photocraft@22a206c49505ca92d11c151199292b66fb6eca93` | wilwal2020 | MIT OR Apache-2.0 | `crates/ui-egui/src/prefs/prefs_ui/save.rs` |
-
 | GPU | Hard-edged gradient (LUT 13 строк, `glut`), planner/lower | `wilwal2020/photocraft@2cd95079829760f21dbdd38923706ce8f3f34d18` | wilwal2020 | MIT OR Apache-2.0 | `crates/gpu/src/plan/{lower,planner,tests}.rs`, `crates/gpu/src/compose.wgsl`, `crates/gpu/tests/it/parity.rs` |
-
 | TDR | `DeviceLossRestart`: после потери устройства и сохранения в crash recovery — запуск нового процесса с сохранёнными файлами | `wilwal2020/photocraft@3ee1f3181` | wilwal2020 | MIT OR Apache-2.0 | `crates/ui-egui/src/gpu_status.rs`, `crates/ui-egui/src/services.rs`, `apps/photocraft/src/main.rs` |
-
 | 3B | Fill: Ignore Thin Lines, монотонность Close Gap, Enclose и Paint Unfilled Area по бумаге | `wilwal2020/photocraft@b486e3ac42f41e12b7dee2ef05da7bb0e3e9221e` | wilwal2020 | MIT OR Apache-2.0 | `crates/algo/src/fill.rs`, `crates/algo/src/fill/tests.rs` |
 | 3B | Wand и Fill: Area Scaling на сетке, выбор из серой поверхности и прозрачности тайлами | `wilwal2020/photocraft@e632a22ceb4f8808b1223a9a3ab9ff6815b9441b` | wilwal2020 | MIT OR Apache-2.0 | `crates/algo/src/selection.rs`, `crates/algo/src/selection/tests.rs`, `crates/algo/src/fill.rs` |
 | 3B | Fill: жёсткие швы, прямые замыкания, карманы и островки штриховки | `wilwal2020/photocraft@7d8003f6799f624027eeb6b5072fbf48dc459923` | wilwal2020 | MIT OR Apache-2.0 | `crates/algo/src/fill.rs` |

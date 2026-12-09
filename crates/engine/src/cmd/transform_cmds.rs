@@ -5,7 +5,7 @@ use photocraft_color::PixelFormat;
 #[cfg(test)]
 use photocraft_color::{ColorMode, SampleType};
 use photocraft_doc::{Document, Layer, LayerContent, LayerId, Locks};
-use photocraft_geom::{Affine, Rect};
+use photocraft_geom::{Affine, Rect, TileCoord};
 use photocraft_raster::{Interrupt, Surface};
 use serde_json::{Value, json};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -87,30 +87,44 @@ pub(crate) fn warp_gray(s: &Surface, h: &Homography, interp: Interp) -> Result<S
     // Content-only copy (default 0 + alpha) so the "outside" is transparent during the warp.
     let with_alpha = PixelFormat::new(fmt.mode, fmt.sample, true);
     let mut tmp = Surface::new(with_alpha);
-    let v = crate::allocation::read_region(s, src, "transforming a mask or channel")?;
-    let mut lifted =
-        crate::allocation::filled(v.len().checked_mul(2).ok_or_else(|| bad("the mask is too large to transform"))?, 0.0, "transforming a mask or channel")?;
-    let (lifted_pairs, _) = lifted.as_chunks_mut::<2>();
-    for (g, px) in v.iter().zip(lifted_pairs) {
-        px.copy_from_slice(&[*g, 1.0]);
+    // Vacate the old content region tile by tile so it reads as `default` afterwards: fully covered
+    // tiles share one solid tile, boundary tiles are written as one 256x256 block. This never
+    // allocates a dense `src`-sized buffer, so a far-away warp cannot hang/OOM.
+    out.fill_rect(src, &[default]);
+    // Lift the content onto alpha, one tile at a time: no dense full-region buffer.
+    for tc in src.tiles() {
+        let tr = tc.rect().intersect(&src);
+        if tr.is_empty() {
+            continue;
+        }
+        let len = tr.width() as usize * tr.height() as usize;
+        let mut grey = Vec::new();
+        s.read_region_into(tr, &mut grey);
+        let mut buf = Vec::with_capacity(len * 2);
+        for &g in &grey {
+            buf.push(g);
+            buf.push(1.0);
+        }
+        tmp.try_write_region(tr, &buf)?;
     }
-    tmp.try_write_region(src, &lifted)?;
     let w = warp_surface(&tmp, src, h, interp)?;
-    // Clear the old content region, then composite the warped content over it. These are written as
-    // two sparse regions rather than one dense `src ∪ warped` block: a transform that moves the
-    // content far away (e.g. a huge translation) would otherwise allocate a buffer spanning both and
-    // hang/OOM. `Surface` is tile-sparse, so distant regions cost only their own tiles.
-    let old_len = (src.width() as usize).checked_mul(src.height() as usize).ok_or_else(|| bad("the mask is too large to transform"))?;
-    let old = crate::allocation::filled(old_len, default, "transforming a mask or channel")?;
-    out.try_write_region(src, &old)?;
+    // Flatten the warped grey+alpha back onto `default`, one tile at a time.
     let b = w.content_bounds();
     if !b.is_empty() {
-        let px = crate::allocation::read_region(&w, b, "flattening a transformed mask or channel")?;
-        let mut flat = crate::allocation::filled(px.len() / 2, 0.0, "flattening a transformed mask or channel")?;
-        for (p, f) in px.as_chunks::<2>().0.iter().zip(&mut flat) {
-            *f = p[0] * p[1] + default * (1.0 - p[1]);
+        for (tc, _) in w.tiles() {
+            let tr = tc.rect().intersect(&b);
+            if tr.is_empty() {
+                continue;
+            }
+            let len = tr.width() as usize * tr.height() as usize;
+            let mut px = Vec::new();
+            w.read_region_into(tr, &mut px);
+            let mut flat = Vec::with_capacity(len);
+            for p in px.as_chunks::<2>().0 {
+                flat.push(p[0] * p[1] + default * (1.0 - p[1]));
+            }
+            out.try_write_region(tr, &flat)?;
         }
-        out.try_write_region(b, &flat)?;
     }
     out.prune();
     Ok(out)
@@ -120,6 +134,8 @@ pub(crate) fn warp_gray(s: &Surface, h: &Homography, interp: Interp) -> Result<S
 /// selection: (the selected values as grey + alpha = selection, the surface with the selected
 /// values replaced by the default). `None` for surfaces that aren't a single grey channel.
 pub fn split_gray_selected(s: &Surface, sel: &Surface) -> Result<Option<(Surface, Surface)>> {
+    use rayon::prelude::*;
+
     let fmt = s.format();
     if fmt.alpha || fmt.channels() != 1 {
         return Ok(None);
@@ -133,22 +149,74 @@ pub fn split_gray_selected(s: &Surface, sel: &Surface) -> Result<Option<(Surface
     if area.is_empty() {
         return Ok(Some((lifted, rest)));
     }
-    let v = crate::allocation::read_region(s, area, "transforming a selected mask or channel")?;
-    let w = area.width() as usize;
-    let mut lp = crate::allocation::capacity(
-        v.len().checked_mul(2).ok_or_else(|| bad("the selected mask is too large to transform"))?,
-        "transforming a selected mask or channel",
-    )?;
-    let mut rp = crate::allocation::capacity(v.len(), "transforming a selected mask or channel")?;
-    for (i, g) in v.iter().enumerate() {
-        let (x, y) = (area.x0 + (i % w) as i32, area.y0 + (i / w) as i32);
-        let k = sel.sample_channel(x, y, 0);
-        lp.extend([*g, k]);
-        rp.push(g * (1.0 - k) + default * k);
+    let sel_ch = sel.channels();
+    let tiles: Vec<TileCoord> = area.tiles().collect();
+    enum Edit {
+        Move { tr: Rect, lp: Vec<f32> },
+        Process { tr: Rect, lp: Vec<f32>, rp: Vec<f32> },
     }
-    lifted.try_write_region(area, &lp)?;
+    let edits: Vec<Edit> = tiles
+        .into_par_iter()
+        .filter_map(|tc| {
+            let tr = tc.rect().intersect(&area);
+            if tr.is_empty() {
+                return None;
+            }
+            let len = tr.width() as usize * tr.height() as usize;
+            let mut gb = Vec::new();
+            let mut kb = Vec::new();
+            s.read_region_into(tr, &mut gb);
+            sel.read_region_into(tr, &mut kb);
+            let mut all_zero = true;
+            let mut all_one = true;
+            for i in 0..len {
+                let k = kb[i * sel_ch].clamp(0.0, 1.0);
+                if k > 0.0 {
+                    all_zero = false;
+                }
+                if k < 1.0 {
+                    all_one = false;
+                }
+            }
+            if all_zero {
+                return None;
+            }
+            if all_one && tr == tc.rect() {
+                // The whole tile is selected: lift it with full alpha and drop it from `rest` so it
+                // reads as the default afterwards. Zero-copy for `rest` (the tile is taken out);
+                // `lifted` is written tile-local because its format differs from `s`.
+                let mut lp = Vec::with_capacity(len * 2);
+                for &g in &gb {
+                    lp.push(g);
+                    lp.push(1.0);
+                }
+                return Some(Edit::Move { tr, lp });
+            }
+            let mut lp = Vec::with_capacity(len * 2);
+            let mut rp = Vec::with_capacity(len);
+            for i in 0..len {
+                let g = gb[i];
+                let k = kb[i * sel_ch].clamp(0.0, 1.0);
+                lp.push(g);
+                lp.push(k);
+                rp.push(g * (1.0 - k) + default * k);
+            }
+            Some(Edit::Process { tr, lp, rp })
+        })
+        .collect();
+    for edit in edits {
+        match edit {
+            Edit::Move { tr, lp } => {
+                lifted.try_write_region(tr, &lp)?;
+                let _ = rest.take_tiles(tr);
+            }
+            Edit::Process { tr, lp, rp } => {
+                lifted.try_write_region(tr, &lp)?;
+                rest.try_write_region(tr, &rp)?;
+            }
+        }
+    }
     lifted.prune();
-    rest.try_write_region(area, &rp)?;
     rest.prune();
     Ok(Some((lifted, rest)))
 }
@@ -175,13 +243,25 @@ pub(crate) fn move_gray_selected(
     let w = warp(&lifted, src)?;
     let b = w.content_bounds();
     if !b.is_empty() {
-        let moved = crate::allocation::read_region(&w, b, "compositing transformed mask pixels")?;
-        let under = crate::allocation::read_region(&out, b, "compositing transformed mask pixels")?;
-        let mut flat = crate::allocation::filled(under.len(), 0.0, "compositing transformed mask pixels")?;
-        for (i, (p, u)) in moved.as_chunks::<2>().0.iter().zip(&under).enumerate() {
-            flat[i] = p[0] * p[1] + u * (1.0 - p[1]);
+        let n = out.channels();
+        for (tc, _) in w.tiles() {
+            let tr = tc.rect().intersect(&b);
+            if tr.is_empty() {
+                continue;
+            }
+            let len = tr.width() as usize * tr.height() as usize;
+            let mut moved = Vec::new();
+            w.read_region_into(tr, &mut moved);
+            let mut under = Vec::new();
+            out.read_region_into(tr, &mut under);
+            let mut flat = Vec::with_capacity(len * n);
+            for (i, p) in moved.as_chunks::<2>().0.iter().enumerate() {
+                for c in 0..n {
+                    flat.push(p[0] * p[1] + under[i * n + c] * (1.0 - p[1]));
+                }
+            }
+            out.try_write_region(tr, &flat)?;
         }
-        out.try_write_region(b, &flat)?;
     }
     out.prune();
     Ok(out)
@@ -535,73 +615,54 @@ fn apply_transform(
             }
         });
     } else {
-    match &mut l.content {
-        LayerContent::Group(g) => {
-            for c in g.children.iter_mut() {
-                apply_transform(None, locks, c, h, affine, interp, ctl)?;
+        match &mut l.content {
+            LayerContent::Group(g) => {
+                for c in g.children.iter_mut() {
+                    apply_transform(None, locks, c, h, affine, interp, ctl)?;
+                }
             }
-        }
-        LayerContent::Text(t) => {
-            let Some(a) = affine else {
-                return Err(EngineError::Other("Distort and Perspective need rasterized type (Type › Rasterize Type Layer)".into()));
-            };
-            t.transform = a.mul(&t.transform);
-        }
-        LayerContent::Shape(sh) => match affine {
-            Some(a) => crate::vector_cmds::transform_shape(sh, &a),
-            // Distort and Perspective map the path and keep the shape (#3009).
-            None => crate::vector_cmds::map_shape(sh, Some(h), None)?,
-        },
-        LayerContent::Smart(sm) => {
-            // Smart objects keep the transform and re-render from their source afterwards
-            // (`refresh_text`), so repeated transforms don't degrade the pixels. Distort and
-            // Perspective keep the full projective map, so the fourth corner survives re-renders.
-            match affine {
-                Some(a) => crate::smart_cmds::transform_placement(sm, &a),
-                None => crate::smart_cmds::set_placement(sm, h.mul(&crate::smart_cmds::placement(sm))),
-            }
-            // Fallback appearance for sources that can't be re-rendered.
-            if let Some(c) = &mut sm.cache {
-                let src = c.content_bounds();
-                *c = warp_surface(c, src, h, interp)?;
-            }
-            if let Some(m) = &mut sm.filter_mask {
-                m.surface = warp_gray(&m.surface, h, interp)?;
-            }
-        }
-        // A transform the tone's parameters cannot describe: bake the rendered sheet exactly like
-        // a pixel layer, so the transformed pixels stay what the user saw.
-        LayerContent::Screentone(s) => {
-            if s.surface.tile_count() == 0 {
-                let bounds = if let Some(m) = &l.mask {
-                    let mb = m.surface.content_bounds();
-                    if !mb.is_empty() { mb } else { Rect::new(0, 0, 1024, 1024) }
-                } else {
-                    Rect::new(0, 0, 1024, 1024)
+            LayerContent::Text(t) => {
+                let Some(a) = affine else {
+                    return Err(EngineError::Other("Distort and Perspective need rasterized type (Type › Rasterize Type Layer)".into()));
                 };
-                let _ = photocraft_algo::screentone::render_screentone_to_surface(&mut s.surface, bounds, &s.spec, s.origin);
+                t.transform = a.mul(&t.transform);
             }
-            let surf = &mut s.surface;
-            baked_screentone = Some(match doc_sel {
-                Some(sel) => {
-                    let (lifted, mut rest) = split_selected(surf, sel)?;
-                    let moved = warp_surface_with(&lifted, lifted.content_bounds(), h, interp, ctl)?.ok_or(EngineError::Cancelled)?;
-                    composite_over(&mut rest, &moved);
-                    rest.prune();
-                    rest
+            LayerContent::Shape(sh) => match affine {
+                Some(a) => crate::vector_cmds::transform_shape(sh, &a),
+                // Distort and Perspective map the path and keep the shape (#3009).
+                None => crate::vector_cmds::map_shape(sh, Some(h), None)?,
+            },
+            LayerContent::Smart(sm) => {
+                // Smart objects keep the transform and re-render from their source afterwards
+                // (`refresh_text`), so repeated transforms don't degrade the pixels. Distort and
+                // Perspective keep the full projective map, so the fourth corner survives re-renders.
+                match affine {
+                    Some(a) => crate::smart_cmds::transform_placement(sm, &a),
+                    None => crate::smart_cmds::set_placement(sm, h.mul(&crate::smart_cmds::placement(sm))),
                 }
-                None => {
-                    let src = surf.content_bounds();
-                    warp_surface_with(surf, src, h, interp, ctl)?.ok_or(EngineError::Cancelled)?
+                // Fallback appearance for sources that can't be re-rendered.
+                if let Some(c) = &mut sm.cache {
+                    let src = c.content_bounds();
+                    *c = warp_surface(c, src, h, interp)?;
                 }
-            });
-        }
-        LayerContent::Kakeami(_) => {}
-        _ => {
-            if let Some(surf) = l.surface_mut() {
-                *surf = match doc_sel {
-                    // Only the selected pixels move: lift them, clear them, warp and paste back. The
-                    // lifted pixels' own bounds are the edge a stretch repeats (#3773).
+                if let Some(m) = &mut sm.filter_mask {
+                    m.surface = warp_gray(&m.surface, h, interp)?;
+                }
+            }
+            // A transform the tone's parameters cannot describe: bake the rendered sheet exactly like
+            // a pixel layer, so the transformed pixels stay what the user saw.
+            LayerContent::Screentone(s) => {
+                if s.surface.tile_count() == 0 {
+                    let bounds = if let Some(m) = &l.mask {
+                        let mb = m.surface.content_bounds();
+                        if !mb.is_empty() { mb } else { Rect::new(0, 0, 1024, 1024) }
+                    } else {
+                        Rect::new(0, 0, 1024, 1024)
+                    };
+                    let _ = photocraft_algo::screentone::render_screentone_to_surface(&mut s.surface, bounds, &s.spec, s.origin);
+                }
+                let surf = &mut s.surface;
+                baked_screentone = Some(match doc_sel {
                     Some(sel) => {
                         let (lifted, mut rest) = split_selected(surf, sel)?;
                         let moved = warp_surface_with(&lifted, lifted.content_bounds(), h, interp, ctl)?.ok_or(EngineError::Cancelled)?;
@@ -613,10 +674,29 @@ fn apply_transform(
                         let src = surf.content_bounds();
                         warp_surface_with(surf, src, h, interp, ctl)?.ok_or(EngineError::Cancelled)?
                     }
-                };
+                });
+            }
+            LayerContent::Kakeami(_) => {}
+            _ => {
+                if let Some(surf) = l.surface_mut() {
+                    *surf = match doc_sel {
+                        // Only the selected pixels move: lift them, clear them, warp and paste back. The
+                        // lifted pixels' own bounds are the edge a stretch repeats (#3773).
+                        Some(sel) => {
+                            let (lifted, mut rest) = split_selected(surf, sel)?;
+                            let moved = warp_surface_with(&lifted, lifted.content_bounds(), h, interp, ctl)?.ok_or(EngineError::Cancelled)?;
+                            composite_over(&mut rest, &moved);
+                            rest.prune();
+                            rest
+                        }
+                        None => {
+                            let src = surf.content_bounds();
+                            warp_surface_with(surf, src, h, interp, ctl)?.ok_or(EngineError::Cancelled)?
+                        }
+                    };
+                }
             }
         }
-    }
     }
     if let Some(surface) = baked_screentone {
         l.content = LayerContent::Raster(surface);
@@ -640,6 +720,10 @@ fn apply_transform(
 
 /// Split a layer surface by a selection: (selected pixels, everything else), both with alpha.
 pub fn split_selected(surf: &Surface, sel: &Surface) -> Result<(Surface, Surface)> {
+    use photocraft_raster::Tile;
+    use rayon::prelude::*;
+    use std::sync::Arc;
+
     let fmt = surf.format();
     let with_alpha = PixelFormat::new(fmt.mode, fmt.sample, true);
     let mut lifted = Surface::new(with_alpha);
@@ -648,43 +732,132 @@ pub fn split_selected(surf: &Surface, sel: &Surface) -> Result<(Surface, Surface
     if src.is_empty() {
         return Ok((lifted, rest));
     }
+    let default_sel = sel.default_pixel().first().copied().unwrap_or(0.0);
     let n = with_alpha.channels();
-    let px = crate::allocation::read_region(&rest, src, "transforming selected pixels")?;
-    let mut lp = crate::allocation::filled(px.len(), 0.0, "transforming selected pixels")?;
-    lp.copy_from_slice(&px);
-    let mut rp = px;
-    let w = src.width() as usize;
-    // A pixel the selection fully lifts out is reset to the surface's (transparent) default;
-    // keeping its colour would make `content_bounds` still count it, so the layer's bounds would
-    // include the area the pixels were moved from.
     let mut rest_clear = rest.default_pixel();
     if rest_clear.last().is_some_and(|a| *a > 0.0) {
         rest_clear.fill(0.0);
     }
-    for (i, (l, r)) in lp.chunks_exact_mut(n).zip(rp.chunks_exact_mut(n)).enumerate() {
-        let (x, y) = (src.x0 + (i % w) as i32, src.y0 + (i / w) as i32);
-        let k = sel.sample_channel(x, y, 0);
-        // The selection lifts its share of a pixel's coverage, up to all of it, as Move does
-        // (`float_cmds::cut_piece`, #7655): a layer's own transparency loaded as the selection
-        // lifts it whole and leaves no ghost behind (#5595), and so does the selection a move
-        // leaves, the moved pixels' alpha, with no a × (1 − a) of a soft edge behind (#10461).
-        // An opaque pixel splits as k and 1 − k.
-        let a = l[n - 1];
-        let lifted = a.min(k.max(0.0));
-        l[n - 1] = lifted;
-        r[n - 1] = (a - lifted).max(0.0);
-        // Likewise an unselected pixel leaves nothing in the lifted surface, so its bounds are the
-        // selected pixels' (what a stretch repeats at the edge, #3773).
-        if l[n - 1] <= 0.0 {
-            l.fill(0.0);
-        }
-        if r[n - 1] <= 0.0 {
-            r.iter_mut().zip(&rest_clear).for_each(|(d, c)| *d = *c);
+
+    // With a transparent-by-default selection only tiles under the selection's bounds can hold
+    // selected pixels; with an opaque-by-default (inverted) selection every tile of `rest` can.
+    let scan = match default_sel {
+        d if d >= 1.0 - 1e-6 => None,
+        _ => Some(sel.content_bounds()),
+    };
+    let tiles: Vec<TileCoord> = rest.tiles().filter(|(tc, _)| scan.is_none_or(|a| !tc.rect().intersect(&a).is_empty())).map(|(tc, _)| *tc).collect();
+
+    enum Edit {
+        Move { tc: TileCoord, tr: Rect, tile: Arc<Tile> },
+        Process { tr: Rect, lifted: Vec<f32>, rest: Vec<f32>, has_lifted: bool },
+    }
+
+    let sel_ch = sel.channels();
+    let edits: Vec<Edit> = tiles
+        .into_par_iter()
+        .filter_map(|tc| {
+            let tr = tc.rect().intersect(&src);
+            if tr.is_empty() {
+                return None;
+            }
+            let len = tr.width() as usize * tr.height() as usize;
+            let rest_tile = rest.tile(tc);
+            let mut sbuf = Vec::new();
+            let k_const = match sel.tile(tc) {
+                None => Some(default_sel),
+                Some(_) => {
+                    sel.read_region_into(tr, &mut sbuf);
+                    let mut all_zero = true;
+                    let mut all_one = true;
+                    for i in 0..len {
+                        let k = sbuf[i * sel_ch].clamp(0.0, 1.0);
+                        if k > 0.0 {
+                            all_zero = false;
+                        }
+                        if k < 1.0 {
+                            all_one = false;
+                        }
+                    }
+                    if all_zero {
+                        return None;
+                    }
+                    all_one.then_some(1.0)
+                }
+            };
+            // Fully selected tile: move the `Arc<Tile>` from `rest` to `lifted` zero-copy
+            // (identical pixel data: at k == 1 the lifted alpha is the source alpha), and clear
+            // the tile in `rest` so it reads as the transparent default. Only valid when the whole
+            // tile lies inside `src`, else edge pixels outside the frame would move too.
+            if k_const.is_some_and(|k| k >= 1.0 - 1e-6) && tr == tc.rect() {
+                let tile = rest_tile?;
+                return Some(Edit::Move { tc, tr, tile: tile.clone() });
+            }
+            let per_pixel = k_const.is_none();
+            let k_const = k_const.unwrap_or(default_sel);
+            let mut rbuf = Vec::new();
+            rest.read_region_into(tr, &mut rbuf);
+            let mut lp = rbuf.clone();
+            let mut rp = rbuf.clone();
+            let mut has_lifted = false;
+            for i in 0..len {
+                let base = i * n;
+                let k = if per_pixel { sbuf[i * sel_ch].clamp(0.0, 1.0) } else { k_const };
+                // The selection lifts its share of a pixel's coverage, up to all of it, as Move
+                // does (`float_cmds::cut_piece`, #7655): a layer's own transparency loaded as the
+                // selection lifts it whole and leaves no ghost behind (#5595), and so does the
+                // selection a move leaves, the moved pixels' alpha, with no a × (1 − a) of a soft
+                // edge behind (#10461). An opaque pixel splits as k and 1 − k.
+                let a = rbuf[base + n - 1];
+                let lifted_a = a.min(k.max(0.0));
+                let rest_a = (a - lifted_a).max(0.0);
+                lp[base + n - 1] = lifted_a;
+                if lifted_a <= 0.0 {
+                    for c in 0..n {
+                        lp[base + c] = 0.0;
+                    }
+                } else {
+                    has_lifted = true;
+                }
+                // Likewise an unselected pixel leaves nothing in the lifted surface, so its bounds
+                // are the selected pixels' (what a stretch repeats at the edge, #3773).
+                rp[base + n - 1] = rest_a;
+                if rest_a <= 0.0 {
+                    rp[base..base + n].copy_from_slice(&rest_clear[..n]);
+                }
+            }
+            Some(Edit::Process { tr, lifted: lp, rest: rp, has_lifted })
+        })
+        .collect();
+
+    for edit in edits {
+        match edit {
+            Edit::Move { tc, tr, tile } => {
+                lifted.put_tiles([(tc, tile)]);
+                // When the surface's default pixel is transparent, the vacated tile can just be
+                // dropped: it reads as the default without any pixel writes. Otherwise clear it
+                // explicitly so an opaque default does not leave a ghost behind; empty tiles are
+                // pruned below.
+                if rest.default_pixel().last().is_some_and(|a| *a <= 0.0) {
+                    let _ = rest.take_tiles(tr);
+                } else {
+                    let area = tr.width() as usize * tr.height() as usize;
+                    let mut clear = vec![0.0f32; area * n];
+                    for chunk in clear.chunks_exact_mut(n) {
+                        chunk.copy_from_slice(&rest_clear);
+                    }
+                    rest.try_write_region(tr, &clear)?;
+                }
+            }
+            Edit::Process { tr, lifted: lp, rest: rp, has_lifted } => {
+                if has_lifted {
+                    lifted.try_write_region(tr, &lp)?;
+                }
+                rest.try_write_region(tr, &rp)?;
+            }
         }
     }
-    lifted.try_write_region(src, &lp)?;
     lifted.prune();
-    rest.try_write_region(src, &rp)?;
+    rest.prune();
     Ok((lifted, rest))
 }
 
@@ -732,9 +905,7 @@ pub(crate) fn refresh_text(doc: &Document, l: &mut Layer) {
 fn follow_balloon_texts(doc: &mut Document, ids: &[LayerId]) {
     fn collect(layer: &Layer, ids: &[LayerId], out: &mut Vec<photocraft_doc::vector::LiveBalloon>) {
         match &layer.content {
-            LayerContent::Shape(sh)
-                if let Some(photocraft_doc::LiveShape::BalloonGroup { group }) = &sh.live =>
-            {
+            LayerContent::Shape(sh) if let Some(photocraft_doc::LiveShape::BalloonGroup { group }) = &sh.live => {
                 for b in &group.items {
                     if b.auto_follow_text && b.linked_text_layer.is_some_and(|tid| !ids.contains(&tid)) {
                         out.push(b.clone());

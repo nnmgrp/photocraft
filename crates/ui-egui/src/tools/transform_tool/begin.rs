@@ -58,24 +58,18 @@ pub fn begin(app: &mut PhotocraftApp, ctx: &egui::Context) -> Result<(), String>
     crate::type_tool::commit(app);
     let rect = [b.x0 as f64, b.y0 as f64, b.x1 as f64, b.y1 as f64];
     let session = app.ui.alloc_id();
-    // Preview document: the moving pixels removed (layer hidden, or the selection lifted out).
-    let mut pd = (*doc).clone();
-    let mut lifted = None;
     // Type, shapes and smart objects move whole, selection or not (#2630): only pixels are lifted.
-    if let Some(sel) = doc.selection.clone().filter(|_| !photocraft_engine::transform_cmds::moves_whole(layer) && layer.surface().is_some()) {
-        if let Some(surf) = pd.layer_mut(id).and_then(|l| l.surface_mut()) {
-            let (l, rest) = photocraft_engine::transform_cmds::split_selected(surf, &sel).map_err(|e| e.to_string())?;
-            *surf = rest;
-            lifted = Some(l);
-        }
-    } else if let Some(l) = pd.layer_mut(id) {
-        l.visible = false;
-    }
+    // Whether the selection actually lifts pixels decides `whole`/`styled` below; the heavy split
+    // itself runs inside `prepare` — inline for small boxes, as a background job for big ones — so
+    // the window never hangs on it.
+    let lifts_pixels = doc.selection.as_ref().is_some_and(|_s| !photocraft_engine::transform_cmds::moves_whole(layer) && layer.surface().is_some());
+    let whole = !lifts_pixels;
+    let styled = whole && photocraft_compose::effects::has_effects(layer);
+    let opacity = layer.opacity * layer.fill_opacity;
     // egui reports the renderer's limit in the app; offscreen harnesses only through the device.
     let max_side = ctx.input(|i| i.max_texture_side).max(app.gpu.as_ref().map_or(1, |g| g.max_texture_side()));
     // The layers covering the moving pixels draw over them instead of under them.
     let plan = AbovePlan::new(&doc, id);
-    plan.hide_in(&mut pd.layers);
     // What the preview document changes: the moving layer and the covering layers it leaves
     // out, so the canvas redraws only there (`transform_tool::damage`), not the whole document.
     let canvas = doc.bounds();
@@ -92,11 +86,6 @@ pub fn begin(app: &mut PhotocraftApp, ctx: &egui::Context) -> Result<(), String>
                 r.union(&b)
             })
         });
-    // A style is drawn again from the pixels as the box moves them, so they are read without it.
-    // Not for the selected part of a layer: its style belongs to that part and the rest together.
-    let styled = lifted.is_none() && photocraft_compose::effects::has_effects(layer);
-    let opacity = layer.opacity * layer.fill_opacity;
-    let whole = lifted.is_none();
     // Reading the moving pixels and compositing the layers over them is the heavy part: hundreds
     // of megapixels on a large canvas. Done on the UI thread, the window stopped answering for
     // long enough that a Wayland compositor dropped it, so a large layer prepares as a job
@@ -106,6 +95,8 @@ pub fn begin(app: &mut PhotocraftApp, ctx: &egui::Context) -> Result<(), String>
     let doc_id = doc.id;
     let finish_ctx = ctx.clone();
     let selected = selected_now(app);
+    // `doc` stays the `Arc<Document>` captured above: `finish` re-checks `Arc::ptr_eq(&st.doc, &doc)`.
+    let doc_for_job = doc.clone();
     let finish = move |app: &mut PhotocraftApp, prepared: Prepared| -> Result<(), String> {
         let ctx = &finish_ctx;
         // The document is locked while preparing; still, never open a box on another state (or
@@ -117,7 +108,11 @@ pub fn begin(app: &mut PhotocraftApp, ctx: &egui::Context) -> Result<(), String>
         if selected_now(app) != selected {
             return Err("Free Transform: the layer selection changed while it was preparing".into());
         }
-        let Prepared { plan, above, image: (image, uv) } = prepared;
+        let Prepared::Single { plan, above, image, mut pd, .. } = prepared else {
+            return Err("Free Transform: internal prepare mismatch".into());
+        };
+        let (image, uv) = image;
+        plan.hide_in(&mut pd.layers);
         let above = Above::from_plan(ctx, format!("transform-{session}-above"), max_side, plan, above);
         app.transform_area = area.map(|area| super::OpenArea { doc: doc.id, key: super::preview_key(session), revision, area });
         let texture = crate::transform_tex::PreviewTextures::new(ctx, format!("transform-{session}"), image, uv);
@@ -164,15 +159,32 @@ pub fn begin(app: &mut PhotocraftApp, ctx: &egui::Context) -> Result<(), String>
         Ok(())
     };
     // `canceled` is asked between the two images, so a canceled job doesn't make the second.
-    let prepare = move |canceled: &dyn Fn() -> bool| -> Option<Prepared> {
+    let prepare = move |canceled: &dyn Fn() -> bool| -> Result<Option<Prepared>, String> {
+        // The preview document: the moving pixels removed (layer hidden, or the selection lifted
+        // out). Runs on the UI thread for small boxes and inside the background job for big ones.
+        let mut pd = (*doc_for_job).clone();
+        let mut lifted = None;
+        if lifts_pixels {
+            if let (Some(sel), Some(surf)) = (doc_for_job.selection.as_ref(), pd.layer_mut(id).and_then(|l| l.surface_mut())) {
+                let (l, rest) = photocraft_engine::transform_cmds::split_selected(surf, sel).map_err(|e| e.to_string())?;
+                *surf = rest;
+                lifted = Some(l);
+            }
+        } else if let Some(l) = pd.layer_mut(id) {
+            l.visible = false;
+        }
+        if canceled() {
+            return Ok(None);
+        }
         let above = plan.image(max_side);
         if canceled() {
-            return None;
+            return Ok(None);
         }
-        Some(Prepared { above, image: preview_image(&source, id, lifted.as_ref(), b, max_side, styled), plan })
+        let image = preview_image(&source, id, lifted.as_ref(), b, max_side, styled);
+        Ok(Some(Prepared::Single { plan, above, image, pd }))
     };
     if !(big && app.background_jobs) {
-        let prepared = prepare(&|| false).ok_or("Free Transform: nothing was prepared")?;
+        let prepared = prepare(&|| false)?.ok_or("Free Transform: nothing was prepared")?;
         return finish(app, prepared);
     }
     // The worker leaves its result here; the job's own result is only the jobs window's.
@@ -187,14 +199,16 @@ pub fn begin(app: &mut PhotocraftApp, ctx: &egui::Context) -> Result<(), String>
             true,
             move |job| {
                 job.progress(0.0, "Reading the layer");
-                let prepared = prepare(&|| job.cancelled());
+                let prepared = prepare(&|| job.cancelled()).map_err(photocraft_engine::EngineError::Other)?;
                 job.check()?;
-                if let Ok(mut s) = slot.lock() {
-                    *s = prepared;
+                if let Some(prepared) = prepared
+                    && let Ok(mut s) = slot.lock()
+                {
+                    *s = Some(prepared);
                 }
                 Ok(())
             },
-            |_, ()| Ok(json!({})),
+            |_, _| Ok(json!({})),
         )
         .map_err(|e| e.to_string())?;
     match started {
@@ -214,11 +228,23 @@ pub fn begin(app: &mut PhotocraftApp, ctx: &egui::Context) -> Result<(), String>
 /// (16 MP: about a 4096 × 4096 layer, a few tenths of a second to read and composite).
 const PREPARE_IN_BACKGROUND_PX: u64 = 16 << 20;
 
-/// What a box's preview images are made from and the images themselves: the worker's result.
-pub(crate) struct Prepared {
-    plan: AbovePlan,
-    above: Option<(egui::ColorImage, [f32; 2])>,
-    image: (egui::ColorImage, [f32; 2]),
+/// What a box's preview is made from and the images themselves: the worker's result. One variant
+/// per entry point (`begin`, `begin_several`, `begin_lone`); `on_prepared` opens the box through
+/// the variant's `finish` closure, so all three share `app.transform_preparing`.
+pub(crate) enum Prepared {
+    /// Free Transform on one layer (`begin`).
+    Single { plan: AbovePlan, above: Option<(egui::ColorImage, [f32; 2])>, image: (egui::ColorImage, [f32; 2]), pd: Document },
+    /// Free Transform of several layers (`begin_several`).
+    Several {
+        under: Document,
+        lifted: Vec<(LayerId, photocraft_raster::Surface)>,
+        plan: std::sync::Arc<AbovePlan>,
+        above: Option<(egui::ColorImage, [f32; 2])>,
+        ids: Vec<LayerId>,
+        b: photocraft_geom::Rect,
+    },
+    /// Free Transform of a lone target (`begin_lone`).
+    Lone { pd: Document, image: egui::ColorImage, uv: [f32; 2], layer: u64, b: photocraft_geom::Rect, session: u64 },
 }
 
 fn plan_pixels(plan: &AbovePlan) -> u64 {
@@ -291,84 +317,221 @@ fn begin_several(app: &mut PhotocraftApp, ctx: &egui::Context, doc: Arc<Document
     crate::type_tool::commit(app);
     let rect = [b.x0 as f64, b.y0 as f64, b.x1 as f64, b.y1 as f64];
     let session = app.ui.alloc_id();
-    // `under`: the canvas under the box, without the moving pixels. `moving`: those pixels alone.
-    let mut under = (*doc).clone();
-    let mut lifted = Vec::new();
-    let mut hidden = Vec::new();
-    for &id in &ids {
-        let Some(l) = doc.layer(id) else { continue };
-        match (doc.selection.as_ref().filter(|_| !tc::moves_whole(l)), l.surface()) {
-            (Some(sel), Some(surf)) => {
-                let (part, rest) = tc::split_selected(surf, sel).map_err(|e| e.to_string())?;
-                if let Some(s) = under.layer_mut(id).and_then(|l| l.surface_mut()) {
-                    *s = rest;
+    let max_side = ctx.input(|i| i.max_texture_side).max(app.gpu.as_ref().map_or(1, |g| g.max_texture_side()));
+    let plan = std::sync::Arc::new(AbovePlan::new(&doc, top));
+    let big = b.size().area().saturating_add(plan.area()) >= PREPARE_IN_BACKGROUND_PX && app.background_jobs;
+    if !big {
+        // `under`: the canvas under the box, without the moving pixels. `moving`: those pixels alone.
+        let mut under = (*doc).clone();
+        let mut lifted = Vec::new();
+        let mut hidden = Vec::new();
+        for &id in &ids {
+            let Some(l) = doc.layer(id) else { continue };
+            match (doc.selection.as_ref().filter(|_| !tc::moves_whole(l)), l.surface()) {
+                (Some(sel), Some(surf)) => {
+                    let (part, rest) = tc::split_selected(surf, sel).map_err(|e| e.to_string())?;
+                    if let Some(s) = under.layer_mut(id).and_then(|l| l.surface_mut()) {
+                        *s = rest;
+                    }
+                    lifted.push((id, part));
                 }
-                lifted.push((id, part));
+                _ => {
+                    if let Some(l) = under.layer_mut(id) {
+                        l.visible = false;
+                    }
+                    hidden.push(id);
+                }
             }
-            _ => {
-                if let Some(l) = under.layer_mut(id) {
-                    l.visible = false;
-                }
-                hidden.push(id);
+        }
+        let above = plan.image(max_side);
+        let plan = std::sync::Arc::try_unwrap(plan).map_err(|_| "plan has a single owner".to_string())?;
+        let above = Above::from_plan(ctx, format!("transform-{session}-above"), max_side, plan, above);
+        above.hide_in(&mut under.layers);
+        // Opacity, fill, masks and styles are in the composite already.
+        let mut several = Several {
+            ctx: ctx.clone(),
+            name: format!("transform-{session}"),
+            max_side,
+            moving: Several::shown(&doc, &ids, &lifted),
+            lifted,
+            ids: ids.clone(),
+            frame: b,
+            rect: b,
+        };
+        let texture = several.render();
+        app.transform_preview = Some(TransformPreview {
+            session,
+            doc: Arc::new(under),
+            texture,
+            opacity: 1.0,
+            above: Some(above),
+            styled: None,
+            follow: Some(Follow { revision, hidden, selected: selected_now(app) }),
+            committing: None,
+            other_texels: None,
+            gesture: None,
+            warp_drag: None,
+            split_tool: None,
+            split_pointer: None,
+            split_placing: false,
+            split_quick: false,
+            steps: Steps::default(),
+            tool: app.ui.tool,
+            path: None,
+            content_aware: None,
+            several: Some(several),
+        });
+        app.ui.transform = Some(TransformSession {
+            session,
+            layer: active.0,
+            rect,
+            quad: corners(rect),
+            pivot: [(rect[0] + rect[2]) / 2.0, (rect[1] + rect[3]) / 2.0],
+            interpolation: default_interpolation(app).into(),
+            warp: None,
+            selection: false,
+            target: None,
+            path: None,
+            made: None,
+            mode: Default::default(),
+            content_aware: None,
+            skew_v: 0.0,
+            layers: ids.iter().map(|id| id.0).collect(),
+        });
+        start_steps(app);
+        Ok(())
+    } else {
+        let ids_for_job = ids.clone();
+        let doc_id = doc.id;
+        let doc_for_job = doc.clone();
+        let finish_ctx = ctx.clone();
+        let selected = selected_now(app);
+        let finish = move |app: &mut PhotocraftApp, prepared: Prepared| -> Result<(), String> {
+            let ctx = &finish_ctx;
+            // The document is locked while preparing; still, never open a box on another state
+            // (or in another tab). The revision is read again: the job itself may have moved it on.
+            let Some(revision) = app.session.active().filter(|st| Arc::ptr_eq(&st.doc, &doc) && st.active_layer == Some(active)).map(|st| st.revision) else {
+                return Err("Free Transform: the document changed while it was preparing".into());
+            };
+            // Nor over a layer the Layers panel no longer has selected.
+            if selected_now(app) != selected {
+                return Err("Free Transform: the layer selection changed while it was preparing".into());
+            }
+            let Prepared::Several { mut under, lifted, plan, above, ids, b, .. } = prepared else {
+                return Err("Free Transform: internal prepare mismatch".into());
+            };
+            let plan = std::sync::Arc::try_unwrap(plan).map_err(|_| "plan has a single owner".to_string())?;
+            let above = Above::from_plan(ctx, format!("transform-{session}-above"), max_side, plan, above);
+            above.hide_in(&mut under.layers);
+            let hidden: Vec<LayerId> = ids.iter().copied().filter(|id| !lifted.iter().any(|(l, _)| l == id)).collect();
+            let mut several = Several {
+                ctx: ctx.clone(),
+                name: format!("transform-{session}"),
+                max_side,
+                moving: Several::shown(&doc, &ids, &lifted),
+                lifted,
+                ids: ids.clone(),
+                frame: b,
+                rect: b,
+            };
+            let texture = several.render();
+            app.transform_preview = Some(TransformPreview {
+                session,
+                doc: Arc::new(under),
+                texture,
+                opacity: 1.0,
+                above: Some(above),
+                styled: None,
+                follow: Some(Follow { revision, hidden, selected: selected_now(app) }),
+                committing: None,
+                other_texels: None,
+                gesture: None,
+                warp_drag: None,
+                split_tool: None,
+                split_pointer: None,
+                split_placing: false,
+                split_quick: false,
+                steps: Steps::default(),
+                tool: app.ui.tool,
+                path: None,
+                content_aware: None,
+                several: Some(several),
+            });
+            app.ui.transform = Some(TransformSession {
+                session,
+                layer: active.0,
+                rect,
+                quad: corners(rect),
+                pivot: [(rect[0] + rect[2]) / 2.0, (rect[1] + rect[3]) / 2.0],
+                interpolation: default_interpolation(app).into(),
+                warp: None,
+                selection: false,
+                target: None,
+                path: None,
+                made: None,
+                mode: Default::default(),
+                content_aware: None,
+                skew_v: 0.0,
+                layers: ids.iter().map(|id| id.0).collect(),
+            });
+            start_steps(app);
+            Ok(())
+        };
+        let out = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let slot = out.clone();
+        let started = app
+            .session
+            .start_job(
+                "edit.freeTransform",
+                json!({}),
+                tl!("Preparing Free Transform"),
+                true,
+                move |job| {
+                    job.progress(0.0, "Reading the layers");
+                    let mut under = (*doc_for_job).clone();
+                    let mut lifted = Vec::new();
+                    for &id in &ids_for_job {
+                        let Some(l) = doc_for_job.layer(id) else { continue };
+                        match (doc_for_job.selection.as_ref().filter(|_| !tc::moves_whole(l)), l.surface()) {
+                            (Some(sel), Some(surf)) => {
+                                let (part, rest) = tc::split_selected(surf, sel).map_err(|e| photocraft_engine::EngineError::Other(e.to_string()))?;
+                                if let Some(s) = under.layer_mut(id).and_then(|l| l.surface_mut()) {
+                                    *s = rest;
+                                }
+                                lifted.push((id, part));
+                            }
+                            _ => {
+                                if let Some(l) = under.layer_mut(id) {
+                                    l.visible = false;
+                                }
+                            }
+                        }
+                    }
+                    job.check()?;
+                    // Reuse the already-computed `plan` instead of rebuilding it from `doc_for_job`.
+                    let above = plan.image(max_side);
+                    let plan = std::sync::Arc::try_unwrap(plan).map_err(|_| photocraft_engine::EngineError::Other("plan has a single owner".to_string()))?;
+                    let prepared = Prepared::Several { under, lifted, plan: std::sync::Arc::new(plan), above, ids: ids_for_job.clone(), b };
+                    if let Ok(mut s) = slot.lock() {
+                        *s = Some(prepared);
+                    }
+                    Ok(())
+                },
+                |_, _| Ok(json!({})),
+            )
+            .map_err(|e| e.to_string())?;
+        match started {
+            photocraft_engine::jobs::Started::Job(job) => {
+                app.transform_preparing = Some(super::Preparing { job, out, finish: Box::new(finish), layer: (doc_id, active), made: None });
+                Ok(())
+            }
+            // Ran inline after all (a session without workers).
+            photocraft_engine::jobs::Started::Done(_) => {
+                let prepared = out.lock().ok().and_then(|mut o| o.take()).ok_or("Free Transform: nothing was prepared")?;
+                finish(app, prepared)
             }
         }
     }
-    let max_side = ctx.input(|i| i.max_texture_side).max(app.gpu.as_ref().map_or(1, |g| g.max_texture_side()));
-    let above = Above::new(ctx, format!("transform-{session}-above"), &doc, top, max_side);
-    above.hide_in(&mut under.layers);
-    // Opacity, fill, masks and styles are in the composite already.
-    let mut several = Several {
-        ctx: ctx.clone(),
-        name: format!("transform-{session}"),
-        max_side,
-        moving: Several::shown(&doc, &ids, &lifted),
-        lifted,
-        ids: ids.clone(),
-        frame: b,
-        rect: b,
-    };
-    let texture = several.render();
-    app.transform_preview = Some(TransformPreview {
-        session,
-        doc: Arc::new(under),
-        texture,
-        opacity: 1.0,
-        above: Some(above),
-        styled: None,
-        follow: Some(Follow { revision, hidden, selected: selected_now(app) }),
-        committing: None,
-        other_texels: None,
-        gesture: None,
-        warp_drag: None,
-        split_tool: None,
-        split_pointer: None,
-        split_placing: false,
-        split_quick: false,
-        steps: Steps::default(),
-        tool: app.ui.tool,
-        path: None,
-        content_aware: None,
-        several: Some(several),
-    });
-    app.ui.transform = Some(TransformSession {
-        session,
-        layer: active.0,
-        rect,
-        quad: corners(rect),
-        pivot: [(rect[0] + rect[2]) / 2.0, (rect[1] + rect[3]) / 2.0],
-        interpolation: default_interpolation(app).into(),
-        warp: None,
-        selection: false,
-        target: None,
-        path: None,
-        made: None,
-        mode: Default::default(),
-        content_aware: None,
-        skew_v: 0.0,
-        layers: ids.iter().map(|id| id.0).collect(),
-    });
-    start_steps(app);
-    Ok(())
 }
 
 /// The moving texture's texel at document point `p` as the box opened (full resolution), and
@@ -594,70 +757,187 @@ fn begin_lone(
     if b.is_empty() {
         return Err("Could not transform: nothing is selected".into());
     }
-    let whole;
-    let sel = match &doc.selection {
-        Some(s) => s,
-        None => {
-            let mut s = photocraft_raster::Surface::new(photocraft_color::PixelFormat::GRAY8);
-            s.fill_rect(b, &[1.0]);
-            whole = s;
-            &whole
-        }
-    };
-    let (lifted, rest) = tc::split_gray_selected(&surf, sel).map_err(|e| e.to_string())?.ok_or("this channel can't be transformed")?;
-    crate::type_tool::commit(app);
     let layer = app.session.active().and_then(|st| st.active_layer).map_or(0, |l| l.0);
-    let mut pd = (*doc).clone();
-    let tp = json!({ "target": target });
-    if let Ok(Some(s)) = tc::lone_target_mut(&mut pd, Some(LayerId(layer)), &tp) {
-        *s = rest;
-    }
     let rect = [b.x0 as f64, b.y0 as f64, b.x1 as f64, b.y1 as f64];
     let session = app.ui.alloc_id();
     let max_side = ctx.input(|i| i.max_texture_side).max(app.gpu.as_ref().map_or(1, |g| g.max_texture_side()));
-    let (image, uv) = crate::transform_tex::read_surface(&lifted, None, b, max_side);
-    let texture = crate::transform_tex::PreviewTextures::new(ctx, format!("transform-{session}"), image, uv);
-    app.transform_preview = Some(TransformPreview {
-        session,
-        doc: Arc::new(pd),
-        texture,
-        opacity: 0.6,
-        above: None,
-        styled: None,
-        follow: None,
-        committing: None,
-        other_texels: None,
-        gesture: None,
-        warp_drag: None,
-        split_tool: None,
-        split_pointer: None,
-        split_placing: false,
-        split_quick: false,
-        steps: Steps::default(),
-        tool: app.ui.tool,
-        path: None,
-        content_aware: None,
-        several: None,
-    });
-    app.ui.transform = Some(TransformSession {
-        session,
-        layer,
-        rect,
-        quad: corners(rect),
-        pivot: [(rect[0] + rect[2]) / 2.0, (rect[1] + rect[3]) / 2.0],
-        interpolation: default_interpolation(app).into(),
-        warp: None,
-        selection: false,
-        target: Some(target),
-        path: None,
-        made: None,
-        mode: Default::default(),
-        content_aware: None,
-        skew_v: 0.0,
-        layers: Vec::new(),
-    });
-    start_steps(app);
-    Ok(())
+    // A Quick Mask or channel has no active layer: the preparing job is still recorded for it.
+    let big = b.size().area() >= PREPARE_IN_BACKGROUND_PX && app.background_jobs;
+    let doc_id = doc.id;
+    let doc_for_check = doc.clone();
+    crate::type_tool::commit(app);
+    let finish_ctx = ctx.clone();
+    let target_for_finish = target.clone();
+    let target_for_job = target.clone();
+    let finish = move |app: &mut PhotocraftApp, prepared: Prepared| -> Result<(), String> {
+        let ctx = &finish_ctx;
+        // The document is locked while preparing; still, never open a box on another state
+        // (or in another tab). The revision is read again: the job itself may have moved it on.
+        let Some(_revision) = app.session.active().filter(|st| Arc::ptr_eq(&st.doc, &doc_for_check)).map(|st| st.revision) else {
+            return Err("Free Transform: the document changed while it was preparing".into());
+        };
+        let Prepared::Lone { pd, image, uv, layer: prepared_layer, b, session: prepared_session, .. } = prepared else {
+            return Err("Free Transform: internal prepare mismatch".into());
+        };
+        let rect = [b.x0 as f64, b.y0 as f64, b.x1 as f64, b.y1 as f64];
+        let texture = crate::transform_tex::PreviewTextures::new(ctx, format!("transform-{prepared_session}"), image, uv);
+        app.transform_preview = Some(TransformPreview {
+            session: prepared_session,
+            doc: Arc::new(pd),
+            texture,
+            opacity: 0.6,
+            above: None,
+            styled: None,
+            follow: None,
+            committing: None,
+            other_texels: None,
+            gesture: None,
+            warp_drag: None,
+            split_tool: None,
+            split_pointer: None,
+            split_placing: false,
+            split_quick: false,
+            steps: Steps::default(),
+            tool: app.ui.tool,
+            path: None,
+            content_aware: None,
+            several: None,
+        });
+        app.ui.transform = Some(TransformSession {
+            session: prepared_session,
+            layer: prepared_layer,
+            rect,
+            quad: corners(rect),
+            pivot: [(rect[0] + rect[2]) / 2.0, (rect[1] + rect[3]) / 2.0],
+            interpolation: default_interpolation(app).into(),
+            warp: None,
+            selection: false,
+            target: Some(target_for_finish),
+            path: None,
+            made: None,
+            mode: Default::default(),
+            content_aware: None,
+            skew_v: 0.0,
+            layers: Vec::new(),
+        });
+        start_steps(app);
+        Ok(())
+    };
+    if !big {
+        let whole;
+        let sel = match &doc.selection {
+            Some(s) => s,
+            None => {
+                let mut s = photocraft_raster::Surface::new(photocraft_color::PixelFormat::GRAY8);
+                s.fill_rect(b, &[1.0]);
+                whole = s;
+                &whole
+            }
+        };
+        let (lifted, rest) = tc::split_gray_selected(&surf, sel).map_err(|e| e.to_string())?.ok_or_else(|| "this channel can't be transformed".to_string())?;
+        let mut pd = (*doc).clone();
+        let tp = json!({ "target": target });
+        if let Ok(Some(s)) = tc::lone_target_mut(&mut pd, Some(LayerId(layer)), &tp) {
+            *s = rest;
+        }
+        let (image, uv) = crate::transform_tex::read_surface(&lifted, None, b, max_side);
+        let texture = crate::transform_tex::PreviewTextures::new(ctx, format!("transform-{session}"), image, uv);
+        app.transform_preview = Some(TransformPreview {
+            session,
+            doc: Arc::new(pd),
+            texture,
+            opacity: 0.6,
+            above: None,
+            styled: None,
+            follow: None,
+            committing: None,
+            other_texels: None,
+            gesture: None,
+            warp_drag: None,
+            split_tool: None,
+            split_pointer: None,
+            split_placing: false,
+            split_quick: false,
+            steps: Steps::default(),
+            tool: app.ui.tool,
+            path: None,
+            content_aware: None,
+            several: None,
+        });
+        app.ui.transform = Some(TransformSession {
+            session,
+            layer,
+            rect,
+            quad: corners(rect),
+            pivot: [(rect[0] + rect[2]) / 2.0, (rect[1] + rect[3]) / 2.0],
+            interpolation: default_interpolation(app).into(),
+            warp: None,
+            selection: false,
+            target: Some(target),
+            path: None,
+            made: None,
+            mode: Default::default(),
+            content_aware: None,
+            skew_v: 0.0,
+            layers: Vec::new(),
+        });
+        start_steps(app);
+        Ok(())
+    } else {
+        let out = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let slot = out.clone();
+        let started = app
+            .session
+            .start_job(
+                "edit.freeTransform",
+                json!({}),
+                tl!("Preparing Free Transform"),
+                true,
+                move |job| {
+                    job.progress(0.0, "Reading the channel");
+                    // A Quick Mask or channel session has no active layer: fall back to a full
+                    // selection of the frame.
+                    let whole;
+                    let sel = match &doc.selection {
+                        Some(s) => s,
+                        None => {
+                            let mut s = photocraft_raster::Surface::new(photocraft_color::PixelFormat::GRAY8);
+                            s.fill_rect(b, &[1.0]);
+                            whole = s;
+                            &whole
+                        }
+                    };
+                    let (lifted, rest) = tc::split_gray_selected(&surf, sel)
+                        .map_err(|e| photocraft_engine::EngineError::Other(e.to_string()))?
+                        .ok_or_else(|| photocraft_engine::EngineError::Other("this channel can't be transformed".into()))?;
+                    job.check()?;
+                    let mut pd = (*doc).clone();
+                    let tp = json!({ "target": target_for_job });
+                    if let Ok(Some(s)) = tc::lone_target_mut(&mut pd, Some(LayerId(layer)), &tp) {
+                        *s = rest;
+                    }
+                    let (image, uv) = crate::transform_tex::read_surface(&lifted, None, b, max_side);
+                    let prepared = Prepared::Lone { pd, image, uv, layer, b, session };
+                    if let Ok(mut s) = slot.lock() {
+                        *s = Some(prepared);
+                    }
+                    Ok(())
+                },
+                |_, _| Ok(json!({})),
+            )
+            .map_err(|e| e.to_string())?;
+        match started {
+            photocraft_engine::jobs::Started::Job(job) => {
+                app.transform_preparing = Some(super::Preparing { job, out, finish: Box::new(finish), layer: (doc_id, LayerId(layer)), made: None });
+                Ok(())
+            }
+            // Ran inline after all (a session without workers).
+            photocraft_engine::jobs::Started::Done(_) => {
+                let prepared = out.lock().ok().and_then(|mut o| o.take()).ok_or("Free Transform: nothing was prepared")?;
+                finish(app, prepared)
+            }
+        }
+    }
 }
 
 /// Edit › Free Transform Path: the box frames the path's anchors and handles and draws the

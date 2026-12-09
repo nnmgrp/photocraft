@@ -5787,6 +5787,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "photocraft-ml"
+version = "0.23.1"
+dependencies = [
+ "base64 0.22.1",
+ "craft-image-codecs",
+ "log",
+ "photocraft-algo",
+ "photocraft-geom",
+ "photocraft-raster",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "ureq",
+]
+
+[[package]]
 name = "photocraft-ops"
 version = "0.23.1"
 dependencies = [

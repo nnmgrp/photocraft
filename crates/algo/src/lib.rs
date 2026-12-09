@@ -33,6 +33,7 @@ pub mod convolution;
 pub mod coverage;
 mod cutout;
 mod denoise;
+pub mod detail;
 pub mod dff;
 pub mod direct;
 mod distort;

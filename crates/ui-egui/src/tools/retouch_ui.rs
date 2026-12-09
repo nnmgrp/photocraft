@@ -926,32 +926,48 @@ fn clone_sample_dropdown(ui: &mut egui::Ui, stored: &mut String, indexed: bool) 
     }
 }
 
-/// The Remove tool's bridge presets, fetched once from `ai.bridges.list`; the web build has no
-/// bridges and shows the local choices only.
+/// The Remove tool's bridge presets from `ai.bridges.list`, an instant cache-only read. The
+/// listing's revision changes when a background refresh (the Refresh button, or a configured
+/// bridge that changed) finishes; while one runs, poll every frame and rebuild the menu when the
+/// answers arrive. The web build has no bridges and shows the local choices only.
 fn load_ai_presets(app: &mut PhotocraftApp) {
-    if app.ui.tool_options.ai_presets_loaded {
-        return;
+    #[cfg(target_arch = "wasm32")]
+    {
+        app.ui.tool_options.ai_presets_loaded = true;
     }
-    app.ui.tool_options.ai_presets_loaded = true;
     #[cfg(not(target_arch = "wasm32"))]
     {
         let Ok(value) = app.run("ai.bridges.list", json!({})) else { return };
-        let mut presets = Vec::new();
-        if let Some(bridges) = value.get("bridges").and_then(Value::as_array) {
-            for bridge in bridges.iter().filter(|b| b.get("enabled").and_then(Value::as_bool) == Some(true)) {
-                let id = bridge.get("id").and_then(Value::as_str).unwrap_or_default();
-                let name = bridge.get("name").and_then(Value::as_str).unwrap_or(id);
-                if let Some(list) = bridge.get("presets").and_then(Value::as_array) {
-                    for preset in list {
-                        let pid = preset.get("id").and_then(Value::as_str).unwrap_or_default();
-                        let label = preset.get("label").and_then(Value::as_str).unwrap_or(pid);
-                        presets.push((format!("bridge:{id}:{pid}"), format!("{name} · {label}")));
-                    }
+        let revision = value.get("revision").and_then(Value::as_u64).unwrap_or(0);
+        let refreshing = value.get("refreshing").and_then(Value::as_bool).unwrap_or(false);
+        let o = &mut app.ui.tool_options;
+        o.ai_presets_refreshing = refreshing;
+        if !o.ai_presets_loaded || o.ai_presets_revision != revision {
+            o.ai_presets = bridge_presets(&value);
+            o.ai_presets_loaded = true;
+            o.ai_presets_revision = revision;
+        }
+    }
+}
+
+/// The flat `bridge:<id>:<preset>` choices of an `ai.bridges.list` reply, enabled bridges only.
+#[cfg(not(target_arch = "wasm32"))]
+fn bridge_presets(value: &Value) -> Vec<(String, String)> {
+    let mut presets = Vec::new();
+    if let Some(bridges) = value.get("bridges").and_then(Value::as_array) {
+        for bridge in bridges.iter().filter(|b| b.get("enabled").and_then(Value::as_bool) == Some(true)) {
+            let id = bridge.get("id").and_then(Value::as_str).unwrap_or_default();
+            let name = bridge.get("name").and_then(Value::as_str).unwrap_or(id);
+            if let Some(list) = bridge.get("presets").and_then(Value::as_array) {
+                for preset in list {
+                    let pid = preset.get("id").and_then(Value::as_str).unwrap_or_default();
+                    let label = preset.get("label").and_then(Value::as_str).unwrap_or(pid);
+                    presets.push((format!("bridge:{id}:{pid}"), format!("{name} · {label}")));
                 }
             }
         }
-        app.ui.tool_options.ai_presets = presets;
     }
+    presets
 }
 
 /// Options bar for the retouching and smart-selection tools. Returns false for other tools.
@@ -1296,17 +1312,10 @@ pub fn options_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui, tool: Tool) -> bo
 #[cfg(not(target_arch = "wasm32"))]
 fn open_bridge_configure(app: &mut PhotocraftApp, ui: &egui::Ui, model: &str) -> bool {
     let Some((id, _)) = model.strip_prefix("bridge:").and_then(|rest| rest.split_once(':')) else { return false };
-    let Ok(value) = app.run("ai.bridges.list", json!({})) else { return false };
-    let Some(url) = value
-        .get("bridges")
-        .and_then(Value::as_array)
-        .and_then(|bridges| bridges.iter().find(|b| b.get("id").and_then(Value::as_str) == Some(id)))
-        .and_then(|b| b.get("configureUrl"))
-        .and_then(Value::as_str)
-    else {
-        return false;
-    };
-    crate::links::open(app, ui.ctx(), url);
+    // The cached listing only: a bridge that has not answered (or offers no safe page) falls
+    // back to Preferences, and an unsafe URL never reaches the shell.
+    let Some(url) = crate::links::cached_configure_url(app, id) else { return false };
+    crate::links::open_checked(app, ui.ctx(), &url);
     true
 }
 

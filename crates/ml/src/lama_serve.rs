@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Mutex, OnceLock, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use photocraft_codecs::{ChannelLayout, Format, Image, SampleType};
 use photocraft_raster::Interrupt;
@@ -30,6 +30,8 @@ pub const MODEL: &str = "big-lama.onnx";
 /// How long one request may take before the helper counts as hung; the first request also waits
 /// for the model load.
 const REPLY_TIMEOUT: Duration = Duration::from_secs(120);
+/// How often a waiting request checks the caller's cancellation flag.
+const REPLY_POLL: Duration = Duration::from_millis(100);
 /// A reply line longer than this is not a reply (a helper dumping a log to stdout).
 const MAX_REPLY_BYTES: usize = 4 << 20;
 /// Images read back from the helper: a 1024-square RGBA PNG stays far below this.
@@ -44,6 +46,10 @@ enum ResidentError {
     /// The resident helper is alive and answered with `{"ok": false, "error": "..."}`: keep the
     /// loaded worker and report the error directly without re-running from scratch.
     Failed(String),
+    /// The caller cancelled while the helper was working: the worker is killed and dropped, so a
+    /// late answer cannot be mistaken for the next request's, and the caller gets
+    /// [`MlError::Cancelled`] instead of a one-shot rerun.
+    Cancelled,
 }
 
 #[derive(Debug, PartialEq)]
@@ -111,18 +117,32 @@ impl Worker {
         self.exe == exe && self.model == model
     }
 
-    fn request(&mut self, line: &str) -> Result<Reply, ResidentError> {
+    fn request(&mut self, line: &str, ctl: &Interrupt) -> Result<Reply, ResidentError> {
         writeln!(self.stdin, "{line}")
             .and_then(|_| self.stdin.flush())
             .map_err(|e| ResidentError::Unavailable(format!("the LaMa helper stopped reading: {e}")))?;
-        let reply = match self.replies.recv_timeout(REPLY_TIMEOUT) {
-            Ok(reply) => reply,
-            Err(RecvTimeoutError::Timeout) => {
-                return Err(ResidentError::Unavailable(format!("the LaMa helper did not answer within {} s", REPLY_TIMEOUT.as_secs())));
-            }
+        parse_reply(&wait_reply(&self.replies, ctl)?)
+    }
+}
+
+/// Wait for a reply line, checking `ctl` every [`REPLY_POLL`] and giving up after
+/// [`REPLY_TIMEOUT`]. The reader thread is independent, so a cancellation does not block on a
+/// helper that never answers; the caller drops the worker it was reading from.
+fn wait_reply(replies: &Receiver<String>, ctl: &Interrupt) -> Result<String, ResidentError> {
+    let deadline = Instant::now() + REPLY_TIMEOUT;
+    loop {
+        if ctl.cancelled() {
+            return Err(ResidentError::Cancelled);
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(ResidentError::Unavailable(format!("the LaMa helper did not answer within {} s", REPLY_TIMEOUT.as_secs())));
+        }
+        match replies.recv_timeout(left.min(REPLY_POLL)) {
+            Ok(reply) => return Ok(reply),
+            Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return Err(ResidentError::Unavailable("the LaMa helper exited".into())),
-        };
-        parse_reply(&reply)
+        }
     }
 }
 
@@ -193,8 +213,12 @@ fn one_line(text: &str) -> String {
 ///
 /// If an already-running worker died between strokes, it is replaced once with a fresh resident
 /// worker before giving up. A structured [`ResidentError::Failed`] reply keeps the resident worker
-/// alive in its slot.
-fn resident_apply(exe: &Path, model: &Path, line: &str) -> Result<Reply, ResidentError> {
+/// alive in its slot; a cancellation drops it, so a helper still working on the abandoned request
+/// cannot answer the next one.
+fn resident_apply(exe: &Path, model: &Path, line: &str, ctl: &Interrupt) -> Result<Reply, ResidentError> {
+    if ctl.cancelled() {
+        return Err(ResidentError::Cancelled);
+    }
     let mut guard = slot().lock().unwrap_or_else(PoisonError::into_inner);
     if guard.as_ref().is_some_and(|worker| !worker.matches(exe, model)) {
         *guard = None;
@@ -203,18 +227,22 @@ fn resident_apply(exe: &Path, model: &Path, line: &str) -> Result<Reply, Residen
     if guard.is_none() {
         *guard = Some(Worker::start(exe, model)?);
     }
-    let first = guard.as_mut().ok_or_else(|| ResidentError::Unavailable("the resident LaMa helper is gone".into()))?.request(line);
+    let first = guard.as_mut().ok_or_else(|| ResidentError::Unavailable("the resident LaMa helper is gone".into()))?.request(line, ctl);
     match first {
         Ok(reply) => Ok(reply),
+        Err(ResidentError::Cancelled) => {
+            *guard = None;
+            Err(ResidentError::Cancelled)
+        }
         Err(ResidentError::Failed(msg)) => Err(ResidentError::Failed(msg)),
         Err(ResidentError::Unavailable(reason)) => {
             *guard = None;
-            if !reused {
-                return Err(ResidentError::Unavailable(reason));
+            if !reused || ctl.cancelled() {
+                return if ctl.cancelled() { Err(ResidentError::Cancelled) } else { Err(ResidentError::Unavailable(reason)) };
             }
             *guard = Some(Worker::start(exe, model)?);
-            let retry = guard.as_mut().ok_or_else(|| ResidentError::Unavailable("the resident LaMa helper is gone".into()))?.request(line);
-            if matches!(retry, Err(ResidentError::Unavailable(_))) {
+            let retry = guard.as_mut().ok_or_else(|| ResidentError::Unavailable("the resident LaMa helper is gone".into()))?.request(line, ctl);
+            if matches!(retry, Err(ResidentError::Unavailable(_) | ResidentError::Cancelled)) {
                 *guard = None;
             }
             retry
@@ -298,8 +326,8 @@ impl LamaServeClient {
     /// Load the model in a resident helper (best effort: an older helper is ignored here and
     /// falls back on the first inference).
     pub fn warmup(&self) -> Result<(), MlError> {
-        match resident_apply(&self.exe, &self.model, &warmup_line()) {
-            Ok(_) | Err(ResidentError::Unavailable(_)) => Ok(()),
+        match resident_apply(&self.exe, &self.model, &warmup_line(), &Interrupt::NONE) {
+            Ok(_) | Err(ResidentError::Unavailable(_) | ResidentError::Cancelled) => Ok(()),
             Err(ResidentError::Failed(message)) => Err(MlError::Inference(format!("LaMa warmup failed: {message}"))),
         }
     }
@@ -326,8 +354,9 @@ impl LamaServeClient {
         std::fs::write(&mask_path, mask_png).map_err(|e| MlError::Inference(e.to_string()))?;
         let line = inference_line(&image_path, &mask_path, &output_path, side);
         ctl.check()?;
-        match resident_apply(&self.exe, &self.model, &line) {
+        match resident_apply(&self.exe, &self.model, &line, ctl) {
             Ok(reply) => log::debug!("LaMa filled {side}² in {:?} ms on {:?}", reply.infer_ms, reply.provider),
+            Err(ResidentError::Cancelled) => return Err(MlError::Cancelled),
             Err(ResidentError::Failed(message)) => return Err(MlError::Inference(format!("LaMa inpainting failed: {message}"))),
             Err(ResidentError::Unavailable(reason)) => {
                 log::debug!("resident LaMa unavailable ({reason}); running the helper once");
@@ -412,8 +441,27 @@ mod tests {
 
     #[test]
     fn a_missing_helper_cannot_start() {
-        let error = resident_apply(Path::new("no-such-lama-helper"), Path::new("m.onnx"), "{}").unwrap_err();
+        let error = resident_apply(Path::new("no-such-lama-helper"), Path::new("m.onnx"), "{}", &Interrupt::NONE).unwrap_err();
         assert!(matches!(error, ResidentError::Unavailable(ref msg) if msg.contains("could not start")), "{error:?}");
+    }
+
+    /// A cancelled request does not wait out the 120 s helper timeout, does not fall back to a
+    /// one-shot run (which would ignore the cancel), and does not start a helper at all.
+    #[test]
+    fn a_cancelled_request_gives_up_immediately_and_spawns_nothing() {
+        let (_send, replies) = mpsc::channel::<String>();
+        let ctl = Interrupt::cancel_only(&|| true);
+        assert_eq!(wait_reply(&replies, &ctl), Err(ResidentError::Cancelled));
+        let error = resident_apply(Path::new("no-such-lama-helper"), Path::new("m.onnx"), "{}", &ctl).unwrap_err();
+        assert_eq!(error, ResidentError::Cancelled);
+    }
+
+    #[test]
+    fn a_reply_that_arrives_before_the_cancel_is_returned() {
+        let (send, replies) = mpsc::channel();
+        send.send("{\"ok\":true}\n".into()).unwrap();
+        let ctl = Interrupt::cancel_only(&|| false);
+        assert_eq!(wait_reply(&replies, &ctl).as_deref(), Ok("{\"ok\":true}\n"));
     }
 
     #[test]

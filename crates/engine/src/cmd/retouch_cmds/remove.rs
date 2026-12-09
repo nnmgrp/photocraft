@@ -74,16 +74,25 @@ struct AiSettings {
 impl AiSettings {
     fn from_session(s: &Session) -> Self {
         let prefs = &s.prefs().plug_ins;
-        Self {
-            lama_binary: prefs.ai_lama_binary.clone(),
-            lama_model: prefs.ai_lama_model.clone(),
-            bridges: prefs
-                .ai_bridges
-                .iter()
-                .map(|b| photocraft_ml::backend::BridgeConfig { id: b.id.clone(), name: b.name.clone(), url: b.url.clone(), enabled: b.enabled })
-                .collect(),
-        }
+        Self { lama_binary: prefs.ai_lama_binary.clone(), lama_model: prefs.ai_lama_model.clone(), bridges: bridges_from_session(s) }
     }
+}
+
+/// Every configured bridge (manifests and preferences merged), so `auto` and a named preset see
+/// the same list the Preferences dialog shows.
+#[cfg(not(target_arch = "wasm32"))]
+fn bridges_from_session(s: &Session) -> Vec<photocraft_ml::backend::BridgeConfig> {
+    crate::ai_bridge_cmds::effective_bridges(s)
+}
+
+#[cfg(target_arch = "wasm32")]
+fn bridges_from_session(s: &Session) -> Vec<photocraft_ml::backend::BridgeConfig> {
+    let prefs = &s.prefs().plug_ins;
+    prefs
+        .ai_bridges
+        .iter()
+        .map(|b| photocraft_ml::backend::BridgeConfig { id: b.id.clone(), name: b.name.clone(), url: b.url.clone(), enabled: b.enabled })
+        .collect()
 }
 
 /// A backend that can run one model-sized crop.
@@ -131,6 +140,24 @@ impl ActiveBackend {
     }
 }
 
+/// The first enabled bridge that offers a preset, connecting in preference order. With
+/// `want_prompt`, only a preset that accepts a prompt is usable.
+#[cfg(not(target_arch = "wasm32"))]
+fn first_bridge_preset(ai: &AiSettings, want_prompt: bool) -> Option<ActiveBackend> {
+    for config in ai.bridges.iter().filter(|b| b.enabled && !b.url.trim().is_empty()) {
+        match HttpBridge::connect(config.clone()) {
+            Ok(client) => {
+                let preset = client.capabilities().presets.iter().find(|p| !want_prompt || p.accepts_prompt).map(|p| p.id.clone());
+                if let Some(preset) = preset {
+                    return Some(ActiveBackend::Bridge { client: Box::new(client), preset });
+                }
+            }
+            Err(error) => log::debug!("AI bridge `{}` is unavailable: {error}", config.id),
+        }
+    }
+    None
+}
+
 /// The backend the plan names. `Ok(None)` is an `auto` fill with nothing configured.
 #[cfg(not(target_arch = "wasm32"))]
 fn active_backend(plan: &Plan, ai: &AiSettings) -> std::result::Result<Option<ActiveBackend>, MlError> {
@@ -148,21 +175,18 @@ fn active_backend(plan: &Plan, ai: &AiSettings) -> std::result::Result<Option<Ac
             Ok(Some(ActiveBackend::Bridge { client: Box::new(client), preset: preset.clone() }))
         }
         Model::Auto => {
+            // A prompt needs a bridge whose preset accepts one; without a prompt LaMa is the
+            // cheapest local choice. The fallbacks keep a prompt usable on a helper that ignores
+            // it (LaMa) or on any bridge, and keep an unprompted fill working on any bridge.
+            if plan.prompt.is_some()
+                && let Some(backend) = first_bridge_preset(ai, true)
+            {
+                return Ok(Some(backend));
+            }
             if let Ok(client) = LamaServeClient::resolve(&ai.lama_binary, &ai.lama_model) {
                 return Ok(Some(ActiveBackend::Lama(client)));
             }
-            for config in ai.bridges.iter().filter(|b| b.enabled) {
-                match HttpBridge::connect(config.clone()) {
-                    Ok(client) => {
-                        let preset = client.capabilities().presets.first().map(|p| p.id.clone());
-                        if let Some(preset) = preset {
-                            return Ok(Some(ActiveBackend::Bridge { client: Box::new(client), preset }));
-                        }
-                    }
-                    Err(error) => log::debug!("AI bridge `{}` is unavailable: {error}", config.id),
-                }
-            }
-            Ok(None)
+            Ok(first_bridge_preset(ai, false))
         }
     }
 }
@@ -360,11 +384,25 @@ struct AiFill<'a> {
     fmt: &'a PixelFormat,
     hole: &'a [bool],
     ai: &'a AiSettings,
+    /// Read from the visible composite: Sample All Layers, or a new layer above a target without
+    /// pixels of its own.
+    composite: bool,
+}
+
+/// Pixels the AI fill reads at `r`: the target's own, or the visible composite when sampling all
+/// layers (or filling a new layer above a target without pixels). The fill reads beyond its
+/// window for the seam and the detail pass; those reads must come from the same source, never
+/// from an empty target's transparent pixels.
+fn fill_source(composite: bool, doc: &Document, surface: Option<&Surface>, r: Rect, fmt: PixelFormat) -> Vec<f32> {
+    match surface {
+        Some(surface) if !composite => Region::read(surface, r).data,
+        _ => composite_region(doc, None, SampleLayers::All, r, fmt).data,
+    }
 }
 
 /// The AI fill over the planned window, through the resident LaMa helper or an HTTP bridge.
 fn run_ai(fill: &AiFill<'_>, ctl: &photocraft_raster::Interrupt) -> std::result::Result<Vec<f32>, MlError> {
-    let AiFill { doc, plan, p, img, fmt, hole, ai } = fill;
+    let AiFill { doc, plan, p, img, fmt, hole, ai, composite } = fill;
     let colours = match fmt.mode {
         photocraft_color::ColorMode::Rgb => Colours::Rgb,
         photocraft_color::ColorMode::Grayscale => Colours::Gray,
@@ -385,8 +423,12 @@ fn run_ai(fill: &AiFill<'_>, ctl: &photocraft_raster::Interrupt) -> std::result:
         linear: fmt.sample == SampleType::F32,
         transparent_unknown: false,
     };
-    let surface = crate::channel_cmds::read_target_surface(doc, plan.id, p).map_err(|e| MlError::BadInput(e.to_string()))?;
-    let mut read = |r: Rect| Region::read(surface, r).data;
+    // The fill may read beyond its window (the seam's patch search). Sample All Layers must read
+    // the composite there too, and a target without pixels (a new layer above an adjustment or
+    // text layer) has only the composite to give.
+    let surface =
+        if *composite { None } else { Some(crate::channel_cmds::read_target_surface(doc, plan.id, p).map_err(|e| MlError::BadInput(e.to_string()))?) };
+    let mut read = |r: Rect| fill_source(*composite, doc, surface, r, **fmt);
     let mut model = |rgb: &[f32], mask: &[f32], _hint: Option<&[f32]>| -> std::result::Result<Vec<f32>, MlError> {
         backend.run(side, rgb, mask, plan.prompt.as_deref(), ctl)
     };
@@ -406,19 +448,25 @@ fn run_remove(doc: &mut Document, plan: &Plan, p: &Value, ctx: &crate::jobs::Job
     }
     ctx.check()?;
     let win = plan.window;
-    let (img, fmt) = {
+    // A pixel target has its own format; a non-pixel one (generativeFill's new layer above an
+    // adjustment or text layer) fills in the document's format from the composite.
+    let target = plan.id.and_then(|id| doc.layer(id)).and_then(Layer::surface);
+    let composite = plan.all_layers || (plan.new_layer && target.is_none());
+    let fmt = target.map_or_else(|| doc.pixel_format(), |surf| surf.format());
+    let img = if composite {
+        composite_region(doc, None, SampleLayers::All, win, fmt)
+    } else {
         let (surf, _) = crate::channel_cmds::target_surface(doc, plan.id, p)?;
-        let fmt = surf.format();
-        let img = if plan.all_layers { composite_region(doc, None, SampleLayers::All, win, fmt) } else { Region::read(surf, win) };
-        (img, fmt)
+        Region::read(surf, win)
     };
     // A no-op without the fill or a history step, as the other retouch tools on an empty layer.
-    if !plan.all_layers && alpha_index(&fmt).is_some_and(|a| img.data.chunks_exact(img.ch).all(|px| px.get(a).is_none_or(|v| *v <= 0.0))) {
+    // The composite is never transparent, so the check only applies to a layer's own pixels.
+    if !composite && alpha_index(&fmt).is_some_and(|a| img.data.chunks_exact(img.ch).all(|px| px.get(a).is_none_or(|v| *v <= 0.0))) {
         return Ok(None);
     }
     let (w, h) = (win.width() as usize, win.height() as usize);
     let patch_fill = |ctl: &photocraft_raster::Interrupt| photocraft_algo::remove::remove_with(w, h, img.ch, &img.data, &hole, SEED, ctl);
-    let fill = AiFill { doc, plan, p, img: &img, fmt: &fmt, hole: &hole, ai };
+    let fill = AiFill { doc, plan, p, img: &img, fmt: &fmt, hole: &hole, ai, composite };
     let mut data = match &plan.model {
         Model::Patch => ctx.stage(0.0, 1.0, label, patch_fill).map_err(|_| EngineError::Cancelled)?,
         Model::Auto => match ctx.stage(0.0, 1.0, label, |ctl| run_ai(&fill, ctl)) {
@@ -430,6 +478,7 @@ fn run_remove(doc: &mut Document, plan: &Plan, p: &Value, ctx: &crate::jobs::Job
                 | MlError::Unsupported
                 | MlError::Unsuitable(_)
                 | MlError::Transport(_)
+                | MlError::Timeout(_)
                 | MlError::Load(_)),
             ) => {
                 log::info!("AI Remove is unavailable ({error}); falling back to the patch fill");

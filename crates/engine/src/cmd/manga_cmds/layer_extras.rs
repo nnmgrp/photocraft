@@ -82,15 +82,14 @@ fn new_grain_adjustment(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// Is an AI model configured well enough to start? `auto` accepts the resident LaMa helper or
-/// any enabled bridge; explicit models must exist, so a typo is a validation error.
+/// any enabled bridge (the manifests beside the app count too); explicit models must exist, so a
+/// typo is a validation error.
 #[cfg(not(target_arch = "wasm32"))]
 fn ai_model_ready(s: &Session, model: &str) -> Result<()> {
     let prefs = &s.prefs().plug_ins;
     match model {
         "auto" => {
-            if LamaServeClient::resolve(&prefs.ai_lama_binary, &prefs.ai_lama_model).is_ok()
-                || prefs.ai_bridges.iter().any(|b| b.enabled && !b.url.trim().is_empty())
-            {
+            if LamaServeClient::resolve(&prefs.ai_lama_binary, &prefs.ai_lama_model).is_ok() || !crate::ai_bridge_cmds::enabled_bridges(s).is_empty() {
                 Ok(())
             } else {
                 Err(EngineError::Other(
@@ -105,7 +104,8 @@ fn ai_model_ready(s: &Session, model: &str) -> Result<()> {
             let Some((id, preset)) = other.strip_prefix("bridge:").and_then(|rest| rest.split_once(':')) else {
                 return Err(EngineError::Other(format!("`{other}` is not a bridge preset (use bridge:<id>:<preset>)")));
             };
-            if preset.is_empty() || !prefs.ai_bridges.iter().any(|b| b.id == id && b.enabled) {
+            let configured = crate::ai_bridge_cmds::effective_bridges(s).into_iter().any(|b| b.id == id && b.enabled && !b.url.trim().is_empty());
+            if preset.is_empty() || !configured {
                 return Err(EngineError::Other(format!("no enabled bridge `{id}` in Preferences › Plug-ins › AI Bridges & LaMa")));
             }
             Ok(())
@@ -132,6 +132,12 @@ fn generative_fill(s: &mut Session, p: &Value) -> Result<Value> {
         None | Some(Value::Null) => "auto",
         Some(Value::String(m)) => m.as_str(),
         Some(_) => return Err(bad(CMD, "`model` must be a string")),
+    };
+    // Photoshop's Patch Match fill is called `patchMatch` here; `patch` is accepted as the
+    // shorter alias the retouch commands use for the same fill.
+    let model = match model {
+        "patch" => "patchMatch",
+        other => other,
     };
     let is_ai = model == "auto" || model == "lama" || model.starts_with("bridge:");
     if !is_ai && !matches!(model, "patchMatch" | "contentAware") {
@@ -163,6 +169,11 @@ fn generative_fill(s: &mut Session, p: &Value) -> Result<Value> {
             fill["restoreDetail"] = json!(true);
         }
         let result = crate::retouch_cmds::selection_fill(s, &fill)?;
+        // A background job reports its id; the dispatch that started it keeps the job and the
+        // layer arrives in its applied result. Reading a `layer` here would cancel the job.
+        if let Some(job) = result.get("job").filter(|v| !v.is_null()) {
+            return Ok(json!({ "job": job, "model": model, "bounds": [hole_bounds.x0, hole_bounds.y0, hole_bounds.width(), hole_bounds.height()] }));
+        }
         let layer = result.get("layer").filter(|v| !v.is_null()).cloned().ok_or_else(|| bad(CMD, "the selection covers nothing that can change"))?;
         return Ok(json!({ "layer": layer, "model": model, "bounds": [hole_bounds.x0, hole_bounds.y0, hole_bounds.width(), hole_bounds.height()] }));
     }
@@ -269,7 +280,7 @@ pub fn specs() -> Vec<CommandSpec> {
             label: "Generative Fill…",
             menu: &["Edit"],
             shortcut: None,
-            params: r##"{"prompt":str?,"model":"auto|patchMatch|contentAware|diffusion|lama|nanoBanana"="auto","seed":u32?} -> {layer,model,bounds}"##,
+            params: r##"{"prompt":str?,"model":"auto|patch|patchMatch|contentAware|diffusion|lama|nanoBanana"="auto","seed":u32?} -> {layer,model,bounds}"##,
             enabled: has_selection,
             run: generative_fill,
             journal: true,
@@ -352,5 +363,27 @@ mod tests {
         assert!(err.contains("no enabled bridge"), "{err}");
         let res = s.execute("edit.generativeFill", json!({"model": "patchMatch"})).unwrap();
         assert_eq!(res["model"], "patchMatch");
+        // `patch` is the retouch commands' name for the same Patch Match fill.
+        let res = s.execute("edit.generativeFill", json!({"model": "patch"})).unwrap();
+        assert_eq!(res["model"], "patchMatch");
+    }
+
+    /// A background `Session::start` runs the fill as a job. Its result is `{"job": id}`, not a
+    /// `layer`: reading the layer would cancel the job and fail a fill that was working.
+    #[test]
+    fn generative_fill_passes_a_background_job_through_instead_of_cancelling_it() {
+        use crate::jobs::Started;
+
+        let mut s = session(32);
+        s.edit_prefs(|p| {
+            p.plug_ins.ai_bridges =
+                vec![crate::prefs::AiBridgePref { id: "local".into(), name: "Local".into(), url: "http://127.0.0.1:1".into(), enabled: true }];
+        });
+        s.execute("select.rect", json!({"x": 4, "y": 4, "width": 12, "height": 12})).unwrap();
+        let started = s.start("edit.generativeFill", json!({"prompt": "a cat", "model": "auto"})).unwrap();
+        let Started::Job(job) = started else { panic!("the AI fill must run as a background job, got {started:?}") };
+        // The bridge is unreachable, so Auto falls back to the patch fill rather than failing.
+        let result = s.wait_job(job).unwrap();
+        assert!(result.get("layer").is_some(), "the fill lands on a new layer: {result}");
     }
 }

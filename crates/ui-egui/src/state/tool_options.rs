@@ -27,11 +27,17 @@ pub struct ToolOptions {
     /// Remove tool › Screentone & Edge Tone: keep the fill's grain and halftone in phase.
     #[serde(default = "yes")]
     pub remove_restore_detail: bool,
-    /// Cached presets for the Model dropdown, loaded from `ai.bridges.list` once.
+    /// Cached presets for the Model dropdown, loaded from `ai.bridges.list`.
     #[serde(skip)]
     pub ai_presets: Vec<(String, String)>,
     #[serde(skip)]
     pub ai_presets_loaded: bool,
+    /// Revision of the cached listing `ai_presets` came from; a background refresh bumps it.
+    #[serde(skip)]
+    pub ai_presets_revision: u64,
+    /// The bridge cache is refreshing: keep polling its (instant) listing until it ends.
+    #[serde(skip)]
+    pub ai_presets_refreshing: bool,
     pub feather: f32,
     /// linear | radial | angle | reflected | diamond
     pub gradient_style: String,
@@ -613,6 +619,8 @@ impl Default for ToolOptions {
             remove_restore_detail: true,
             ai_presets: Vec::new(),
             ai_presets_loaded: false,
+            ai_presets_revision: 0,
+            ai_presets_refreshing: false,
             feather: 0.0,
             gradient_style: "linear".into(),
             gradient_reverse: false,

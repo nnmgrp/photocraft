@@ -382,25 +382,34 @@ fn ai_bridges_section(app: &mut PhotocraftApp, ui: &mut egui::Ui, bridges: &mut 
     if let Some(list) = bridges.as_array_mut() {
         for (i, bridge) in list.iter_mut().enumerate() {
             let Some(map) = bridge.as_object_mut() else { continue };
-            ui.horizontal(|ui| {
-                let mut name = map.get("name").and_then(Value::as_str).unwrap_or("").to_string();
-                if crate::widgets::text_field(ui, ui.make_persistent_id(("ai-bridge-name", i)), &mut name, tl!("Name"), 120.0, false).changed() {
-                    map.insert("name".into(), json!(name));
-                }
-                let mut url = map.get("url").and_then(Value::as_str).unwrap_or("").to_string();
-                if crate::widgets::text_field(ui, ui.make_persistent_id(("ai-bridge-url", i)), &mut url, "http://127.0.0.1:7860", 220.0, true).changed() {
-                    map.insert("url".into(), json!(url));
-                }
-                let mut enabled = map.get("enabled").and_then(Value::as_bool).unwrap_or(true);
-                if crate::widgets::checkbox(ui, &mut enabled, tl!("Enabled")).changed() {
-                    map.insert("enabled".into(), json!(enabled));
-                }
-                if crate::widgets::secondary_button(ui, "⚙", 22.0).on_hover_text(tl!("Open the bridge's settings")).clicked() && !url.is_empty() {
-                    crate::links::open(app, ui.ctx(), &url);
-                }
-                if crate::widgets::secondary_button(ui, "−", 22.0).on_hover_text(tl!("Remove this bridge")).clicked() {
-                    remove = Some(i);
-                }
+            let id = map.get("id").and_then(Value::as_str).unwrap_or_default().to_string();
+            // Widget identities follow the bridge, so adding or removing a row above does not
+            // move the focus or the edit state of the rows below.
+            let scope = if id.is_empty() { format!("#{i}") } else { id.clone() };
+            ui.push_id(scope, |ui| {
+                ui.horizontal(|ui| {
+                    let mut name = map.get("name").and_then(Value::as_str).unwrap_or("").to_string();
+                    if crate::widgets::text_field(ui, ui.make_persistent_id("ai-bridge-name"), &mut name, tl!("Name"), 120.0, false).changed() {
+                        map.insert("name".into(), json!(name));
+                    }
+                    let mut url = map.get("url").and_then(Value::as_str).unwrap_or("").to_string();
+                    if crate::widgets::text_field(ui, ui.make_persistent_id("ai-bridge-url"), &mut url, "http://127.0.0.1:7860", 220.0, true).changed() {
+                        map.insert("url".into(), json!(url));
+                    }
+                    let mut enabled = map.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+                    if crate::widgets::checkbox(ui, &mut enabled, tl!("Enabled")).changed() {
+                        map.insert("enabled".into(), json!(enabled));
+                    }
+                    if crate::widgets::secondary_button(ui, "⚙", 22.0).on_hover_text(tl!("Open the bridge's settings")).clicked() {
+                        // The capabilities cache's configure page when the bridge answered;
+                        // otherwise the URL as entered. Either way a plain http(s) page only.
+                        let target = crate::links::cached_configure_url(app, &id).unwrap_or_else(|| url.clone());
+                        crate::links::open_checked(app, ui.ctx(), &target);
+                    }
+                    if crate::widgets::secondary_button(ui, "−", 22.0).on_hover_text(tl!("Remove this bridge")).clicked() {
+                        remove = Some(i);
+                    }
+                });
             });
         }
     }
@@ -413,12 +422,25 @@ fn ai_bridges_section(app: &mut PhotocraftApp, ui: &mut egui::Ui, bridges: &mut 
         if crate::widgets::secondary_button(ui, tl!("+ Add Bridge"), 110.0).clicked()
             && let Some(list) = bridges.as_array_mut()
         {
-            let id = format!("bridge{}", list.len() + 1);
+            // The first free `bridgeN`, not the row count: removing bridge 2 then adding must not
+            // take a name another bridge already uses.
+            let mut n = list.len() + 1;
+            let mut id = format!("bridge{n}");
+            while list.iter().any(|b| b.get("id").and_then(Value::as_str) == Some(id.as_str())) {
+                n += 1;
+                id = format!("bridge{n}");
+            }
             list.push(json!({ "id": id, "name": tl!("New bridge"), "url": "", "enabled": true }));
         }
         if crate::widgets::secondary_button(ui, tl!("Refresh"), 90.0).on_hover_text(tl!("Ask every bridge for its presets")).clicked() {
-            match app.run("ai.bridges.refresh", json!({})) {
-                Ok(value) => app.ui.status = format!("{} bridges refreshed", value.get("bridges").and_then(Value::as_array).map_or(0, Vec::len)),
+            // The draft list, not the saved one: Refresh asks about the rows the dialog shows.
+            match app.run("ai.bridges.refresh", json!({"bridges": bridges.clone()})) {
+                Ok(value) => {
+                    let count = value.get("bridges").and_then(Value::as_array).map_or(0, Vec::len);
+                    let refreshing = value.get("refreshing").and_then(Value::as_bool).unwrap_or(false);
+                    app.ui.status = if refreshing { format!("Refreshing {count} bridges…") } else { format!("{count} bridges refreshed") };
+                    invalidate_ai_presets(app);
+                }
                 Err(e) => {
                     app.ui.status = e;
                     app.ui.status_error = true;
@@ -429,6 +451,13 @@ fn ai_bridges_section(app: &mut PhotocraftApp, ui: &mut egui::Ui, bridges: &mut 
             let _ = app.run("ai.bridges.unload", json!({}));
         }
     });
+}
+
+/// Re-read the bridge presets next time the Remove tool or the Canvas Capsule draws: the listing
+/// changed (Refresh, OK or Apply).
+pub(super) fn invalidate_ai_presets(app: &mut PhotocraftApp) {
+    app.ui.tool_options.ai_presets_loaded = false;
+    app.manga.ui.canvas_capsule.ai_presets_loaded = false;
 }
 
 /// A titled, outlined group of settings (Photoshop's Interface page has Appearance,

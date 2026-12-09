@@ -94,6 +94,12 @@ pub struct CanvasCapsuleState {
     /// Whether the host has fetched the preset list once.
     #[serde(skip)]
     pub ai_presets_loaded: bool,
+    /// Revision of the cached listing the presets came from; a background refresh bumps it.
+    #[serde(skip)]
+    pub ai_presets_revision: u64,
+    /// The bridge cache is refreshing: the host polls its instant listing until it ends.
+    #[serde(skip)]
+    pub ai_presets_refreshing: bool,
     /// Temporary feedback or progress message.
     #[serde(skip)]
     pub status_text: Option<String>,
@@ -109,6 +115,8 @@ impl Default for CanvasCapsuleState {
             ai_preset: "auto".into(),
             ai_presets: ai_presets_from_listing(&serde_json::Value::Null),
             ai_presets_loaded: false,
+            ai_presets_revision: 0,
+            ai_presets_refreshing: false,
             status_text: None,
         }
     }
@@ -138,7 +146,6 @@ pub struct CapsuleView<'a> {
 #[derive(Default)]
 pub struct CapsuleOutput {
     pub commands: Vec<OutCommand>,
-    pub action_remove_selection: bool,
     pub open_screentone_panel: bool,
     pub detach_screentone_gizmo: bool,
     pub notice: Option<String>,
@@ -537,17 +544,23 @@ fn draw_selection(ui: &mut Ui, state: &mut CanvasCapsuleState, out: &mut Capsule
         out.commands.push(OutCommand::new("edit.generativeFill", params));
     }
     if ui.button(tl!("AI Remove")).on_hover_text(tl!("Remove the selection with the chosen AI model")).clicked() {
-        out.commands.push(OutCommand::new(
-            "paint.remove",
-            json!({
-                "selection": true,
-                "model": state.ai_preset,
-                "restoreDetail": true,
-            }),
-        ));
+        out.commands.push(OutCommand::new("paint.remove", ai_remove_params(&state.ai_preset)));
     }
     ui.separator();
     draw_selection_actions(ui, out);
+}
+
+/// `paint.remove` params for the capsule's AI Remove: fill the selection onto a new pixel layer
+/// from the composite, so the fill also works when the active target is a text or adjustment
+/// layer with no pixels of its own.
+fn ai_remove_params(preset: &str) -> serde_json::Value {
+    json!({
+        "selection": true,
+        "model": preset,
+        "restoreDetail": true,
+        "newLayer": true,
+        "sampleAllLayers": true,
+    })
 }
 
 /// Idle context: quick subject selection and background removal.
@@ -794,6 +807,15 @@ mod tests {
     }
 
     #[test]
+    fn ai_remove_fills_a_new_layer_from_the_composite() {
+        let params = super::ai_remove_params("bridge:lazysd:fill");
+        assert_eq!(params["selection"], true);
+        assert_eq!(params["model"], "bridge:lazysd:fill");
+        assert_eq!(params["newLayer"], true, "the fill must not fail on a non-pixel target");
+        assert_eq!(params["sampleAllLayers"], true, "the fill reads the visible composite");
+    }
+
+    #[test]
     fn bridge_presets_come_from_the_host_listing() {
         let listing = json!({
             "bridges": [{
@@ -842,7 +864,6 @@ mod tests {
         });
         full.textures_delta.clear();
         assert!(result.commands.is_empty());
-        assert!(!result.action_remove_selection);
         assert!(!result.open_screentone_panel);
         assert!(!result.detach_screentone_gizmo);
         assert!(result.notice.is_none());

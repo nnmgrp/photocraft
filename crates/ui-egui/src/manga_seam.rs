@@ -2487,15 +2487,26 @@ mod native {
         })
     }
 
-    /// Fetch the flat AI preset list for the capsule once (local choices and bridge presets).
+    /// Fetch the flat AI preset list for the capsule (local choices and bridge presets) from the
+    /// instant cache-only `ai.bridges.list`. The listing's revision changes when a background
+    /// refresh finishes, so poll while one runs and rebuild when its answers arrive.
     fn refresh_capsule_ai_presets(app: &mut PhotocraftApp) {
-        if app.manga.ui.canvas_capsule.ai_presets_loaded {
-            return;
-        }
-        app.manga.ui.canvas_capsule.ai_presets_loaded = true;
         #[cfg(not(target_arch = "wasm32"))]
-        if let Ok(value) = app.run("ai.bridges.list", json!({})) {
-            app.manga.ui.canvas_capsule.ai_presets = comic_canvas_capsule::ai_presets_from_listing(&value);
+        {
+            let Ok(value) = app.run("ai.bridges.list", json!({})) else { return };
+            let revision = value.get("revision").and_then(Value::as_u64).unwrap_or(0);
+            let refreshing = value.get("refreshing").and_then(Value::as_bool).unwrap_or(false);
+            let state = &mut app.manga.ui.canvas_capsule;
+            state.ai_presets_refreshing = refreshing;
+            if !state.ai_presets_loaded || state.ai_presets_revision != revision {
+                state.ai_presets = comic_canvas_capsule::ai_presets_from_listing(&value);
+                state.ai_presets_loaded = true;
+                state.ai_presets_revision = revision;
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            app.manga.ui.canvas_capsule.ai_presets_loaded = true;
         }
     }
 
@@ -2512,16 +2523,11 @@ mod native {
         if let Some((shape_id, balloon_id, mode)) = out.set_balloon_fit_mode {
             apply_balloon_fit_mode(app, shape_id, balloon_id, mode);
         }
-        if out.action_remove_selection {
-            #[cfg(not(target_arch = "wasm32"))]
-            let _ = crate::retouch_ui::remove_selection(app);
-            // The native retouch helper is desktop-only; the browser ignores this capsule action.
-        }
         if let Some(url) = out.ai_configure_url.clone() {
             if url.is_empty() {
                 let _ = crate::prefs::prefs_ui::open_preferences(app, "plugIns");
             } else {
-                crate::links::open(app, ctx, &url);
+                crate::links::open_checked(app, ctx, &url);
             }
         }
         if out.open_screentone_panel {

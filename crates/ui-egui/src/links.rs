@@ -21,6 +21,43 @@ pub fn url_for(id: &str) -> Option<&'static str> {
     COMMANDS.iter().find(|c| c.0 == id).map(|c| c.1)
 }
 
+/// Whether `url` is a plain `http`/`https` URL safe to hand to the system shell. This mirrors
+/// `photocraft_ml::http_bridge::is_safe_http_url`; the UI crate cannot depend on the ML crate.
+/// A bridge's capabilities reply is untrusted: `file:` would launch a local program and a custom
+/// scheme could launch anything else. Whitespace and control characters are refused rather than
+/// normalised, so the URL opened is the one that was checked.
+pub fn is_safe_http_url(url: &str) -> bool {
+    if url.is_empty() || url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return false;
+    }
+    let Some((scheme, rest)) = url.split_once("://") else { return false };
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return false;
+    }
+    let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    !host.is_empty()
+}
+
+/// [`open`] only when `url` is a plain http(s) URL; an unsafe one is reported in the status bar
+/// and refused. Returns whether it was opened.
+pub fn open_checked(app: &mut PhotocraftApp, ctx: &egui::Context, url: &str) -> bool {
+    if !is_safe_http_url(url) {
+        let template = "Refused to open an unsafe link: {url}";
+        app.ui.status = crate::i18n::fmt(tl!(template), &[("url", url)]);
+        return false;
+    }
+    open(app, ctx, url);
+    true
+}
+
+/// The configure page of bridge `id` from the capabilities cache (`ai.bridges.list`), when it
+/// offers one that is safe to open. Never connects; a bridge that has not answered yet has none.
+pub fn cached_configure_url(app: &mut PhotocraftApp, id: &str) -> Option<String> {
+    let value = app.run("ai.bridges.list", json!({})).ok()?;
+    let url = value.get("bridges")?.as_array()?.iter().find(|b| b.get("id").and_then(Value::as_str) == Some(id))?.get("configureUrl")?.as_str()?;
+    is_safe_http_url(url).then(|| url.to_string())
+}
+
 /// Open `url` in the system browser (a new tab on the web) and note it in the status bar. Prefers
 /// the platform `open_url` service (reliable on Windows/macOS/Linux); falls back to `ctx.open_url`.
 pub fn open(app: &mut PhotocraftApp, ctx: &egui::Context, url: &str) -> Value {
@@ -135,5 +172,44 @@ mod tests {
             assert_eq!(r["url"], url);
             assert_eq!(app.ui.status, format!("Opened {url}"));
         }
+    }
+
+    #[test]
+    fn only_plain_http_urls_are_safe_to_open() {
+        for ok in ["http://127.0.0.1:7860", "https://example.com/settings?x=1", "HTTP://localhost/"] {
+            assert!(is_safe_http_url(ok), "{ok} is a plain http(s) URL");
+        }
+        for bad in [
+            "file:///C:/Windows/notepad.exe",
+            "javascript:alert(1)",
+            "ftp://example.com",
+            "http://",
+            "http:///settings",
+            " http://127.0.0.1:7860",
+            "http://exa mple.com",
+        ] {
+            assert!(!is_safe_http_url(bad), "{bad} must be refused");
+        }
+    }
+
+    #[test]
+    fn an_unsafe_bridge_configure_url_is_refused_and_reported() {
+        use std::sync::{Arc, Mutex};
+        let opened: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let rec = opened.clone();
+        let services = crate::Services {
+            open_url: Some(Box::new(move |u: &str| {
+                rec.lock().unwrap().push(u.to_string());
+                Ok(())
+            })),
+            ..Default::default()
+        };
+        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), services);
+        let ctx = egui::Context::default();
+        assert!(!open_checked(&mut app, &ctx, "file:///C:/Windows/notepad.exe"));
+        assert!(opened.lock().unwrap().is_empty(), "an unsafe URL is never handed to the shell");
+        assert!(app.ui.status.contains("unsafe"), "{}", app.ui.status);
+        assert!(open_checked(&mut app, &ctx, "http://127.0.0.1:7860"));
+        assert_eq!(opened.lock().unwrap().last().map(String::as_str), Some("http://127.0.0.1:7860"));
     }
 }

@@ -131,3 +131,52 @@ fn without_create_new_layer_the_fill_goes_into_the_active_layer() {
     let px = d.doc.layer(source).unwrap().surface().unwrap().rgba(46, 30);
     assert!((px[0] - 0.5).abs() < 0.03, "the square is removed in place: {px:?}");
 }
+
+/// A new layer above a non-pixel target (an adjustment layer) has no pixels of its own to fill
+/// from: the composite is the source, as with Sample All Layers. The fill used to fail with
+/// "not a pixel layer" before it ever reached the patch fill.
+#[test]
+fn a_new_layer_above_a_non_raster_target_samples_the_composite() {
+    let mut s = square_session();
+    let source = s.active().unwrap().active_layer.unwrap();
+    s.execute("layer.newAdjustmentLayer.grain", json!({})).unwrap();
+    let adjustment = s.active().unwrap().active_layer.unwrap();
+    assert!(s.active().unwrap().doc.layer(adjustment).unwrap().surface().is_none(), "the target is not a pixel layer");
+    s.execute("select.rect", json!({"x": 40, "y": 24, "width": 12, "height": 12})).unwrap();
+    let r = crate::retouch_cmds::selection_fill(&mut s, &json!({"selection": true, "newLayer": true, "model": "patch", "name": "Generative Fill"})).unwrap();
+    let nid = LayerId(r["layer"].as_u64().unwrap_or_else(|| panic!("no new layer: {r}")));
+    let d = s.active().unwrap();
+    assert!(d.doc.layer(nid).unwrap().surface().is_some(), "the fill lands on a pixel layer");
+    assert_eq!(order(&s), vec![source, adjustment, nid], "above the target it sampled through");
+    let px = d.doc.layer(nid).unwrap().surface().unwrap().rgba(46, 30);
+    assert!(px[3] > 0.0, "the selected hole is filled: {px:?}");
+    assert!(px[..3].iter().all(|c| (c - 0.5).abs() < 0.05), "the fill comes from the grey composite, not an empty layer: {px:?}");
+}
+
+/// The AI fill's read callback serves the seam and the detail pass beyond the planned window.
+/// With Sample All Layers it must read the composite there, not the (possibly empty) target
+/// layer's transparent pixels.
+#[test]
+fn an_ai_fill_past_the_window_reads_the_composite_when_sampling_all_layers() {
+    let mut s = square_session();
+    s.execute("layer.new.layer", json!({})).unwrap();
+    let st = s.active().unwrap();
+    let id = st.active_layer.unwrap();
+    let surf = st.doc.layer(id).and_then(Layer::surface).unwrap();
+    let fmt = surf.format();
+    let canvas = st.doc.bounds();
+    let own = fill_source(false, &st.doc, Some(surf), canvas, fmt);
+    assert!(own.iter().all(|v| *v == 0.0), "the target layer is empty");
+    let composite = fill_source(true, &st.doc, Some(surf), canvas, fmt);
+    let ch = fmt.channels();
+    let at = |x: i32, y: i32| {
+        let i = ((y - canvas.y0) as usize * canvas.width() as usize + (x - canvas.x0) as usize) * ch;
+        composite.get(i..i + ch).map(<[f32]>::to_vec).unwrap_or_default()
+    };
+    // The grey background and the dark square at 40..52 × 24..36 both come through the composite;
+    // the empty target layer above them has neither.
+    let outside = at(10, 10);
+    let square = at(46, 30);
+    assert!(outside.last().is_some_and(|a| *a > 0.0), "the composite's grey background is opaque: {outside:?}");
+    assert!(outside[0] > square[0] + 0.2, "the composite's dark square shows through: {outside:?} vs {square:?}");
+}

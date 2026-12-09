@@ -54,6 +54,9 @@ impl HttpBridge {
         if root.is_empty() {
             return Err(MlError::NotConfigured(format!("bridge `{}` has no URL", config.id)));
         }
+        if !is_safe_http_url(&root) {
+            return Err(MlError::NotConfigured(format!("bridge `{}` has an unsafe URL (only http and https are allowed)", config.id)));
+        }
         let capabilities_agent = agent(Duration::from_secs(5).min(run_timeout));
         let capabilities = fetch_capabilities(&capabilities_agent, &root, max_response.min(4 << 20))?;
         Ok(Self { config, capabilities, agent: agent(run_timeout), root, max_response, poll_interval, run_timeout })
@@ -275,6 +278,22 @@ fn image_value(value: &serde_json::Value, max: u64) -> Result<Vec<u8>, MlError> 
 
 fn decode_png(bytes: &[u8]) -> Result<Image, MlError> {
     photocraft_codecs::decode_as(Format::Png, bytes).map_err(|e| MlError::Inference(format!("the bridge's PNG can't be read: {e}")))
+}
+
+/// Whether `url` is a plain `http`/`https` URL a bridge's configure page may be opened at. A
+/// bridge is a local server, but its capabilities reply is still untrusted input: `file:` would
+/// launch a local program and a custom scheme could launch anything else. Whitespace and control
+/// characters are refused rather than normalised, so the URL opened is the one that was checked.
+pub fn is_safe_http_url(url: &str) -> bool {
+    if url.is_empty() || url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return false;
+    }
+    let Some((scheme, rest)) = url.split_once("://") else { return false };
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return false;
+    }
+    let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    !host.is_empty()
 }
 
 /// Load `*.json` manifests from `dir` (each an object, an array, or `{"bridges": [...]}`).
@@ -541,5 +560,30 @@ mod tests {
         let config = BridgeConfig { id: "test".into(), name: "Test".into(), url: format!("http://{}", server.address), enabled: true };
         let error = HttpBridge::connect_with(config, Duration::from_secs(5), 32, Duration::from_millis(1)).unwrap_err();
         assert!(matches!(error, MlError::Transport(_)), "{error:?}");
+    }
+
+    #[test]
+    fn only_plain_http_urls_are_safe_to_open() {
+        for ok in ["http://127.0.0.1:7860", "https://example.com/settings?x=1", "HTTP://localhost/"] {
+            assert!(is_safe_http_url(ok), "{ok} is a plain http(s) URL");
+        }
+        for bad in [
+            "file:///C:/Windows/notepad.exe",
+            "javascript:alert(1)",
+            "ftp://example.com",
+            "http://",
+            "http:///settings",
+            " http://127.0.0.1:7860",
+            "http://exa mple.com",
+        ] {
+            assert!(!is_safe_http_url(bad), "{bad} must be refused");
+        }
+    }
+
+    #[test]
+    fn a_bridge_with_an_unsafe_url_never_reaches_the_network() {
+        let config = BridgeConfig { id: "bad".into(), name: "Bad".into(), url: "file:///C:/Windows/notepad.exe".into(), enabled: true };
+        let error = HttpBridge::connect_with(config, Duration::from_secs(1), 1 << 20, Duration::from_millis(1)).unwrap_err();
+        assert!(matches!(error, MlError::NotConfigured(ref msg) if msg.contains("unsafe")), "{error:?}");
     }
 }

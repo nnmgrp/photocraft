@@ -791,6 +791,8 @@ fn main() -> eframe::Result {
             Ok(Box::new(app))
         }),
     );
+    // Stop the resident local AI helper (LaMa) so its worker process doesn't outlive the window.
+    photocraft_engine::ai_bridge_cmds::unload_local();
     // The window is gone: refuse further files and free the lock, so a launch that is waiting (or
     // the CPU-compatibility relaunch below) becomes the primary instead of handing its files to a
     // process that is exiting.

@@ -342,7 +342,11 @@ pub fn confirm(app: &mut PhotocraftApp, f: &Map<String, Value>) -> Result<Value,
     match f.get("__prefsui").and_then(Value::as_str).unwrap_or("") {
         "prefs" => {
             let values = committed_values(app, f);
-            app.run("prefs.set", json!({"path": "", "value": values}))
+            let result = app.run("prefs.set", json!({"path": "", "value": values}))?;
+            // The bridges (or their URLs) may have changed; the next Remove-tool frame and Canvas
+            // Capsule read the new listing instead of showing stale presets.
+            super::fields::invalidate_ai_presets(app);
+            Ok(result)
         }
         "shortcuts" => {
             let overrides = f.get("overrides").cloned().unwrap_or(json!({}));

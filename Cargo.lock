@@ -5610,6 +5610,7 @@ dependencies = [
  "photocraft-ipp",
  "photocraft-manga-bridge",
  "photocraft-manga-core",
+ "photocraft-ml",
  "photocraft-ops",
  "photocraft-paint",
  "photocraft-plugins",

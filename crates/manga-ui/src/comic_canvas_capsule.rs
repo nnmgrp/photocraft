@@ -32,25 +32,46 @@ use crate::{BridgeDocId, OutCommand};
 /// The Window-menu id of this capsule panel.
 pub const PANEL: &str = "window.panel.canvasCapsule";
 
-/// Choice of AI backend used for generative fill and inpainting.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
-pub enum AiBackendChoice {
-    #[default]
-    DirectMl,
-    SdCppRemote,
-    LazySdUi,
+/// One entry of the flat AI preset list the host passes down. The capsule stays independent of
+/// `engine` and `ml`: it only knows the id to send, the label to show, whether the preset reads a
+/// prompt, and where its ⚙ opens.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AiPreset {
+    pub id: String,
+    pub label: String,
+    pub accepts_prompt: bool,
+    pub configure_url: Option<String>,
 }
 
-impl AiBackendChoice {
-    /// Human-readable label shown in the capsule settings menu.
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::DirectMl => "DirectML (Local ONNX)",
-            Self::SdCppRemote => "SD.CPP / Tunnel (Remote)",
-            Self::LazySdUi => "LazySD-UI (Local)",
+/// The local choices plus every preset of the connected bridges, from `ai.bridges.list`:
+/// `{ "bridges": [{ "id", "name", "enabled", "configureUrl", "presets": [{ "id", "label",
+/// "acceptsPrompt" }] }] }`.
+pub fn ai_presets_from_listing(value: &serde_json::Value) -> Vec<AiPreset> {
+    let mut presets = vec![
+        AiPreset { id: "auto".into(), label: tl!("Auto").to_string(), accepts_prompt: true, configure_url: None },
+        AiPreset { id: "patch".into(), label: tl!("Patch").to_string(), accepts_prompt: false, configure_url: None },
+        AiPreset { id: "lama".into(), label: tl!("LaMa").to_string(), accepts_prompt: false, configure_url: None },
+    ];
+    if let Some(bridges) = value.get("bridges").and_then(serde_json::Value::as_array) {
+        for bridge in bridges.iter().filter(|b| b.get("enabled").and_then(serde_json::Value::as_bool) == Some(true)) {
+            let id = bridge.get("id").and_then(serde_json::Value::as_str).unwrap_or_default();
+            let name = bridge.get("name").and_then(serde_json::Value::as_str).unwrap_or(id);
+            let configure = bridge.get("configureUrl").and_then(serde_json::Value::as_str).map(str::to_string);
+            if let Some(list) = bridge.get("presets").and_then(serde_json::Value::as_array) {
+                for preset in list {
+                    let pid = preset.get("id").and_then(serde_json::Value::as_str).unwrap_or_default();
+                    let label = preset.get("label").and_then(serde_json::Value::as_str).unwrap_or(pid);
+                    presets.push(AiPreset {
+                        id: format!("bridge:{id}:{pid}"),
+                        label: format!("{name} · {label}"),
+                        accepts_prompt: preset.get("acceptsPrompt").and_then(serde_json::Value::as_bool).unwrap_or(false),
+                        configure_url: configure.clone(),
+                    });
+                }
+            }
         }
     }
+    presets
 }
 
 /// Persistent and runtime state of the Canvas Capsule.
@@ -65,10 +86,14 @@ pub struct CanvasCapsuleState {
     pub opacity: f32,
     /// Prompt text entered for generative fill or inpainting.
     pub prompt: String,
-    /// Configured AI backend.
-    pub backend: AiBackendChoice,
-    /// Remote HTTP endpoint for SD.CPP or Cloudflare Tunnel.
-    pub remote_endpoint: String,
+    /// Selected preset id (`auto`, `patch`, `lama`, `bridge:<id>:<preset>`).
+    pub ai_preset: String,
+    /// The host's flat preset list (local choices and connected bridges); not saved.
+    #[serde(skip)]
+    pub ai_presets: Vec<AiPreset>,
+    /// Whether the host has fetched the preset list once.
+    #[serde(skip)]
+    pub ai_presets_loaded: bool,
     /// Temporary feedback or progress message.
     #[serde(skip)]
     pub status_text: Option<String>,
@@ -81,8 +106,9 @@ impl Default for CanvasCapsuleState {
             custom_offset: None,
             opacity: 0.95,
             prompt: String::new(),
-            backend: AiBackendChoice::DirectMl,
-            remote_endpoint: "http://127.0.0.1:8080".to_string(),
+            ai_preset: "auto".into(),
+            ai_presets: ai_presets_from_listing(&serde_json::Value::Null),
+            ai_presets_loaded: false,
             status_text: None,
         }
     }
@@ -116,6 +142,8 @@ pub struct CapsuleOutput {
     pub open_screentone_panel: bool,
     pub detach_screentone_gizmo: bool,
     pub notice: Option<String>,
+    /// ⚙: a bridge's configure URL, or an empty string for Preferences › Plug-ins.
+    pub ai_configure_url: Option<String>,
     /// The user picked a new text fit mode for this balloon chamber.
     pub set_balloon_fit_mode: Option<(LayerId, u32, BalloonTextFitMode)>,
     /// Set when an interactive SFX drag emitted a `preview: true` update from the capsule.
@@ -154,7 +182,8 @@ fn capsule_mode(view: &CapsuleView<'_>) -> CapsuleMode {
     if view.tool_name == "type" || is_text_layer {
         return CapsuleMode::Type;
     }
-    let is_balloon = layer.is_some_and(|l| matches!(&l.content, LayerContent::Shape(sh) if matches!(sh.live, Some(photocraft_doc::LiveShape::BalloonGroup { .. }))));
+    let is_balloon =
+        layer.is_some_and(|l| matches!(&l.content, LayerContent::Shape(sh) if matches!(sh.live, Some(photocraft_doc::LiveShape::BalloonGroup { .. }))));
     if is_balloon || view.balloon_fit_mode.is_some() {
         return CapsuleMode::Balloon;
     }
@@ -170,11 +199,7 @@ pub fn has_active_context(view: &CapsuleView<'_>) -> bool {
 fn draw_balloon_fit(ui: &mut Ui, view: &CapsuleView<'_>, out: &mut CapsuleOutput) {
     let Some((layer_id, balloon_id, current)) = view.balloon_fit_mode else { return };
     ui.label(RichText::new(tl!("Text fit:")).small());
-    for (mode, label) in [
-        (BalloonTextFitMode::Safe, tl!("Safe")),
-        (BalloonTextFitMode::Outer, tl!("Outer")),
-        (BalloonTextFitMode::Contour, tl!("Contour")),
-    ] {
+    for (mode, label) in [(BalloonTextFitMode::Safe, tl!("Safe")), (BalloonTextFitMode::Outer, tl!("Outer")), (BalloonTextFitMode::Contour, tl!("Contour"))] {
         if ui.selectable_label(mode == current, label).on_hover_text(tl!("Refit the linked lettering now")).clicked() && mode != current {
             out.set_balloon_fit_mode = Some((layer_id, balloon_id, mode));
         }
@@ -216,11 +241,7 @@ fn follow_bounds(view: &CapsuleView<'_>, bounds: DocRect, rect: Rect) -> Pos2 {
 fn sfx_bounds(view: &CapsuleView<'_>) -> Option<DocRect> {
     let layer = view.active_layer.and_then(|id| view.doc.and_then(|doc| doc.layer(id)))?;
     let bounds = match &layer.content {
-        LayerContent::Group(g) => g
-            .children
-            .iter()
-            .filter_map(|c| c.surface().map(|s| s.content_bounds()))
-            .fold(DocRect::EMPTY, |a, b| a.union(&b)),
+        LayerContent::Group(g) => g.children.iter().filter_map(|c| c.surface().map(|s| s.content_bounds())).fold(DocRect::EMPTY, |a, b| a.union(&b)),
         _ => layer.surface().map_or(DocRect::EMPTY, |s| s.content_bounds()),
     };
     (!bounds.is_empty()).then_some(bounds)
@@ -417,13 +438,7 @@ fn draw_screentone(ui: &mut Ui, screentone: &mut ScreentoneUi, view: &CapsuleVie
     let spacing_label = ui.label(format!("{}:", tl!("Spacing X")));
     let mut spacing_x = screentone.spec.spacing_x;
     if ui
-        .add(
-            DragValue::new(&mut spacing_x)
-                .speed(0.25)
-                .range(1.0..=2000.0)
-                .clamp_existing_to_range(false)
-                .suffix("px"),
-        )
+        .add(DragValue::new(&mut spacing_x).speed(0.25).range(1.0..=2000.0).clamp_existing_to_range(false).suffix("px"))
         .labelled_by(spacing_label.id)
         .changed()
     {
@@ -438,8 +453,7 @@ fn draw_screentone(ui: &mut Ui, screentone: &mut ScreentoneUi, view: &CapsuleVie
         }
         if screentone.spec.pattern_type != PatternType::FocusLines {
             let mut lpi = lpi_from_spacing(doc_dpi, screentone.spec.spacing_x).clamp(5.0, 120.0);
-            let response =
-                ui.add(DragValue::new(&mut lpi).speed(0.25).range(5.0..=120.0).fixed_decimals(1).suffix(" LPI"));
+            let response = ui.add(DragValue::new(&mut lpi).speed(0.25).range(5.0..=120.0).fixed_decimals(1).suffix(" LPI"));
             if response.changed() {
                 apply_lpi(&mut screentone.spec, doc_dpi, lpi, screentone.link_spacing_xy);
                 changed = true;
@@ -485,25 +499,52 @@ fn draw_screentone(ui: &mut Ui, screentone: &mut ScreentoneUi, view: &CapsuleVie
     }
 }
 
-/// Selection context: generative fill, AI Remove and the shared selection actions.
+/// Selection context: the compact preset picker, generative fill, AI Remove and the shared
+/// selection actions.
 fn draw_selection(ui: &mut Ui, state: &mut CanvasCapsuleState, out: &mut CapsuleOutput) {
-    let edit = ui.add_sized([170.0, 22.0], egui::TextEdit::singleline(&mut state.prompt).hint_text(tl!("Generative Fill / Prompt...")));
-    let prompt_non_empty = !state.prompt.trim().is_empty();
-    let enter_pressed = edit.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
-    let clicked_generate = ui.add_enabled(prompt_non_empty, egui::Button::new(tl!("Generate"))).clicked();
-    if clicked_generate || (prompt_non_empty && enter_pressed) {
-        let prompt_text = state.prompt.trim().to_owned();
-        match state.backend {
-            AiBackendChoice::DirectMl => {
-                out.commands.push(OutCommand::new("edit.generativeFill", json!({"prompt": prompt_text, "model": "diffusion"})));
-            }
-            AiBackendChoice::SdCppRemote | AiBackendChoice::LazySdUi => {
-                out.notice = Some(format!("Dispatched to {}: \"{prompt_text}\"", state.backend.label()));
-            }
-        }
+    if state.ai_presets.is_empty() {
+        state.ai_presets = ai_presets_from_listing(&serde_json::Value::Null);
     }
-    if ui.button(tl!("AI Remove")).on_hover_text(tl!("Remove selected object with AI (DirectML LaMa / Nano Banana)")).clicked() {
-        out.action_remove_selection = true;
+    let selected = state.ai_presets.iter().find(|p| p.id == state.ai_preset).or_else(|| state.ai_presets.first()).cloned().unwrap_or(AiPreset {
+        id: "auto".into(),
+        label: "Auto".into(),
+        accepts_prompt: true,
+        configure_url: None,
+    });
+    craft_ui::ComboBox::from_id_salt("capsule-ai-preset").width(150.0).selected_text(&selected.label).show_ui(ui, |ui| {
+        for preset in &state.ai_presets {
+            ui.selectable_value(&mut state.ai_preset, preset.id.clone(), &preset.label);
+        }
+    });
+    let configure = selected.configure_url.clone().unwrap_or_default();
+    if ui.button("⚙").on_hover_text(tl!("Configure this AI model")).clicked() {
+        out.ai_configure_url = Some(configure);
+    }
+    let clicked_generate;
+    let mut enter_pressed = false;
+    if selected.accepts_prompt {
+        let edit = ui.add_sized([170.0, 22.0], egui::TextEdit::singleline(&mut state.prompt).hint_text(tl!("Generative Fill / Prompt...")));
+        enter_pressed = edit.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+        clicked_generate = ui.add_enabled(!state.prompt.trim().is_empty(), egui::Button::new(tl!("Generate"))).clicked();
+    } else {
+        clicked_generate = ui.button(tl!("Generate")).clicked();
+    }
+    if clicked_generate || (enter_pressed && !state.prompt.trim().is_empty()) {
+        let mut params = json!({ "model": state.ai_preset });
+        if selected.accepts_prompt && !state.prompt.trim().is_empty() {
+            params["prompt"] = json!(state.prompt.trim());
+        }
+        out.commands.push(OutCommand::new("edit.generativeFill", params));
+    }
+    if ui.button(tl!("AI Remove")).on_hover_text(tl!("Remove the selection with the chosen AI model")).clicked() {
+        out.commands.push(OutCommand::new(
+            "paint.remove",
+            json!({
+                "selection": true,
+                "model": state.ai_preset,
+                "restoreDetail": true,
+            }),
+        ));
     }
     ui.separator();
     draw_selection_actions(ui, out);
@@ -552,10 +593,10 @@ fn draw_settings(ui: &mut Ui, state: &mut CanvasCapsuleState, t: Tokens, out: &m
         ui.add_space(4.0);
         ui.add(egui::Slider::new(&mut state.opacity, 0.3..=1.0).text(tl!("Opacity")).custom_formatter(|value, _| format!("{:.0}%", value * 100.0)));
         ui.separator();
-        ui.label(RichText::new(tl!("AI Engine")).small().color(t.text_dim));
-        ui.radio_value(&mut state.backend, AiBackendChoice::DirectMl, AiBackendChoice::DirectMl.label());
-        ui.radio_value(&mut state.backend, AiBackendChoice::SdCppRemote, "SD.CPP / Tunnel");
-        ui.radio_value(&mut state.backend, AiBackendChoice::LazySdUi, "LazySD-UI (Local)");
+        ui.label(RichText::new(tl!("AI model")).small().color(t.text_dim));
+        let current = state.ai_presets.iter().find(|p| p.id == state.ai_preset).map(|p| p.label.as_str()).unwrap_or("Auto");
+        ui.label(RichText::new(current).small().color(t.text));
+        ui.label(RichText::new(tl!("Add bridges in Preferences › Plug-ins")).small().color(t.text_faint));
         ui.separator();
         if ui.button(tl!("Hide Bar")).clicked() {
             out.commands.push(OutCommand::new(PANEL, json!({})));
@@ -689,13 +730,11 @@ mod tests {
     use egui::{Context, Rect, Response, Ui, pos2, vec2};
     use photocraft_doc::{ColorMode, Document, LayerId, SampleType, ScreentoneMode, Size};
 
-    use super::{
-        AiBackendChoice, CapsuleMode, CanvasCapsuleState, CapsuleCallbacks, CapsuleOutput, CapsuleView, PANEL, capsule_mode, has_active_context, show,
-        show_embedded,
-    };
+    use super::{CanvasCapsuleState, CapsuleCallbacks, CapsuleMode, CapsuleOutput, CapsuleView, PANEL, capsule_mode, has_active_context, show, show_embedded};
     use crate::BridgeDocId;
     use crate::comic_screentone_panel::{ScreentoneTargetInfo, ScreentoneUi, apply_mode, sync_spec_command};
     use crate::view::CanvasViewXform;
+    use serde_json::json;
 
     struct TestCallbacks;
 
@@ -742,23 +781,38 @@ mod tests {
     }
 
     #[test]
-    fn default_state_is_unpinned_with_directml_and_full_opacity() {
+    fn default_state_is_unpinned_with_auto_and_full_opacity() {
         let state = CanvasCapsuleState::default();
         assert!(!state.pinned);
         assert_eq!(state.opacity, 0.95);
-        assert_eq!(state.backend, AiBackendChoice::DirectMl);
+        assert_eq!(state.ai_preset, "auto");
+        assert!(state.ai_presets.iter().any(|p| p.id == "auto" && p.accepts_prompt));
         assert!(state.custom_offset.is_none());
         assert!(state.prompt.is_empty());
-        assert_eq!(state.remote_endpoint, "http://127.0.0.1:8080");
         assert!(state.status_text.is_none());
         assert_eq!(PANEL, "window.panel.canvasCapsule");
     }
 
     #[test]
-    fn ai_backend_labels_are_human_readable() {
-        assert_eq!(AiBackendChoice::DirectMl.label(), "DirectML (Local ONNX)");
-        assert_eq!(AiBackendChoice::SdCppRemote.label(), "SD.CPP / Tunnel (Remote)");
-        assert_eq!(AiBackendChoice::LazySdUi.label(), "LazySD-UI (Local)");
+    fn bridge_presets_come_from_the_host_listing() {
+        let listing = json!({
+            "bridges": [{
+                "id": "lazysd",
+                "name": "LazySD-UI",
+                "enabled": true,
+                "configureUrl": "http://127.0.0.1:7860",
+                "presets": [
+                    {"id": "fill", "label": "Fill", "acceptsPrompt": true},
+                    {"id": "upscale", "label": "Upscale", "acceptsPrompt": false}
+                ]
+            }]
+        });
+        let presets = super::ai_presets_from_listing(&listing);
+        assert!(presets.iter().any(|p| p.id == "auto"));
+        let fill = presets.iter().find(|p| p.id == "bridge:lazysd:fill").expect("the bridge preset is flat");
+        assert!(fill.accepts_prompt);
+        assert_eq!(fill.configure_url.as_deref(), Some("http://127.0.0.1:7860"));
+        assert!(!presets.iter().find(|p| p.id == "bridge:lazysd:upscale").expect("the second preset").accepts_prompt);
     }
 
     #[test]

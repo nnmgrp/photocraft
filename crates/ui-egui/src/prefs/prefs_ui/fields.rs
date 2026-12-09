@@ -16,7 +16,7 @@ pub fn body(app: &mut PhotocraftApp, ui: &mut egui::Ui, f: &mut Map<String, Valu
             f.insert("__gpuAdapters".into(), json!(app.perf.gpu_info.adapters));
             f.insert("__agentLink".into(), serde_json::to_value(&app.agent_link).unwrap_or(Value::Null));
             let system = system_theme(app, ui.ctx());
-            prefs_body(ui, f, system);
+            prefs_body(app, ui, f, system);
             if let Some(action) = f.remove("__agentAction").and_then(|a| a.as_str().map(str::to_string)) {
                 super::agents::agent_action(app, f, &action, id);
             }
@@ -83,6 +83,12 @@ pub(super) fn humanize(key: &str) -> String {
     // Plug-ins: Photoshop's wording (#9392).
     if key == "generatorEnabled" {
         return "Enable Generator".into();
+    }
+    if key == "aiLamaBinary" {
+        return "LaMa Helper Path (empty = automatic)".into();
+    }
+    if key == "aiLamaModel" {
+        return "LaMa Model Path (empty = automatic)".into();
     }
     if key == "lowLatencyDrawing" {
         return "Low-Latency Drawing (vsync off, applies at next launch)".into();
@@ -195,7 +201,7 @@ pub(super) fn preference_sections(values: &Value, search: &str) -> Vec<(&'static
 }
 
 /// Preferences: section list on the left, the section's settings on the right.
-fn prefs_body(ui: &mut egui::Ui, f: &mut Map<String, Value>, system: Option<egui::Theme>) {
+fn prefs_body(app: &mut PhotocraftApp, ui: &mut egui::Ui, f: &mut Map<String, Value>, system: Option<egui::Theme>) {
     let t = Tokens::get(ui.ctx());
     let mut section = f.get("section").and_then(Value::as_str).unwrap_or("general").to_string();
     let mut values = f.get("values").cloned().unwrap_or(Value::Null);
@@ -280,6 +286,15 @@ fn prefs_body(ui: &mut egui::Ui, f: &mut Map<String, Value>, system: Option<egui
                         obj.iter().filter(|(k, _)| LEGACY_INTEGRATIONS.contains(&k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect();
                     section_fields(ui, &section, &mut shown, &order, lang, system, filter);
                     obj.extend(shown);
+                } else if section == "plugIns"
+                    && let Some(obj) = values.get_mut(&section).and_then(Value::as_object_mut)
+                {
+                    let mut bridges = obj.remove("aiBridges").unwrap_or_else(|| json!([]));
+                    section_fields(ui, &section, obj, &order, lang, system, filter);
+                    ui.add_space(6.0);
+                    ai_bridges_section(app, ui, &mut bridges);
+                    obj.insert("aiBridges".into(), bridges);
+                    ui.add_space(8.0);
                 } else if let Some(obj) = values.get_mut(&section).and_then(Value::as_object_mut) {
                     section_fields(ui, &section, obj, &order, lang, system, filter);
                     if section == "fileHandling" {
@@ -348,6 +363,72 @@ pub(super) fn tools_field_visible(obj: &Map<String, Value>, key: &str) -> bool {
         "nudgeBundlePauseMs" => obj.get("bundleNudges").and_then(Value::as_bool) != Some(false),
         _ => true,
     }
+}
+
+/// Preferences › Plug-ins › AI Bridges & LaMa: the helper/model paths are the generic fields
+/// above; this block edits the flat bridge list and asks the engine to refresh or unload.
+fn ai_bridges_section(app: &mut PhotocraftApp, ui: &mut egui::Ui, bridges: &mut Value) {
+    let t = Tokens::get(ui.ctx());
+    ui.label(RichText::new(tl!("AI Bridges & LaMa")).strong().color(t.text));
+    ui.label(
+        RichText::new(tl!("The LaMa helper and model are found automatically beside the app, or set paths above. Bridges speak the local HTTP protocol."))
+            .small()
+            .color(t.text_faint),
+    );
+    if !bridges.is_array() {
+        *bridges = json!([]);
+    }
+    let mut remove = None;
+    if let Some(list) = bridges.as_array_mut() {
+        for (i, bridge) in list.iter_mut().enumerate() {
+            let Some(map) = bridge.as_object_mut() else { continue };
+            ui.horizontal(|ui| {
+                let mut name = map.get("name").and_then(Value::as_str).unwrap_or("").to_string();
+                if crate::widgets::text_field(ui, ui.make_persistent_id(("ai-bridge-name", i)), &mut name, tl!("Name"), 120.0, false).changed() {
+                    map.insert("name".into(), json!(name));
+                }
+                let mut url = map.get("url").and_then(Value::as_str).unwrap_or("").to_string();
+                if crate::widgets::text_field(ui, ui.make_persistent_id(("ai-bridge-url", i)), &mut url, "http://127.0.0.1:7860", 220.0, true).changed() {
+                    map.insert("url".into(), json!(url));
+                }
+                let mut enabled = map.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+                if crate::widgets::checkbox(ui, &mut enabled, tl!("Enabled")).changed() {
+                    map.insert("enabled".into(), json!(enabled));
+                }
+                if crate::widgets::secondary_button(ui, "⚙", 22.0).on_hover_text(tl!("Open the bridge's settings")).clicked() && !url.is_empty() {
+                    crate::links::open(app, ui.ctx(), &url);
+                }
+                if crate::widgets::secondary_button(ui, "−", 22.0).on_hover_text(tl!("Remove this bridge")).clicked() {
+                    remove = Some(i);
+                }
+            });
+        }
+    }
+    if let Some(i) = remove
+        && let Some(list) = bridges.as_array_mut()
+    {
+        list.remove(i);
+    }
+    ui.horizontal(|ui| {
+        if crate::widgets::secondary_button(ui, tl!("+ Add Bridge"), 110.0).clicked()
+            && let Some(list) = bridges.as_array_mut()
+        {
+            let id = format!("bridge{}", list.len() + 1);
+            list.push(json!({ "id": id, "name": tl!("New bridge"), "url": "", "enabled": true }));
+        }
+        if crate::widgets::secondary_button(ui, tl!("Refresh"), 90.0).on_hover_text(tl!("Ask every bridge for its presets")).clicked() {
+            match app.run("ai.bridges.refresh", json!({})) {
+                Ok(value) => app.ui.status = format!("{} bridges refreshed", value.get("bridges").and_then(Value::as_array).map_or(0, Vec::len)),
+                Err(e) => {
+                    app.ui.status = e;
+                    app.ui.status_error = true;
+                }
+            }
+        }
+        if crate::widgets::secondary_button(ui, tl!("Unload VRAM"), 110.0).on_hover_text(tl!("Stop the resident LaMa helper and free GPU memory")).clicked() {
+            let _ = app.run("ai.bridges.unload", json!({}));
+        }
+    });
 }
 
 /// A titled, outlined group of settings (Photoshop's Interface page has Appearance,

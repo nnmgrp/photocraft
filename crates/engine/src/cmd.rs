@@ -58,6 +58,8 @@ pub mod actions_cmds;
 pub mod actions_edit_cmds;
 pub mod adjust_cmds;
 mod adjust_params;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod ai_bridge_cmds;
 pub mod align_cmds;
 pub mod analysis_cmds;
 pub mod artboard_cmds;
@@ -1466,6 +1468,8 @@ fn build() -> Vec<CommandSpec> {
     v.extend(crate::mask_view_cmds::specs());
     v.extend(crate::layer_mask_props_cmds::specs());
     v.extend(crate::actions_cmds::specs());
+    #[cfg(not(target_arch = "wasm32"))]
+    v.extend(crate::ai_bridge_cmds::specs());
     v.extend(crate::cmd::manga_cmds::specs());
     // The dispatch guard's unit test needs a command that panics on purpose (REL-3).
     #[cfg(test)]

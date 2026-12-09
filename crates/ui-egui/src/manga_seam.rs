@@ -48,9 +48,7 @@ mod native {
     use std::sync::Arc;
 
     use photocraft_color::PixelFormat;
-    use photocraft_doc::sfx::{
-        MAX_SFX_SIZE_PT, SfxData, SfxFillSource, SfxWarpMode, reset_sfx_warps_for_new_layer, scale_new_sfx_for_document,
-    };
+    use photocraft_doc::sfx::{MAX_SFX_SIZE_PT, SfxData, SfxFillSource, SfxWarpMode, reset_sfx_warps_for_new_layer, scale_new_sfx_for_document};
     use photocraft_doc::vector::{BalloonLineStyle, BalloonTextFitMode, LiveBalloon, LiveBalloonBody, LiveBalloonGroup};
     use photocraft_doc::{DocId, Document, Fill, Layer, LayerContent, LayerId, LiveShape, ShapeLayer};
     use photocraft_engine::DocState;
@@ -65,15 +63,15 @@ mod native {
     use photocraft_manga_ui::comic_balloon_panel::{self, BalloonHostContext, create_live_balloon_in_rect_commands};
     use photocraft_manga_ui::comic_canvas_capsule::{self, CapsuleCallbacks, CapsuleView};
     use photocraft_manga_ui::comic_kakeami_panel::{self, KakeamiTargetInfo, ToneDockTab};
-    use photocraft_manga_ui::kakeami_gizmo::{self, KakeamiView};
     use photocraft_manga_ui::comic_pages_panel::{
         PageItemInfo, PagesPanelAction, PagesViewInfo, natural_cmp_str, natural_sort_paths, parse_page_number_from_name,
     };
     use photocraft_manga_ui::comic_sai_panel::{self, LineworkHostContext, PressureTargetMode, SaiCurveSync};
     use photocraft_manga_ui::comic_screentone_gizmo::{self, GizmoView, PreviewInput};
     use photocraft_manga_ui::comic_screentone_panel::{self, ScreentoneTargetInfo, ScreentoneUi, SfxScreentoneBanner};
-    use photocraft_manga_ui::layer_search::{self, SearchActivation, SearchDoc};
     use photocraft_manga_ui::gizmo_style::GizmoMetrics;
+    use photocraft_manga_ui::kakeami_gizmo::{self, KakeamiView};
+    use photocraft_manga_ui::layer_search::{self, SearchActivation, SearchDoc};
     use photocraft_manga_ui::manga_rooms::{self, MangaRoom, MangaRoomLayout, MangaRoomPanels};
     use photocraft_manga_ui::nakama_dock::{self, NakamaAction, NakamaActiveTool, NakamaDockConfig, NakamaDockMode, NakamaView};
     use photocraft_manga_ui::snow_clean;
@@ -394,8 +392,7 @@ mod native {
     }
 
     fn sfx_gpu_preview_ready(app: &PhotocraftApp) -> bool {
-        app.gpu.is_some()
-            && app.gpu_render_state.as_ref().is_some_and(crate::canvas::sfx_gpu_preview::is_supported)
+        app.gpu.is_some() && app.gpu_render_state.as_ref().is_some_and(crate::canvas::sfx_gpu_preview::is_supported)
     }
 
     fn clear_sfx_layer_once_for_gpu(app: &mut PhotocraftApp, doc_id: DocId, lid: LayerId, data: &SfxData, coalesce: Option<&str>) {
@@ -430,12 +427,7 @@ mod native {
         }
 
         let target_exists = |app: &PhotocraftApp, doc_id: DocId, lid: LayerId| -> bool {
-            app.session
-                .documents()
-                .iter()
-                .find(|st| st.doc.id == doc_id)
-                .and_then(|st| st.doc.layer(lid))
-                .is_some_and(|l| l.sfx.is_some())
+            app.session.documents().iter().find(|st| st.doc.id == doc_id).and_then(|st| st.doc.layer(lid)).is_some_and(|l| l.sfx.is_some())
         };
 
         if let Some((doc_id, lid)) = active_target {
@@ -504,8 +496,7 @@ mod native {
             Some((st.doc.id, lid, st.doc.pixel_format(), st.doc.resolution_dpi.max(1.0)))
         });
 
-        let gpu_ok = sfx_gpu_preview_ready(app)
-            && parsed_sfx.as_ref().is_some_and(photocraft_engine::cmd::manga_cmds::sfx::sfx_gpu_compatible);
+        let gpu_ok = sfx_gpu_preview_ready(app) && parsed_sfx.as_ref().is_some_and(photocraft_engine::cmd::manga_cmds::sfx::sfx_gpu_compatible);
 
         if let (true, Some(sfx), Some((doc_id, lid, fmt, dpi))) = (gpu_ok, parsed_sfx, target_info) {
             if is_preview {
@@ -561,9 +552,7 @@ mod native {
                 app.manga.sfx_gpu_live_draft = None;
                 app.manga.sfx_gpu_layer_cleared = None;
             }
-            let screentone_restyle_target = (cmd.id == "layer.screentone")
-                .then(|| cmd.params.get("layer").and_then(Value::as_u64).map(LayerId))
-                .flatten();
+            let screentone_restyle_target = (cmd.id == "layer.screentone").then(|| cmd.params.get("layer").and_then(Value::as_u64).map(LayerId)).flatten();
             match app.run(cmd.id, cmd.params) {
                 Ok(v) => {
                     // Live GPU screentone drags only invalidate the layer's `fill_frame` instead
@@ -675,19 +664,14 @@ mod native {
                 );
             } else if app.manga.sfx_screentone_pending_full && !pointer_down {
                 app.manga.sfx_screentone_pending_full = false;
-                let _ = dispatch_sfx_update(
-                    app,
-                    OutCommand::new("sfx.update", json!({ "layer": lid.0, "sfx": sfx, "coalesce": coalesce, "preview": false })),
-                );
+                let _ = dispatch_sfx_update(app, OutCommand::new("sfx.update", json!({ "layer": lid.0, "sfx": sfx, "coalesce": coalesce, "preview": false })));
             }
             return;
         }
         app.manga.sfx_screentone_bound = None;
         app.manga.sfx_screentone_pending_full = false;
         let kake_target = active_kakeami_info(app);
-        if kake_target.is_some()
-            && app.manga.ui.kakeami_ui.synced_layer != kake_target.as_ref().map(|t| (t.doc_id, t.layer_id))
-        {
+        if kake_target.is_some() && app.manga.ui.kakeami_ui.synced_layer != kake_target.as_ref().map(|t| (t.doc_id, t.layer_id)) {
             app.manga.ui.kakeami_ui.active_tab = ToneDockTab::Kakeami;
         }
         // ТЗ-2 Задача 2: the tab row must never rip the ScrollArea wider than the dock — wrap
@@ -749,12 +733,7 @@ mod native {
         let LayerContent::Kakeami(k) = &layer.content else {
             return None;
         };
-        Some(KakeamiTargetInfo {
-            doc_id: BridgeDocId(st.doc.id.0),
-            layer_id: lid,
-            layer: k.clone(),
-            clipped: layer.clipped,
-        })
+        Some(KakeamiTargetInfo { doc_id: BridgeDocId(st.doc.id.0), layer_id: lid, layer: k.clone(), clipped: layer.clipped })
     }
 
     fn render_balloon(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
@@ -796,7 +775,10 @@ mod native {
             app.manga.ui.balloon_gizmo.active_balloon_id = Some(bid);
         }
         let last = dispatch_commands(app, out.commands);
-        if fill_changed && app.manga.ui.balloon_ui.auto_contrast && let Some(id) = active_layer {
+        if fill_changed
+            && app.manga.ui.balloon_ui.auto_contrast
+            && let Some(id) = active_layer
+        {
             recolor_linked_balloon_text(app, id);
         }
         if out.auto_fit_linked_text {
@@ -937,8 +919,12 @@ mod native {
             items.push(info);
         }
 
-        let view_info =
-            PagesViewInfo { items, active_doc_index: active_doc_idx, chapter_folder_name: app.ui.chapter_folder_name.clone(), is_left_dock_split: crate::panels::panel_docking::left_dock_has_split(app) };
+        let view_info = PagesViewInfo {
+            items,
+            active_doc_index: active_doc_idx,
+            chapter_folder_name: app.ui.chapter_folder_name.clone(),
+            is_left_dock_split: crate::panels::panel_docking::left_dock_has_split(app),
+        };
         if let Some(action) = app.manga.ui.pages_panel.render_embedded(ui, &view_info) {
             handle_pages_action(app, &ctx, action);
         }
@@ -1191,20 +1177,12 @@ mod native {
         let gpu_ready = sfx_gpu_preview_ready(app);
         let target = if let Some(st) = app.session.active() {
             let active_layer = st.active_layer.and_then(|id| st.doc.layer(id));
-            let active_is_text = active_text_layer_id(st).is_some()
-                && active_layer.is_some_and(|l| matches!(l.content, LayerContent::Text(_)));
+            let active_is_text = active_text_layer_id(st).is_some() && active_layer.is_some_and(|l| matches!(l.content, LayerContent::Text(_)));
             let active_is_smart = active_layer.is_some_and(|l| matches!(l.content, LayerContent::Smart(_)));
-            let live_override = app
-                .manga
-                .sfx_gpu_live_draft
-                .as_ref()
-                .filter(|(did, lid, _)| *did == st.doc.id && Some(*lid) == st.active_layer)
-                .map(|(_, _, d)| d.clone());
+            let live_override =
+                app.manga.sfx_gpu_live_draft.as_ref().filter(|(did, lid, _)| *did == st.doc.id && Some(*lid) == st.active_layer).map(|(_, _, d)| d.clone());
             let sfx_data = live_override.or_else(|| active_layer.and_then(|l| l.sfx.as_deref().cloned()));
-            let gpu_active = gpu_ready
-                && sfx_data
-                    .as_ref()
-                    .is_none_or(photocraft_engine::cmd::manga_cmds::sfx::sfx_gpu_compatible);
+            let gpu_active = gpu_ready && sfx_data.as_ref().is_none_or(photocraft_engine::cmd::manga_cmds::sfx::sfx_gpu_compatible);
             photocraft_manga_ui::sfx_panel::SfxTargetInfo {
                 doc_id: Some(BridgeDocId(st.doc.id.0)),
                 layer_id: st.active_layer,
@@ -1407,12 +1385,7 @@ mod native {
         app.active_tool() == Tool::Screentone && app.manga.ui.kakeami_ui.active_tab == ToneDockTab::Kakeami
     }
 
-    fn kakeami_view_from<'a>(
-        app: &PhotocraftApp,
-        doc: &'a Document,
-        active_layer: Option<LayerId>,
-        xf: &ViewXform,
-    ) -> KakeamiView<'a> {
+    fn kakeami_view_from<'a>(app: &PhotocraftApp, doc: &'a Document, active_layer: Option<LayerId>, xf: &ViewXform) -> KakeamiView<'a> {
         let tool_is_screentone = app.active_tool() == Tool::Screentone;
         let tab_is_kakeami = app.manga.ui.kakeami_ui.active_tab == ToneDockTab::Kakeami;
         let panel_open = is_panel_active(app, "screentone") && tab_is_kakeami;
@@ -1584,11 +1557,7 @@ mod native {
 
     fn live_sfx_for(app: &PhotocraftApp, doc_id: DocId, active_layer: Option<LayerId>) -> Option<&SfxData> {
         let active_lid = active_layer?;
-        app.manga
-            .sfx_gpu_live_draft
-            .as_ref()
-            .filter(|(d, l, _)| *d == doc_id && *l == active_lid)
-            .map(|(_, _, sfx)| sfx)
+        app.manga.sfx_gpu_live_draft.as_ref().filter(|(d, l, _)| *d == doc_id && *l == active_lid).map(|(_, _, sfx)| sfx)
     }
 
     fn sfx_view_from<'a>(
@@ -1718,12 +1687,7 @@ mod native {
         let px = doc_pt[0].round() as i32;
         let py = doc_pt[1].round() as i32;
         let st = app.session.active()?;
-        st.doc
-            .layers
-            .iter()
-            .rev()
-            .find(|l| l.visible && l.sfx.is_some() && layer_contains_pt(l, px, py))
-            .map(|l| l.id)
+        st.doc.layers.iter().rev().find(|l| l.visible && l.sfx.is_some() && layer_contains_pt(l, px, py)).map(|l| l.id)
     }
 
     /// Captures a fresh SFX draft from the panel, clearing stale per-instance warps and scaling
@@ -1828,12 +1792,7 @@ mod native {
         let screen_span = bw.max(bh) * zoom;
 
         if screen_span < 8.0 || bw < 8.0 || bh < 8.0 {
-            let sel_bounds = app
-                .session
-                .active()
-                .and_then(|st| st.doc.selection.as_ref())
-                .map(|s| s.content_bounds())
-                .filter(|b| !b.is_empty());
+            let sel_bounds = app.session.active().and_then(|st| st.doc.selection.as_ref()).map(|s| s.content_bounds()).filter(|b| !b.is_empty());
             if let Some(b) = sel_bounds {
                 sfx_create_from_rect(app, [b.x0 as f64, b.y0 as f64, b.x1 as f64, b.y1 as f64], false);
             } else {
@@ -1961,10 +1920,7 @@ mod native {
                 let w = f64::from(frame.width()).max(1.0);
                 let h = f64::from(frame.height()).max(1.0);
                 let norm = |p: [f64; 2]| -> [f32; 2] {
-                    [
-                        ((p[0] - f64::from(frame.x0)) / w).clamp(0.0, 1.0) as f32,
-                        ((p[1] - f64::from(frame.y0)) / h).clamp(0.0, 1.0) as f32,
-                    ]
+                    [((p[0] - f64::from(frame.x0)) / w).clamp(0.0, 1.0) as f32, ((p[1] - f64::from(frame.y0)) / h).clamp(0.0, 1.0) as f32]
                 };
                 cfg.grad_axis_start = Some(norm(start));
                 cfg.grad_axis_end = Some(norm(end));
@@ -2083,7 +2039,14 @@ mod native {
         let mxf = to_manga_xf(xf);
         if !is_kakeami_mode_active(app) {
             let panel_showing = is_panel_active(app, "screentone") || app.active_tool() == Tool::Screentone;
-            let sview = GizmoView { panel_showing, doc: &st.doc, doc_id: BridgeDocId(st.doc.id.0), active_layer: st.active_layer, xf: &mxf, metrics: gizmo_metrics(app) };
+            let sview = GizmoView {
+                panel_showing,
+                doc: &st.doc,
+                doc_id: BridgeDocId(st.doc.id.0),
+                active_layer: st.active_layer,
+                xf: &mxf,
+                metrics: gizmo_metrics(app),
+            };
             if let Some(c) = comic_screentone_gizmo::hover_cursor(&sview, &app.manga.ui.screentone_ui, &app.manga.ui.screentone_gizmo, xf.to_doc(cursor_scr)) {
                 return Some(c);
             }
@@ -2116,7 +2079,14 @@ mod native {
         let mxf = to_manga_xf(xf);
         if !is_kakeami_mode_active(app) {
             let panel_showing = is_panel_active(app, "screentone") || app.active_tool() == Tool::Screentone;
-            let sview = GizmoView { panel_showing, doc: &st.doc, doc_id: BridgeDocId(st.doc.id.0), active_layer: st.active_layer, xf: &mxf, metrics: gizmo_metrics(app) };
+            let sview = GizmoView {
+                panel_showing,
+                doc: &st.doc,
+                doc_id: BridgeDocId(st.doc.id.0),
+                active_layer: st.active_layer,
+                xf: &mxf,
+                metrics: gizmo_metrics(app),
+            };
             comic_screentone_gizmo::draw(painter, &sview, &app.manga.ui.screentone_ui, &app.manga.ui.screentone_gizmo);
         }
         let kview = kakeami_view_from(app, &st.doc, st.active_layer, xf);
@@ -2138,14 +2108,7 @@ mod native {
             && layer.visible
             && photocraft_engine::cmd::manga_cmds::sfx::sfx_gpu_compatible(live_sfx)
         {
-            crate::canvas::sfx_gpu_preview::paint(
-                painter,
-                xf.rect,
-                *xf,
-                live_sfx.clone(),
-                st.doc.resolution_dpi.max(1.0),
-                layer.opacity,
-            );
+            crate::canvas::sfx_gpu_preview::paint(painter, xf.rect, *xf, live_sfx.clone(), st.doc.resolution_dpi.max(1.0), layer.opacity);
         }
         let live_sfx = live_sfx_for(app, st.doc.id, st.active_layer);
         let sfx_v = sfx_view_from(&st.doc, st.active_layer, live_sfx, app.active_tool() == Tool::Sfx, is_panel_active(app, "sfx"), xf, gizmo_metrics(app));
@@ -2299,10 +2262,7 @@ mod native {
         //    canvas caches have caught up with the committed revision (or no deferred redraw is
         //    running), so the cleared layer pixels never show for a frame.
         if let Some((doc_id, layer_id, rev)) = app.manga.sfx_gpu_handoff_pending {
-            let cache_ready = app
-                .canvases
-                .get(&(doc_id, crate::canvas::GPU_OUTPUT))
-                .is_some_and(|c| c.revision >= rev);
+            let cache_ready = app.canvases.get(&(doc_id, crate::canvas::GPU_OUTPUT)).is_some_and(|c| c.revision >= rev);
             if cache_ready || !app.redraws.contains_key(&doc_id) {
                 app.manga.sfx_gpu_handoff_pending = None;
                 if app.manga.sfx_gpu_live_draft.as_ref().is_some_and(|(d, l, _)| *d == doc_id && *l == layer_id) {
@@ -2332,12 +2292,7 @@ mod native {
                 // pixels were cleared for the GPU preview and the committed surface may not have
                 // reached the canvas caches yet (REFRESH_DEFERRED). Defer the overlay handoff
                 // (handled at step 0 above), so the `БАМ!` lettering never blinks/empties.
-                let rev = app
-                    .session
-                    .documents()
-                    .iter()
-                    .find(|st| st.doc.id == done.doc_id)
-                    .map_or(0, |st| st.revision);
+                let rev = app.session.documents().iter().find(|st| st.doc.id == done.doc_id).map_or(0, |st| st.revision);
                 app.manga.sfx_gpu_handoff_pending = Some((done.doc_id, done.layer_id, rev));
             }
             ctx.request_repaint();
@@ -2353,18 +2308,9 @@ mod native {
         if app.manga.ui.sfx_panel.pending_full_render && !pointer_down && !popup_open {
             app.manga.ui.sfx_panel.pending_full_render = false;
             if let Some((doc_id, layer_id)) = app.manga.ui.sfx_panel.pending_full_target.take() {
-                let live = app
-                    .manga
-                    .sfx_gpu_live_draft
-                    .as_ref()
-                    .filter(|(d, l, _)| d.0 == doc_id.0 && *l == layer_id)
-                    .map(|(_, _, sfx)| sfx.clone());
+                let live = app.manga.sfx_gpu_live_draft.as_ref().filter(|(d, l, _)| d.0 == doc_id.0 && *l == layer_id).map(|(_, _, sfx)| sfx.clone());
                 let sfx = live.or_else(|| {
-                    app.session
-                        .active()
-                        .filter(|st| st.doc.id.0 == doc_id.0)
-                        .and_then(|st| st.doc.layer(layer_id))
-                        .and_then(|l| l.sfx.as_deref().cloned())
+                    app.session.active().filter(|st| st.doc.id.0 == doc_id.0).and_then(|st| st.doc.layer(layer_id)).and_then(|l| l.sfx.as_deref().cloned())
                 });
                 if let Some(sfx) = sfx {
                     let coalesce = format!("sfx-panel:{}:{}", doc_id.0, layer_id.0);
@@ -2508,10 +2454,11 @@ mod native {
                 has_selection: self.has_selection,
                 tool_name: self.tool_name,
                 is_desktop: true,
-                screentone_target: self
-                    .screentone_target
-                    .as_ref()
-                    .map(|target| ScreentoneTargetInfo { doc_id: target.doc_id, layer_id: target.layer_id, spec: target.spec.clone() }),
+                screentone_target: self.screentone_target.as_ref().map(|target| ScreentoneTargetInfo {
+                    doc_id: target.doc_id,
+                    layer_id: target.layer_id,
+                    spec: target.spec.clone(),
+                }),
                 balloon_fit_mode: self.balloon_fit_mode,
                 sfx_target: self.sfx_target.clone(),
             }
@@ -2524,9 +2471,9 @@ mod native {
         let doc_id = Some(BridgeDocId(st.doc.id.0));
         let doc = Some(st.doc.clone());
         let active_layer = st.active_layer;
-        let sfx_target = doc_id.zip(active_layer).and_then(|(did, lid)| {
-            doc.as_deref().and_then(|d| d.layer(lid)).and_then(|l| l.sfx.as_deref().cloned()).map(|sfx| (did, lid, sfx))
-        });
+        let sfx_target = doc_id
+            .zip(active_layer)
+            .and_then(|(did, lid)| doc.as_deref().and_then(|d| d.layer(lid)).and_then(|l| l.sfx.as_deref().cloned()).map(|sfx| (did, lid, sfx)));
         Some(CapsuleFrame {
             doc_id,
             doc,
@@ -2540,8 +2487,20 @@ mod native {
         })
     }
 
+    /// Fetch the flat AI preset list for the capsule once (local choices and bridge presets).
+    fn refresh_capsule_ai_presets(app: &mut PhotocraftApp) {
+        if app.manga.ui.canvas_capsule.ai_presets_loaded {
+            return;
+        }
+        app.manga.ui.canvas_capsule.ai_presets_loaded = true;
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Ok(value) = app.run("ai.bridges.list", json!({})) {
+            app.manga.ui.canvas_capsule.ai_presets = comic_canvas_capsule::ai_presets_from_listing(&value);
+        }
+    }
+
     /// Applies a capsule's deferred output. Shared by the standalone capsule and the Nakama island.
-    fn apply_capsule_output(app: &mut PhotocraftApp, out: comic_canvas_capsule::CapsuleOutput) {
+    fn apply_capsule_output(app: &mut PhotocraftApp, ctx: &egui::Context, out: comic_canvas_capsule::CapsuleOutput) {
         if let Some(pending) = out.sfx_preview_pending {
             app.manga.ui.sfx_panel.pending_full_render = true;
             app.manga.ui.sfx_panel.pending_full_target = Some(pending);
@@ -2557,6 +2516,13 @@ mod native {
             #[cfg(not(target_arch = "wasm32"))]
             let _ = crate::retouch_ui::remove_selection(app);
             // The native retouch helper is desktop-only; the browser ignores this capsule action.
+        }
+        if let Some(url) = out.ai_configure_url.clone() {
+            if url.is_empty() {
+                let _ = crate::prefs::prefs_ui::open_preferences(app, "plugIns");
+            } else {
+                crate::links::open(app, ctx, &url);
+            }
         }
         if out.open_screentone_panel {
             let _ = app.run("window.panel.activate", json!({ "panel": "screentone" }));
@@ -3003,10 +2969,11 @@ mod native {
             || app.manga.ui.screentone_gizmo.has_active_drag()
             || app.manga.ui.balloon_gizmo.drag.is_some();
         // Only the joined island needs the capsule context; every other placement stays cheap.
-        let embed_candidate = dock.mode == NakamaDockMode::FloatingJoinedIsland
-            && !dock.collapsed
-            && app.session.seam_flags().canvas_capsule
-            && app.ui.panels.canvas_capsule;
+        let embed_candidate =
+            dock.mode == NakamaDockMode::FloatingJoinedIsland && !dock.collapsed && app.session.seam_flags().canvas_capsule && app.ui.panels.canvas_capsule;
+        if embed_candidate {
+            refresh_capsule_ai_presets(app);
+        }
         let frame = if embed_candidate { build_capsule_frame(app) } else { None };
         let embed = frame.as_ref().is_some_and(|frame| comic_canvas_capsule::has_active_context(&frame.view()));
         let view = NakamaView {
@@ -3033,8 +3000,7 @@ mod native {
             Some(frame) => {
                 let capsule_view = frame.view();
                 let mut cb = AppCapsuleCallbacks { app };
-                let mut render =
-                    |ui: &mut egui::Ui| comic_canvas_capsule::show_embedded(ui, &mut capsule_state, &mut tone, &capsule_view, &mut cb);
+                let mut render = |ui: &mut egui::Ui| comic_canvas_capsule::show_embedded(ui, &mut capsule_state, &mut tone, &capsule_view, &mut cb);
                 let capsule: Option<&mut dyn FnMut(&mut egui::Ui) -> comic_canvas_capsule::CapsuleOutput> = Some(&mut render);
                 nakama_dock::show(ctx, &mut config, &view, capsule)
             }
@@ -3049,7 +3015,7 @@ mod native {
         app.manga.ui.canvas_capsule = capsule_state;
         app.manga.ui.screentone_ui = tone;
         if let Some(capsule_out) = out.capsule {
-            apply_capsule_output(app, capsule_out);
+            apply_capsule_output(app, ctx, capsule_out);
         }
         apply_nakama_actions(app, out.actions);
         if out.config_changed || out.drag_stopped {
@@ -3074,6 +3040,7 @@ mod native {
         {
             return;
         }
+        refresh_capsule_ai_presets(app);
         let Some(frame) = build_capsule_frame(app) else { return };
         let view = frame.view();
         let mut capsule = std::mem::take(&mut app.manga.ui.canvas_capsule);
@@ -3088,7 +3055,7 @@ mod native {
         };
         app.manga.ui.canvas_capsule = capsule;
         app.manga.ui.screentone_ui = tone;
-        apply_capsule_output(app, out);
+        apply_capsule_output(app, ctx, out);
     }
 
     fn show_layer_search(app: &mut PhotocraftApp, ctx: &egui::Context) {
@@ -3229,11 +3196,7 @@ mod native {
             && let LayerContent::Shape(sh) = &layer.content
             && let Some(LiveShape::BalloonGroup { group }) = &sh.live
         {
-            let b = group
-                .items
-                .iter()
-                .find(|b| Some(b.id) == app.manga.ui.balloon_gizmo.active_balloon_id)
-                .or_else(|| group.items.first())?;
+            let b = group.items.iter().find(|b| Some(b.id) == app.manga.ui.balloon_gizmo.active_balloon_id).or_else(|| group.items.first())?;
             return Some((active, b.id, b.text_fit_mode));
         }
         st.doc.layers.iter().rev().filter(|l| l.visible).find_map(|layer| {
@@ -3401,18 +3364,16 @@ mod native {
         let LayerContent::Text(t) = &layer.content else { return None };
         let (ox, oy) = (t.transform.m[4], t.transform.m[5]);
         match &t.shape {
-            photocraft_doc::text::TextShape::Box { x, y, width, height } => Some([ox + f64::from(*x) + f64::from(*width) * 0.5, oy + f64::from(*y) + f64::from(*height) * 0.5]),
+            photocraft_doc::text::TextShape::Box { x, y, width, height } => {
+                Some([ox + f64::from(*x) + f64::from(*width) * 0.5, oy + f64::from(*y) + f64::from(*height) * 0.5])
+            }
             _ => Some([ox, oy]),
         }
     }
 
     fn preset_orientation_str(raw: &str) -> &'static str {
         let trimmed = raw.trim();
-        if trimmed.eq_ignore_ascii_case("vertical") || trimmed.eq_ignore_ascii_case("vrtc") {
-            "vertical"
-        } else {
-            "horizontal"
-        }
+        if trimmed.eq_ignore_ascii_case("vertical") || trimmed.eq_ignore_ascii_case("vrtc") { "vertical" } else { "horizontal" }
     }
 
     /// "Open / Send to TypeR" on a selected balloon with no linked text: bind an existing text
@@ -3627,7 +3588,7 @@ mod native {
         Some(synthetic_bubble_selection(chamber.rect, chamber.is_rect))
     }
 
-    fn balloon_of<'a>(st: &'a DocState, blid: LayerId, bid: u32) -> Option<&'a LiveBalloon> {
+    fn balloon_of(st: &DocState, blid: LayerId, bid: u32) -> Option<&LiveBalloon> {
         let layer = st.doc.layer(blid)?;
         let LayerContent::Shape(sh) = &layer.content else { return None };
         let Some(LiveShape::BalloonGroup { group }) = &sh.live else { return None };
@@ -3692,9 +3653,14 @@ mod native {
         let LayerContent::Text(t) = &layer.content else { return None };
         let rect = match &t.shape {
             photocraft_doc::text::TextShape::Box { x, y, width, height } => {
-                let x0 = f64::from(t.transform.m[4]) + f64::from(*x);
-                let y0 = f64::from(t.transform.m[5]) + f64::from(*y);
-                photocraft_geom::Rect::new(x0.round() as i32, y0.round() as i32, (x0 + f64::from(*width)).round() as i32, (y0 + f64::from(*height)).round() as i32)
+                let x0 = t.transform.m[4] + f64::from(*x);
+                let y0 = t.transform.m[5] + f64::from(*y);
+                photocraft_geom::Rect::new(
+                    x0.round() as i32,
+                    y0.round() as i32,
+                    (x0 + f64::from(*width)).round() as i32,
+                    (y0 + f64::from(*height)).round() as i32,
+                )
             }
             _ => layer.surface().map(|s| s.content_bounds()).filter(|b| !b.is_empty()).unwrap_or_else(|| {
                 let x = t.transform.m[4].round() as i32;
@@ -4124,11 +4090,7 @@ mod native {
                 _ => None,
             });
             let box_or_area = matches!(shape, Some(photocraft_doc::text::TextShape::Box { .. } | photocraft_doc::text::TextShape::Area { .. }));
-            (
-                linked_balloon_is_dark(app, target_id) || text_inside_balloon_dark(app, target_id),
-                text_is_balloon_linked(app, target_id),
-                box_or_area,
-            )
+            (linked_balloon_is_dark(app, target_id) || text_inside_balloon_dark(app, target_id), text_is_balloon_linked(app, target_id), box_or_area)
         });
         if app.manga.ui.balloon_ui.auto_contrast && on_dark_balloon && typesetter_text_is_dark(preset.text_color) {
             hex = "#ffffffff".into();
@@ -4529,22 +4491,15 @@ mod native {
             let Some(layer) = st.doc.layer(LayerId(ed.layer)) else { return false };
             let LayerContent::Text(t) = &layer.content else { return false };
             let current_size = t.char_runs().first().map(|r| r.style.size_pt).filter(|s| s.is_finite() && *s > 0.0);
-            let current_leading = t
-                .char_runs()
-                .first()
-                .and_then(|r| r.style.leading_pt)
-                .filter(|s| s.is_finite() && *s > 0.0)
-                .or_else(|| current_size.map(|s| s * 1.2));
+            let current_leading =
+                t.char_runs().first().and_then(|r| r.style.leading_pt).filter(|s| s.is_finite() && *s > 0.0).or_else(|| current_size.map(|s| s * 1.2));
             let char_count = t.text.chars().count();
             // Keep the layer's own point size: a 150 pt layer on a 72 dpi scan must not be reset
             // to the TypeR line's small preset just because TypeR owns the insertion.
             let box_rect = match &t.shape {
-                photocraft_doc::text::TextShape::Box { x, y, width, height } => Some([
-                    (t.transform.m[4] + f64::from(*x)) as f32,
-                    (t.transform.m[5] + f64::from(*y)) as f32,
-                    *width,
-                    *height,
-                ]),
+                photocraft_doc::text::TextShape::Box { x, y, width, height } => {
+                    Some([(t.transform.m[4] + f64::from(*x)) as f32, (t.transform.m[5] + f64::from(*y)) as f32, *width, *height])
+                }
                 _ => None,
             };
             let center = text_layer_center(layer);
@@ -4692,11 +4647,7 @@ mod native {
             let active_balloon = active_visible_balloon_group(st);
             let active_text = if selection.is_none() { active_text_layer_target(st) } else { None };
             // Priority 4: the balloon under the cursor, then a detected raster bubble.
-            let vector = if selection.is_none() && active_balloon.is_none() && active_text.is_none() {
-                balloon_group_at(st, anchor)
-            } else {
-                None
-            };
+            let vector = if selection.is_none() && active_balloon.is_none() && active_text.is_none() { balloon_group_at(st, anchor) } else { None };
             let detected_raster = if selection.is_none() && active_balloon.is_none() && active_text.is_none() && vector.is_none() {
                 typesetter_adapter::detect_speech_bubble_bounds(&app.manga.ui.typesetter.state, &st.doc, anchor)
             } else {
@@ -4737,9 +4688,7 @@ mod native {
                     (!b.is_empty()).then(|| rect_box(b))
                 })
             });
-            let fit_surface = selection
-                .clone()
-                .or_else(|| box_target.then(|| ordered.first().and_then(|c| fit_surface_for_chamber(st, c))).flatten());
+            let fit_surface = selection.clone().or_else(|| box_target.then(|| ordered.first().and_then(|c| fit_surface_for_chamber(st, c))).flatten());
             let source_balloon_layer = active_balloon.as_ref().map(|(id, _)| *id).or_else(|| vector.as_ref().map(|(id, _)| *id));
             let dark = match &selection {
                 Some(sel) => {
@@ -5064,13 +5013,8 @@ mod native {
             let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), Services::default());
             app.run("file.new", json!({ "width": 256, "height": 256 })).unwrap();
 
-            for (id, title) in [
-                ("sfx", "SFX"),
-                ("balloon", "Balloons"),
-                ("linework", "Linework"),
-                ("screentone", "Screentones"),
-                ("typesetter", "TypeR Manga"),
-            ] {
+            for (id, title) in [("sfx", "SFX"), ("balloon", "Balloons"), ("linework", "Linework"), ("screentone", "Screentones"), ("typesetter", "TypeR Manga")]
+            {
                 assert!(MANGA_PANELS.iter().any(|p| p.0 == id && p.1 == title), "{id}/{title} must be a manga dock tab");
                 assert!(panel_owns(id), "{id} must be owned by the manga seam");
                 assert_eq!(panel_group(id), Some(Group::Manga));
@@ -5138,13 +5082,7 @@ mod native {
             sfx_canvas_press(&mut app, [100.0, 100.0]);
 
             let st = app.session.active().unwrap();
-            let data = st
-                .doc
-                .layers
-                .iter()
-                .filter_map(|l| l.sfx.as_deref())
-                .next()
-                .expect("one SFX layer on the large canvas");
+            let data = st.doc.layers.iter().filter_map(|l| l.sfx.as_deref()).next().expect("one SFX layer on the large canvas");
             assert!(data.size_pt > 54.0 * 5.0, "size_pt must scale with the document: {}", data.size_pt);
             assert_eq!(data.free_transform.corners, [[0.0; 2]; 4]);
             assert_eq!(data.free_transform.perspective_x, 0.0);
@@ -5224,11 +5162,7 @@ mod native {
             let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), Services::default());
             app.run("file.new", json!({ "width": 256, "height": 256 })).unwrap();
             let sel = [40.0_f64, 60.0, 200.0, 140.0];
-            app.run(
-                "select.rect",
-                json!({ "x": sel[0], "y": sel[1], "width": sel[2] - sel[0], "height": sel[3] - sel[1] }),
-            )
-            .unwrap();
+            app.run("select.rect", json!({ "x": sel[0], "y": sel[1], "width": sel[2] - sel[0], "height": sel[3] - sel[1] })).unwrap();
 
             let click = [10.0_f64, 10.0];
             assert!(!sfx_canvas_down(&mut app, click, egui::Modifiers::NONE));
@@ -5248,18 +5182,18 @@ mod native {
         /// The top Options Bar renders its mode selector and switching a mode updates the SFX draft.
         #[test]
         fn manga_sfx_options_bar_renders_and_switches_mode() {
-            use egui_kittest::kittest::Queryable;
             use egui_kittest::Harness;
+            use egui_kittest::kittest::Queryable;
             use photocraft_doc::sfx::SfxWarpMode;
 
             let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), Services::default());
             app.run("file.new", json!({ "width": 256, "height": 256 })).unwrap();
             app.manga.ui.sfx_panel.draft.warp_mode = SfxWarpMode::FreeTransform;
 
-            let mut h = Harness::builder().with_size(egui::vec2(900.0, 110.0)).with_max_steps(6).build_ui_state(
-                |ui, app: &mut PhotocraftApp| sfx_options_bar(app, ui),
-                app,
-            );
+            let mut h = Harness::builder()
+                .with_size(egui::vec2(900.0, 110.0))
+                .with_max_steps(6)
+                .build_ui_state(|ui, app: &mut PhotocraftApp| sfx_options_bar(app, ui), app);
             PhotocraftApp::setup_context(&h.ctx, Default::default());
             h.run_steps(2);
             assert!(h.query_by_label("SFX Mode:").is_some(), "the mode selector is labelled");
@@ -5346,8 +5280,8 @@ mod native {
         #[test]
         fn manga_dock_tab_switching_renders_controls_without_panic() {
             use egui::accesskit::Role;
-            use egui_kittest::kittest::Queryable as _;
             use egui_kittest::Harness;
+            use egui_kittest::kittest::Queryable as _;
 
             let _ = photocraft_text::shared();
             let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), Services::default());
@@ -5494,11 +5428,8 @@ mod native {
             let created = app.run("shape.balloon.create", json!({ "balloon": ellipse_balloon(9, [100.0, 100.0, 200.0, 140.0]) })).unwrap();
             let shape_id = created["layer"].as_u64().unwrap();
             app.run("shape.edit", json!({ "layer": shape_id, "fill": "#000000" })).unwrap();
-            app.run(
-                "type.create",
-                json!({ "text": "Hello", "font": "Inter", "size": 14.0, "box": [110.0, 110.0, 180.0, 120.0], "color": "#000000ff" }),
-            )
-            .unwrap();
+            app.run("type.create", json!({ "text": "Hello", "font": "Inter", "size": 14.0, "box": [110.0, 110.0, 180.0, 120.0], "color": "#000000ff" }))
+                .unwrap();
             let (text_id, _) = newest_text_layer(&app);
             link_balloon_to_text_layer(&mut app, LayerId(shape_id), 9, text_id);
             app.run("layer.select", json!({ "layer": text_id })).unwrap();
@@ -5780,11 +5711,7 @@ mod native {
             let Some(LiveShape::BalloonGroup { group }) = &sh.live else { panic!("expected balloon group") };
             let tid = group.items[0].linked_text_layer.expect("TypeR links the new text at once");
             let LayerContent::Text(t) = &st.doc.layer(tid).unwrap().content else { panic!("expected text") };
-            assert!(
-                matches!(t.shape, photocraft_doc::text::TextShape::Area { .. }),
-                "Contour makes area text, got {:?}",
-                t.shape
-            );
+            assert!(matches!(t.shape, photocraft_doc::text::TextShape::Area { .. }), "Contour makes area text, got {:?}", t.shape);
             let body = group.items[0].text_area_path();
             let (bx0, by0, bx1, by1) = body.control_bounds().expect("body contour bounds");
             let photocraft_doc::text::TextShape::Area { path } = &t.shape else { unreachable!() };
@@ -5880,10 +5807,7 @@ mod native {
                 other => panic!("a selection target creates box text, got {other:?}"),
             };
             let bottom = t.transform.m[5] + f64::from(h_box);
-            assert!(
-                bottom <= 390.0,
-                "the lettering box stays in the bubble body, not at the 760 px tail tip: bottom {bottom}, box {w_box}x{h_box}"
-            );
+            assert!(bottom <= 390.0, "the lettering box stays in the bubble body, not at the 760 px tail tip: bottom {bottom}, box {w_box}x{h_box}");
             assert!(t.transform.m[5] >= 140.0, "the box starts inside the body: {}", t.transform.m[5]);
         }
 
@@ -5917,17 +5841,11 @@ mod native {
             let st = app.session.active().unwrap();
             let LayerContent::Text(t) = &st.doc.layer(LayerId(text_id)).unwrap().content else { panic!("expected text") };
             assert_eq!(t.text, "Hi");
-            let photocraft_doc::text::TextShape::Box { width, height, .. } = &t.shape else {
-                panic!("the box stays paragraph text, got {:?}", t.shape)
-            };
+            let photocraft_doc::text::TextShape::Box { width, height, .. } = &t.shape else { panic!("the box stays paragraph text, got {:?}", t.shape) };
             assert!((*width - 180.0).abs() < 0.5 && (*height - 120.0).abs() < 0.5, "the box keeps its frame: {width}x{height}");
             assert!((t.transform.m[4] - 300.0).abs() < 0.5, "box x stays at 300, got {}", t.transform.m[4]);
             assert!((t.transform.m[5] - 400.0).abs() < 0.5, "box y stays at 400, got {}", t.transform.m[5]);
-            assert!(
-                (t.runs[0].style.size_pt - 150.0).abs() < 0.5,
-                "the layer's 150 pt size is preserved, got {}",
-                t.runs[0].style.size_pt
-            );
+            assert!((t.runs[0].style.size_pt - 150.0).abs() < 0.5, "the layer's 150 pt size is preserved, got {}", t.runs[0].style.size_pt);
             // The box is inside the balloon but deliberately not relinked: `shape.balloon.update`
             // would refit it to the safe rect and move the frame this fix preserves.
             let layer = st.doc.layer(LayerId(text_id)).unwrap();
@@ -6033,10 +5951,8 @@ mod native {
             app.manga.ui.nakama_dock.collapsed = true;
             assert!(nakama_dock_visible(&app));
 
-            let item = crate::menus::menu_items(&app)
-                .into_iter()
-                .find(|item| item.id == "window.panel.nakamaDock")
-                .expect("Window > Nakama Dock must be listed");
+            let item =
+                crate::menus::menu_items(&app).into_iter().find(|item| item.id == "window.panel.nakamaDock").expect("Window > Nakama Dock must be listed");
             assert!(item.enabled, "the toggle is always available");
             assert_eq!(item.checked, Some(true), "the checkmark follows the dock");
 
@@ -6077,7 +5993,6 @@ mod native {
             app.manga.ui.nakama_dock.collapsed = true;
             assert!(!capsule_is_embedded_in_island(&app), "the folded tab must not mute the standalone capsule");
         }
-
 
         #[test]
         fn canvas_pointer_in_kakeami_tab_never_creates_screentone_layer() {
@@ -6137,7 +6052,6 @@ mod native {
             assert!((k.origin.0 - 35.0).abs() < 0.5 && (k.origin.1 - 25.0).abs() < 0.5, "got {:?}", k.origin);
         }
 
-
         #[test]
         fn set_docking_group_closes_group_when_only_non_first_tab_is_open() {
             let mut app = new_balloon_app();
@@ -6156,8 +6070,6 @@ mod native {
                 "closing Group::Manga must close sfx even when members.first() (balloon) is absent"
             );
         }
-
-
 
         fn select_workspace(app: &mut PhotocraftApp, ctx: &egui::Context, name: &str) {
             crate::menus::invoke(app, ctx, "window.workspace.select", json!({ "name": name })).unwrap();
@@ -6302,7 +6214,6 @@ mod native {
             snapshot_manga_workspace(&app, &mut saved);
             assert!(saved.get("mangaRooms").is_none(), "snapshots no longer carry a second room registry");
         }
-
     }
 }
 

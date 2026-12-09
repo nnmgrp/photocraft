@@ -11,6 +11,10 @@ pub(crate) fn check(app: &mut PhotocraftApp, _ctx: &egui::Context, _params: Valu
 }
 
 pub(crate) fn tick(app: &mut PhotocraftApp, _ctx: &egui::Context) {
+    // Automatic checks are disabled in the manga fork, but the preference still gates the tick.
+    if !app.session.prefs().general.automatically_check_updates {
+        return;
+    }
     app.services.last_update = None;
 }
 

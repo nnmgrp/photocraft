@@ -20,9 +20,160 @@ use super::{
     Document, EngineError, LayerId, PixelFormat, Rect, Region, Result, SampleLayers, Session, Stroke, Surface, Value, alpha_index, bad, clamp_samples,
     composite_region, damage_json, flag, json, parse_brush, reject_huge_stroke, targets_pixels,
 };
+use photocraft_color::SampleType;
 use photocraft_doc::Layer;
+use photocraft_ml::MlError;
+#[cfg(not(target_arch = "wasm32"))]
+use photocraft_ml::backend::{AiBackend, RunRequest};
+#[cfg(not(target_arch = "wasm32"))]
+use photocraft_ml::http_bridge::HttpBridge;
+use photocraft_ml::inpaint::{Colours, LAMA, LAMA_QUALITY, Options, Request as MlRequest, fill_with};
+#[cfg(not(target_arch = "wasm32"))]
+use photocraft_ml::lama_serve::LamaServeClient;
 
 const CMD: &str = "paint.remove";
+
+/// Which fill the command runs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Model {
+    /// Local LaMa if installed, else the first enabled bridge, else the patch fill.
+    Auto,
+    Patch,
+    Lama,
+    Bridge {
+        bridge: String,
+        preset: String,
+    },
+}
+
+fn parse_model(p: &Value) -> Result<Model> {
+    let text = match p.get("model") {
+        None | Some(Value::Null) => "auto",
+        Some(Value::String(m)) => m.as_str(),
+        Some(_) => return Err(bad(CMD, "`model` must be a string")),
+    };
+    match text {
+        "auto" => Ok(Model::Auto),
+        "patch" => Ok(Model::Patch),
+        "lama" => Ok(Model::Lama),
+        other => match other.strip_prefix("bridge:").and_then(|rest| rest.split_once(':')) {
+            Some((bridge, preset)) if !bridge.is_empty() && !preset.is_empty() => Ok(Model::Bridge { bridge: bridge.to_string(), preset: preset.to_string() }),
+            _ => Err(bad(CMD, format!("unknown model `{other}` (use \"auto\", \"patch\", \"lama\" or \"bridge:<id>:<preset>\")"))),
+        },
+    }
+}
+
+/// The AI configuration captured from the preferences before the job starts.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+struct AiSettings {
+    lama_binary: String,
+    lama_model: String,
+    bridges: Vec<photocraft_ml::backend::BridgeConfig>,
+}
+
+impl AiSettings {
+    fn from_session(s: &Session) -> Self {
+        let prefs = &s.prefs().plug_ins;
+        Self {
+            lama_binary: prefs.ai_lama_binary.clone(),
+            lama_model: prefs.ai_lama_model.clone(),
+            bridges: prefs
+                .ai_bridges
+                .iter()
+                .map(|b| photocraft_ml::backend::BridgeConfig { id: b.id.clone(), name: b.name.clone(), url: b.url.clone(), enabled: b.enabled })
+                .collect(),
+        }
+    }
+}
+
+/// A backend that can run one model-sized crop.
+#[cfg(not(target_arch = "wasm32"))]
+enum ActiveBackend {
+    Lama(LamaServeClient),
+    Bridge { client: Box<HttpBridge>, preset: String },
+}
+
+/// On the web build no process or socket backend exists; `auto` keeps the patch fill.
+#[cfg(target_arch = "wasm32")]
+#[allow(dead_code)]
+enum ActiveBackend {
+    Unsupported,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl ActiveBackend {
+    fn run(
+        &mut self,
+        side: usize,
+        rgb: &[f32],
+        mask: &[f32],
+        prompt: Option<&str>,
+        ctl: &photocraft_raster::Interrupt,
+    ) -> std::result::Result<Vec<f32>, MlError> {
+        match self {
+            ActiveBackend::Lama(client) => client.run(side, rgb, mask, ctl),
+            ActiveBackend::Bridge { client, preset } => client.run(&RunRequest { preset, prompt, side, rgb, mask }, ctl).map(|out| out.rgb),
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+impl ActiveBackend {
+    fn run(
+        &mut self,
+        _side: usize,
+        _rgb: &[f32],
+        _mask: &[f32],
+        _prompt: Option<&str>,
+        _ctl: &photocraft_raster::Interrupt,
+    ) -> std::result::Result<Vec<f32>, MlError> {
+        Err(MlError::Unsupported)
+    }
+}
+
+/// The backend the plan names. `Ok(None)` is an `auto` fill with nothing configured.
+#[cfg(not(target_arch = "wasm32"))]
+fn active_backend(plan: &Plan, ai: &AiSettings) -> std::result::Result<Option<ActiveBackend>, MlError> {
+    match &plan.model {
+        Model::Patch => Ok(None),
+        Model::Lama => Ok(Some(ActiveBackend::Lama(LamaServeClient::resolve(&ai.lama_binary, &ai.lama_model)?))),
+        Model::Bridge { bridge, preset } => {
+            let config = ai
+                .bridges
+                .iter()
+                .find(|b| b.id == *bridge)
+                .cloned()
+                .ok_or_else(|| MlError::NotConfigured(format!("no bridge `{bridge}` in Preferences › Plug-ins")))?;
+            let client = HttpBridge::connect(config)?;
+            Ok(Some(ActiveBackend::Bridge { client: Box::new(client), preset: preset.clone() }))
+        }
+        Model::Auto => {
+            if let Ok(client) = LamaServeClient::resolve(&ai.lama_binary, &ai.lama_model) {
+                return Ok(Some(ActiveBackend::Lama(client)));
+            }
+            for config in ai.bridges.iter().filter(|b| b.enabled) {
+                match HttpBridge::connect(config.clone()) {
+                    Ok(client) => {
+                        let preset = client.capabilities().presets.first().map(|p| p.id.clone());
+                        if let Some(preset) = preset {
+                            return Ok(Some(ActiveBackend::Bridge { client: Box::new(client), preset }));
+                        }
+                    }
+                    Err(error) => log::debug!("AI bridge `{}` is unavailable: {error}", config.id),
+                }
+            }
+            Ok(None)
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn active_backend(plan: &Plan, _ai: &AiSettings) -> std::result::Result<Option<ActiveBackend>, MlError> {
+    match &plan.model {
+        Model::Patch | Model::Auto => Ok(None),
+        _ => Err(MlError::Unsupported),
+    }
+}
 
 /// The History step of an applied removal, as Photoshop names it (#12541). The job and its
 /// progress keep the command's label.
@@ -60,6 +211,15 @@ struct Plan {
     all_layers: bool,
     /// The fill goes to a new layer above the target instead of into it.
     new_layer: bool,
+    model: Model,
+    /// LaMa at 1024 instead of 512.
+    quality_high: bool,
+    restore_detail: bool,
+    prompt: Option<String>,
+    /// The active selection is the hole (the capsule's "AI Remove"), not the strokes.
+    selection: bool,
+    /// Name of the new layer (`edit.generativeFill`), instead of "Remove tool edits".
+    name: Option<String>,
 }
 
 /// The stroke's bounding box (points ± the brush radius), before any coverage is rendered.
@@ -117,24 +277,40 @@ fn parse_strokes(s: &Session, p: &Value) -> Result<(Vec<Stroke>, Option<LayerId>
 }
 
 fn plan(s: &Session, p: &Value) -> Result<Plan> {
-    let (strokes, id) = parse_strokes(s, p)?;
+    let model = parse_model(p)?;
     let d = s.active().ok_or(EngineError::NoDocument)?;
     let canvas = d.doc.bounds();
-    let bounds = strokes.iter().map(stroke_bounds).reduce(|a, b| a.union(&b)).ok_or_else(|| bad(CMD, "`strokes` is empty"))?;
-    let pixels = u64::from(bounds.width()) * u64::from(bounds.height());
-    if pixels > MAX_PIXELS {
-        return Err(bad(CMD, format!("the stroke is too large to remove ({pixels} pixels, at most {MAX_PIXELS})")));
-    }
-    let area = bounds.intersect(&canvas);
-    if area.is_empty() {
-        return Err(bad(CMD, "the stroke is outside the canvas"));
-    }
+    let selection = flag(p, "selection", false);
+    let (strokes, id, area) = if selection {
+        let sel = d.doc.selection.as_ref().ok_or_else(|| bad(CMD, "make a selection first"))?;
+        let bounds = sel.content_bounds().intersect(&canvas);
+        if bounds.is_empty() {
+            return Err(bad(CMD, "the selection does not overlap the canvas"));
+        }
+        (Vec::new(), d.active_layer, bounds)
+    } else {
+        let (strokes, id) = parse_strokes(s, p)?;
+        let bounds = strokes.iter().map(stroke_bounds).reduce(|a, b| a.union(&b)).ok_or_else(|| bad(CMD, "`strokes` is empty"))?;
+        let pixels = u64::from(bounds.width()) * u64::from(bounds.height());
+        if pixels > MAX_PIXELS {
+            return Err(bad(CMD, format!("the stroke is too large to remove ({pixels} pixels, at most {MAX_PIXELS})")));
+        }
+        let area = bounds.intersect(&canvas);
+        if area.is_empty() {
+            return Err(bad(CMD, "the stroke is outside the canvas"));
+        }
+        (strokes, id, area)
+    };
     let window = area.inflate(sampling_margin(area).min(MAX_MARGIN)).intersect(&canvas);
     let close_loops = flag(p, "closeLoops", true);
     let all_layers = flag(p, "sampleAllLayers", false) && targets_pixels(p);
     // A mask or channel has no "above": the fill goes where the stroke went.
     let new_layer = flag(p, "newLayer", false) && targets_pixels(p);
-    Ok(Plan { id, strokes, window, close_loops, all_layers, new_layer })
+    let quality_high = p.get("quality").and_then(Value::as_str) == Some("high");
+    let restore_detail = p.get("restoreDetail").and_then(Value::as_bool).unwrap_or(true);
+    let prompt = p.get("prompt").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    let name = p.get("name").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    Ok(Plan { id, strokes, window, close_loops, all_layers, new_layer, model, quality_high, restore_detail, prompt, selection, name })
 }
 
 /// The hole over the plan's window: the strokes' footprints, their enclosed areas and a margin,
@@ -143,6 +319,13 @@ fn hole(plan: &Plan, sel: Option<&Surface>) -> Result<Vec<bool>> {
     let win = plan.window;
     let (w, h) = (win.width() as usize, win.height() as usize);
     let mut m = vec![false; w * h];
+    if plan.selection {
+        let sel = sel.ok_or_else(|| bad(CMD, "make a selection first"))?;
+        for (v, c) in m.iter_mut().zip(coverage(sel, win)) {
+            *v = c > 0.0;
+        }
+        return Ok(m);
+    }
     for stroke in &plan.strokes {
         let (bounds, cov) = super::coverage(CMD, stroke)?;
         let bw = bounds.width() as usize;
@@ -168,9 +351,52 @@ fn hole(plan: &Plan, sel: Option<&Surface>) -> Result<Vec<bool>> {
     Ok(m)
 }
 
+/// Everything one AI fill reads besides the job's interrupt.
+struct AiFill<'a> {
+    doc: &'a Document,
+    plan: &'a Plan,
+    p: &'a Value,
+    img: &'a Region,
+    fmt: &'a PixelFormat,
+    hole: &'a [bool],
+    ai: &'a AiSettings,
+}
+
+/// The AI fill over the planned window, through the resident LaMa helper or an HTTP bridge.
+fn run_ai(fill: &AiFill<'_>, ctl: &photocraft_raster::Interrupt) -> std::result::Result<Vec<f32>, MlError> {
+    let AiFill { doc, plan, p, img, fmt, hole, ai } = fill;
+    let colours = match fmt.mode {
+        photocraft_color::ColorMode::Rgb => Colours::Rgb,
+        photocraft_color::ColorMode::Grayscale => Colours::Gray,
+        _ => return Err(MlError::Unsupported),
+    };
+    let mut backend = active_backend(plan, ai)?
+        .ok_or_else(|| MlError::NotConfigured("no local AI backend is available; install the LaMa helper or add a bridge in Preferences › Plug-ins".into()))?;
+    let base = if plan.quality_high { LAMA_QUALITY } else { LAMA };
+    let side = base.side;
+    let req = MlRequest {
+        canvas: doc.bounds(),
+        window: plan.window,
+        hole,
+        pixels: &img.data,
+        ch: img.ch,
+        colours,
+        alpha: alpha_index(fmt),
+        linear: fmt.sample == SampleType::F32,
+        transparent_unknown: false,
+    };
+    let surface = crate::channel_cmds::read_target_surface(doc, plan.id, p).map_err(|e| MlError::BadInput(e.to_string()))?;
+    let mut read = |r: Rect| Region::read(surface, r).data;
+    let mut model = |rgb: &[f32], mask: &[f32], _hint: Option<&[f32]>| -> std::result::Result<Vec<f32>, MlError> {
+        backend.run(side, rgb, mask, plan.prompt.as_deref(), ctl)
+    };
+    let opts = Options { detail: plan.restore_detail, ..base };
+    fill_with(&req, &mut read, &mut model, ctl, &opts)
+}
+
 /// The filled window and the hole it fills, computed on `doc` (a snapshot). `None` when the
 /// layer's own window is fully transparent: nothing to remove and nothing to fill from.
-fn run_remove(doc: &mut Document, plan: &Plan, p: &Value, ctx: &crate::jobs::JobCtx, label: &str) -> Result<Option<(Region, Vec<bool>)>> {
+fn run_remove(doc: &mut Document, plan: &Plan, p: &Value, ctx: &crate::jobs::JobCtx, label: &str, ai: &AiSettings) -> Result<Option<(Region, Vec<bool>)>> {
     let hole = hole(plan, doc.selection.as_ref())?;
     if !hole.iter().any(|m| *m) {
         return Err(bad(CMD, "the stroke doesn't cover anything that can change (check the selection)"));
@@ -191,9 +417,32 @@ fn run_remove(doc: &mut Document, plan: &Plan, p: &Value, ctx: &crate::jobs::Job
         return Ok(None);
     }
     let (w, h) = (win.width() as usize, win.height() as usize);
-    let mut data = ctx
-        .stage(0.0, 1.0, label, |ctl| photocraft_algo::remove::remove_with(w, h, img.ch, &img.data, &hole, SEED, ctl))
-        .map_err(|_| EngineError::Cancelled)?;
+    let patch_fill = |ctl: &photocraft_raster::Interrupt| photocraft_algo::remove::remove_with(w, h, img.ch, &img.data, &hole, SEED, ctl);
+    let fill = AiFill { doc, plan, p, img: &img, fmt: &fmt, hole: &hole, ai };
+    let mut data = match &plan.model {
+        Model::Patch => ctx.stage(0.0, 1.0, label, patch_fill).map_err(|_| EngineError::Cancelled)?,
+        Model::Auto => match ctx.stage(0.0, 1.0, label, |ctl| run_ai(&fill, ctl)) {
+            Ok(filled) => filled,
+            Err(MlError::Cancelled) => return Err(EngineError::Cancelled),
+            Err(
+                error @ (MlError::ModelMissing(_)
+                | MlError::NotConfigured(_)
+                | MlError::Unsupported
+                | MlError::Unsuitable(_)
+                | MlError::Transport(_)
+                | MlError::Load(_)),
+            ) => {
+                log::info!("AI Remove is unavailable ({error}); falling back to the patch fill");
+                ctx.stage(0.0, 1.0, label, patch_fill).map_err(|_| EngineError::Cancelled)?
+            }
+            Err(error) => return Err(EngineError::Other(format!("the AI fill failed: {error}"))),
+        },
+        _ => match ctx.stage(0.0, 1.0, label, |ctl| run_ai(&fill, ctl)) {
+            Ok(filled) => filled,
+            Err(MlError::Cancelled) => return Err(EngineError::Cancelled),
+            Err(error) => return Err(EngineError::Other(format!("the AI fill failed: {error}"))),
+        },
+    };
     // The fill's seam blending can step slightly past the storable range.
     clamp_samples(&fmt, &mut data);
     Ok(Some((Region { rect: win, ch: img.ch, data }, hole)))
@@ -201,7 +450,7 @@ fn run_remove(doc: &mut Document, plan: &Plan, p: &Value, ctx: &crate::jobs::Job
 
 /// The fill on a new layer above `id`: the hole's pixels (opaque where the source had no alpha),
 /// transparent elsewhere. Returns the damage and the new layer.
-fn fill_to_new_layer(doc: &mut Document, id: Option<LayerId>, out: &Region, hole: &[bool]) -> Result<(Rect, LayerId)> {
+fn fill_to_new_layer(doc: &mut Document, id: Option<LayerId>, out: &Region, hole: &[bool], name: Option<&str>) -> Result<(Rect, LayerId)> {
     let base = doc.pixel_format();
     let fmt = PixelFormat::new(base.mode, base.sample, true);
     let n = fmt.channels();
@@ -221,7 +470,7 @@ fn fill_to_new_layer(doc: &mut Document, id: Option<LayerId>, out: &Region, hole
             *a = if out.ch == n { src.last().copied().unwrap_or(1.0) } else { 1.0 };
         }
     }
-    let mut l = Layer::raster(result_layer_name(doc), fmt);
+    let mut l = Layer::raster(result_layer_name(doc, name), fmt);
     crate::pixels_mut(&mut l)?.write_region(out.rect, &data);
     // Above the sampled layer and in its clipping mask, like Layer via Copy.
     let nid = crate::layer_place::insert_new(doc, id, l, crate::layer_place::Place::Above);
@@ -230,19 +479,21 @@ fn fill_to_new_layer(doc: &mut Document, id: Option<LayerId>, out: &Region, hole
 
 /// The new layer's name, as Photoshop names it (#12542): "Remove tool edits" while it is free,
 /// then the first free "Remove tool edits N" from 1.
-fn result_layer_name(doc: &Document) -> String {
-    const BASE: &str = "Remove tool edits";
-    if doc.walk().into_iter().any(|(_, _, l)| l.name == BASE) { doc.next_layer_name(BASE) } else { BASE.to_string() }
+fn result_layer_name(doc: &Document, name: Option<&str>) -> String {
+    let base = name.unwrap_or("Remove tool edits");
+    if doc.walk().into_iter().any(|(_, _, l)| l.name == base) { doc.next_layer_name(base) } else { base.to_string() }
 }
 
-pub(super) fn remove(s: &mut Session, p: &Value) -> Result<Value> {
+pub(crate) fn remove(s: &mut Session, p: &Value) -> Result<Value> {
     let plan = plan(s, p)?;
+    let ai = AiSettings::from_session(s);
     let label = "Remove";
     let d = s.active().ok_or(EngineError::NoDocument)?;
     let doc = d.doc.clone();
     let p = p.clone();
     let id = plan.id;
     let new_layer = plan.new_layer;
+    let name = plan.name.clone();
     crate::jobs::run(
         s,
         label,
@@ -252,14 +503,14 @@ pub(super) fn remove(s: &mut Session, p: &Value) -> Result<Value> {
             move |ctx| {
                 ctx.progress(0.0, label);
                 let mut work = (*doc).clone();
-                run_remove(&mut work, &plan, &p, ctx, label)
+                run_remove(&mut work, &plan, &p, ctx, label, &ai)
             }
         },
         move |s, filled| {
             let Some((out, hole)) = filled else { return Ok(json!({"changed": false})) };
             if new_layer {
                 let (damage, nid) = s.edit(HISTORY, |doc, active| {
-                    let r = fill_to_new_layer(doc, id, &out, &hole)?;
+                    let r = fill_to_new_layer(doc, id, &out, &hole, name.as_deref())?;
                     *active = Some(r.1);
                     Ok(r)
                 })?;

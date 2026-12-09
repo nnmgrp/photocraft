@@ -11,6 +11,8 @@ use serde_json::{Value, json};
 use crate::commands::{CommandSpec, int_i32, layer_param};
 use crate::layer_nav_cmds::panel_rows;
 use crate::{EngineError, Result, Session};
+#[cfg(not(target_arch = "wasm32"))]
+use photocraft_ml::lama_serve::LamaServeClient;
 
 fn bad(cmd: &str, msg: impl Into<String>) -> EngineError {
     EngineError::BadParams { cmd: cmd.into(), msg: msg.into() }
@@ -79,6 +81,43 @@ fn new_grain_adjustment(s: &mut Session, p: &Value) -> Result<Value> {
     crate::cmd::adjust_params::new_adjustment(s, adj, p, CMD)
 }
 
+/// Is an AI model configured well enough to start? `auto` accepts the resident LaMa helper or
+/// any enabled bridge; explicit models must exist, so a typo is a validation error.
+#[cfg(not(target_arch = "wasm32"))]
+fn ai_model_ready(s: &Session, model: &str) -> Result<()> {
+    let prefs = &s.prefs().plug_ins;
+    match model {
+        "auto" => {
+            if LamaServeClient::resolve(&prefs.ai_lama_binary, &prefs.ai_lama_model).is_ok()
+                || prefs.ai_bridges.iter().any(|b| b.enabled && !b.url.trim().is_empty())
+            {
+                Ok(())
+            } else {
+                Err(EngineError::Other(
+                    "No local AI backend is available. Install the LaMa helper or add a bridge in Preferences › Plug-ins › AI Bridges & LaMa.".into(),
+                ))
+            }
+        }
+        "lama" => LamaServeClient::resolve(&prefs.ai_lama_binary, &prefs.ai_lama_model)
+            .map(|_| ())
+            .map_err(|e| EngineError::Other(format!("{e}. Set the helper and model in Preferences › Plug-ins › AI Bridges & LaMa."))),
+        other => {
+            let Some((id, preset)) = other.strip_prefix("bridge:").and_then(|rest| rest.split_once(':')) else {
+                return Err(EngineError::Other(format!("`{other}` is not a bridge preset (use bridge:<id>:<preset>)")));
+            };
+            if preset.is_empty() || !prefs.ai_bridges.iter().any(|b| b.id == id && b.enabled) {
+                return Err(EngineError::Other(format!("no enabled bridge `{id}` in Preferences › Plug-ins › AI Bridges & LaMa")));
+            }
+            Ok(())
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn ai_model_ready(_s: &Session, _model: &str) -> Result<()> {
+    Err(EngineError::Other("AI models are only available in the desktop app".into()))
+}
+
 fn generative_fill(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "edit.generativeFill";
     if !p.is_object() {
@@ -94,22 +133,42 @@ fn generative_fill(s: &mut Session, p: &Value) -> Result<Value> {
         Some(Value::String(m)) => m.as_str(),
         Some(_) => return Err(bad(CMD, "`model` must be a string")),
     };
-    if !matches!(model, "auto" | "patchMatch" | "contentAware" | "diffusion" | "lama" | "nanoBanana") {
+    let is_ai = model == "auto" || model == "lama" || model.starts_with("bridge:");
+    if !is_ai && !matches!(model, "patchMatch" | "contentAware") {
         return Err(bad(CMD, format!("unknown model `{model}`")));
     }
-    let st = s.active().ok_or(EngineError::NoDocument)?;
-    if !matches!(st.doc.mode, ColorMode::Rgb | ColorMode::Grayscale) {
+    if model.starts_with("bridge:") && model.strip_prefix("bridge:").and_then(|r| r.split_once(':')).is_none() {
+        return Err(bad(CMD, "`model` must be \"bridge:<id>:<preset>\""));
+    }
+    let (hole_bounds, mode) = {
+        let st = s.active().ok_or(EngineError::NoDocument)?;
+        let sel = st.doc.selection.as_ref().ok_or_else(|| bad(CMD, "make a selection first"))?;
+        (sel.content_bounds().intersect(&st.doc.bounds()), st.doc.mode)
+    };
+    if !matches!(mode, ColorMode::Rgb | ColorMode::Grayscale) {
         return Err(bad(CMD, "Generative Fill requires an RGB or Grayscale document"));
     }
-    let sel = st.doc.selection.as_ref().ok_or_else(|| bad(CMD, "make a selection first"))?;
-    let hole_bounds = sel.content_bounds().intersect(&st.doc.bounds());
     if hole_bounds.is_empty() {
         return Err(bad(CMD, "the selection does not overlap the canvas"));
     }
-    if !matches!(model, "patchMatch" | "contentAware") {
-        return Err(EngineError::Other(format!("can't use that model (`{model}`): ML models are unavailable; pass \"patchMatch\" or \"contentAware\"")));
+    let name = p.get("name").and_then(Value::as_str).filter(|s| !s.trim().is_empty()).map(str::to_string).unwrap_or_else(|| "Generative Fill".to_string());
+    if is_ai {
+        ai_model_ready(s, model)?;
+        let mut fill = p.clone();
+        fill["model"] = json!(model);
+        fill["selection"] = json!(true);
+        fill["newLayer"] = json!(true);
+        fill["name"] = json!(name);
+        if fill.get("restoreDetail").is_none() {
+            fill["restoreDetail"] = json!(true);
+        }
+        let result = crate::retouch_cmds::selection_fill(s, &fill)?;
+        let layer = result.get("layer").filter(|v| !v.is_null()).cloned().ok_or_else(|| bad(CMD, "the selection covers nothing that can change"))?;
+        return Ok(json!({ "layer": layer, "model": model, "bounds": [hole_bounds.x0, hole_bounds.y0, hole_bounds.width(), hole_bounds.height()] }));
     }
 
+    let st = s.active().ok_or(EngineError::NoDocument)?;
+    let sel = st.doc.selection.as_ref().ok_or_else(|| bad(CMD, "make a selection first"))?;
     let canvas = st.doc.bounds();
     let window = crate::fill_cmds::sampling_window(hole_bounds, canvas);
     let (w, h) = crate::fill_cmds::window_size(window)?;
@@ -140,7 +199,6 @@ fn generative_fill(s: &mut Session, p: &Value) -> Result<Value> {
     let opts = FillOptions { color_adaptation: color_level("default"), seed, ..Default::default() };
     let filled = fill(w, h, n, &img, &hole, &source, &opts);
 
-    let name = p.get("name").and_then(Value::as_str).filter(|s| !s.trim().is_empty()).map(str::to_string).unwrap_or_else(|| "Generative Fill".to_string());
     let id = s.edit("Generative Fill", |doc, active| {
         let mut layer = Layer::raster(doc.next_layer_name(&name), fmt);
         if let Some(surf) = layer.surface_mut() {
@@ -289,7 +347,9 @@ mod tests {
             assert!(s.execute("edit.generativeFill", bad_req).is_err());
         }
         let err = s.execute("edit.generativeFill", json!({"prompt": "a cat"})).unwrap_err().to_string();
-        assert!(err.contains("can't use that model"), "{err}");
+        assert!(err.contains("No local AI backend") && err.contains("Plug-ins"), "{err}");
+        let err = s.execute("edit.generativeFill", json!({"model": "bridge:missing:fill"})).unwrap_err().to_string();
+        assert!(err.contains("no enabled bridge"), "{err}");
         let res = s.execute("edit.generativeFill", json!({"model": "patchMatch"})).unwrap();
         assert_eq!(res["model"], "patchMatch");
     }

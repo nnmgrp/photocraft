@@ -16,8 +16,22 @@ pub struct ToolOptions {
     /// Remove tool: the fill goes to a new layer above the target (Photoshop's Create a new layer).
     pub remove_new_layer: bool,
     /// Remove tool: each stroke is filled when released (Photoshop's default). Off, the strokes
-    /// collect as a tint on the canvas and ↩ applies them together (Esc drops them).
+    /// collect as a tint on the canvas and †© applies them together (Esc drops them).
     pub remove_after_each_stroke: bool,
+    /// Remove tool › Model: "auto", "patch", "lama" or "bridge:<id>:<preset>".
+    #[serde(default = "default_remove_model")]
+    pub remove_model: String,
+    /// Remove tool › quality: "standard" (LaMa 512) or "high" (LaMa 1024).
+    #[serde(default = "default_remove_quality")]
+    pub remove_quality: String,
+    /// Remove tool › Screentone & Edge Tone: keep the fill's grain and halftone in phase.
+    #[serde(default = "yes")]
+    pub remove_restore_detail: bool,
+    /// Cached presets for the Model dropdown, loaded from `ai.bridges.list` once.
+    #[serde(skip)]
+    pub ai_presets: Vec<(String, String)>,
+    #[serde(skip)]
+    pub ai_presets_loaded: bool,
     pub feather: f32,
     /// linear | radial | angle | reflected | diamond
     pub gradient_style: String,
@@ -389,6 +403,14 @@ pub(super) fn yes() -> bool {
     true
 }
 
+fn default_remove_model() -> String {
+    "auto".into()
+}
+
+fn default_remove_quality() -> String {
+    "standard".into()
+}
+
 fn default_crop_resolution_unit() -> String {
     crate::crop_size::PX_PER_IN.into()
 }
@@ -586,6 +608,11 @@ impl Default for ToolOptions {
             object_finder: true,
             remove_new_layer: false,
             remove_after_each_stroke: true,
+            remove_model: default_remove_model(),
+            remove_quality: default_remove_quality(),
+            remove_restore_detail: true,
+            ai_presets: Vec::new(),
+            ai_presets_loaded: false,
             feather: 0.0,
             gradient_style: "linear".into(),
             gradient_reverse: false,

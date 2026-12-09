@@ -1032,6 +1032,29 @@ pub struct PlugIns {
     pub show_extension_panels: bool,
     pub allow_scripts_to_connect: bool,
     pub generator_enabled: bool,
+    /// Explicit `lama-cleaner` path; empty searches `PHOTOCRAFT_AI_PLUGINS_DIR`, then
+    /// `<exe_dir>/plugins/lama-cleaner/`, then `<exe_dir>/`.
+    pub ai_lama_binary: String,
+    /// Explicit `big-lama.onnx` path; empty searches beside the helper.
+    pub ai_lama_model: String,
+    /// Local HTTP bridges (Preferences › Plug-ins › AI Bridges & LaMa).
+    pub ai_bridges: Vec<AiBridgePref>,
+}
+
+/// One HTTP bridge configured in the preferences.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct AiBridgePref {
+    pub id: String,
+    pub name: String,
+    pub url: String,
+    pub enabled: bool,
+}
+
+impl Default for AiBridgePref {
+    fn default() -> Self {
+        Self { id: String::new(), name: String::new(), url: String::new(), enabled: true }
+    }
 }
 
 impl Default for PlugIns {
@@ -1042,6 +1065,9 @@ impl Default for PlugIns {
             show_extension_panels: true,
             allow_scripts_to_connect: false,
             generator_enabled: false,
+            ai_lama_binary: String::new(),
+            ai_lama_model: String::new(),
+            ai_bridges: Vec::new(),
         }
     }
 }

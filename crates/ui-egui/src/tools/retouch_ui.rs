@@ -309,24 +309,36 @@ pub(crate) fn finish_stroke_with(app: &mut PhotocraftApp, tool: Tool, points: &[
 
 /// `paint.remove` params from the options bar (without the strokes).
 fn remove_params(o: &crate::state::ToolOptions, composite: bool) -> Value {
-    json!({"sampleAllLayers": o.sample_all.remove, "newLayer": o.remove_new_layer && composite})
+    json!({
+        "sampleAllLayers": o.sample_all.remove,
+        "newLayer": o.remove_new_layer && composite,
+        "model": o.remove_model,
+        "quality": o.remove_quality,
+        "restoreDetail": o.remove_restore_detail,
+    })
 }
 
-/// Remove what is currently selected via Content-Aware Fill (`edit.contentAwareFill`),
-/// invoked from the Canvas Capsule or Enter with a selection. Desktop-only (`cfg!(wasm32)` skips).
+/// Remove what is currently selected through `paint.remove` with `selection: true` (the chosen
+/// model or bridge preset), invoked from the Canvas Capsule or Enter with a selection.
+/// Desktop-only (`cfg!(wasm32)` skips).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn remove_selection(app: &mut PhotocraftApp) -> bool {
-    if cfg!(target_arch = "wasm32") || app.session.active().is_none_or(|st| st.doc.selection.is_none()) {
+    if app.session.active().is_none_or(|st| st.doc.selection.is_none()) {
         return false;
     }
     let composite = crate::canvas::paint_target(app).as_str() == Some("pixels");
     let p = remove_params(&app.ui.tool_options, composite);
     let args = json!({
+        "selection": true,
         "sampleAllLayers": p["sampleAllLayers"],
-        "output": if p["newLayer"].as_bool() == Some(true) { "new" } else { "current" },
+        "newLayer": p["newLayer"],
+        "model": p["model"],
+        "quality": p["quality"],
+        "restoreDetail": p["restoreDetail"],
+        "target": crate::canvas::paint_target(app),
     });
     app.ui.status.clear();
-    if let Err(e) = app.run("edit.contentAwareFill", args) {
+    if let Err(e) = app.run("paint.remove", args) {
         app.ui.status = e;
         app.ui.status_error = true;
     }
@@ -914,7 +926,36 @@ fn clone_sample_dropdown(ui: &mut egui::Ui, stored: &mut String, indexed: bool) 
     }
 }
 
+/// The Remove tool's bridge presets, fetched once from `ai.bridges.list`; the web build has no
+/// bridges and shows the local choices only.
+fn load_ai_presets(app: &mut PhotocraftApp) {
+    if app.ui.tool_options.ai_presets_loaded {
+        return;
+    }
+    app.ui.tool_options.ai_presets_loaded = true;
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let Ok(value) = app.run("ai.bridges.list", json!({})) else { return };
+        let mut presets = Vec::new();
+        if let Some(bridges) = value.get("bridges").and_then(Value::as_array) {
+            for bridge in bridges.iter().filter(|b| b.get("enabled").and_then(Value::as_bool) == Some(true)) {
+                let id = bridge.get("id").and_then(Value::as_str).unwrap_or_default();
+                let name = bridge.get("name").and_then(Value::as_str).unwrap_or(id);
+                if let Some(list) = bridge.get("presets").and_then(Value::as_array) {
+                    for preset in list {
+                        let pid = preset.get("id").and_then(Value::as_str).unwrap_or_default();
+                        let label = preset.get("label").and_then(Value::as_str).unwrap_or(pid);
+                        presets.push((format!("bridge:{id}:{pid}"), format!("{name} · {label}")));
+                    }
+                }
+            }
+        }
+        app.ui.tool_options.ai_presets = presets;
+    }
+}
+
 /// Options bar for the retouching and smart-selection tools. Returns false for other tools.
+#[allow(clippy::cognitive_complexity)]
 pub fn options_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui, tool: Tool) -> bool {
     if !tool.is_brushlike() && !matches!(tool, Tool::QuickSelection | Tool::ObjectSelection | Tool::Patch | Tool::ContentAwareMove | Tool::RedEye)
         || matches!(tool, Tool::Brush | Tool::Pencil | Tool::MixerBrush | Tool::Eraser)
@@ -925,6 +966,10 @@ pub fn options_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui, tool: Tool) -> bo
         content_aware_move_bar(app, ui);
         return true;
     }
+    if tool == Tool::Remove {
+        load_ai_presets(app);
+    }
+    let mut configure_model: Option<String> = None;
     let composite = crate::canvas::paint_target(app).as_str() == Some("pixels");
     let indexed = clone_stamp_indexed(app);
     let o = &mut app.ui.tool_options;
@@ -941,6 +986,34 @@ pub fn options_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui, tool: Tool) -> bo
             crate::widgets::checkbox(ui, &mut o.sample_all.spot_healing, tl!("Sample All Layers"));
         }
         Tool::Remove => {
+            // The compact model picker: Auto, Patch, LaMa Standard/High and one entry per preset
+            // of the connected bridges; ⚙ configures the chosen backend.
+            opt(ui, tl!("Model:"));
+            let selected = if o.remove_model == "lama" { format!("lama|{}", o.remove_quality) } else { o.remove_model.clone() };
+            let mut pick = selected.clone();
+            let mut choices: Vec<(String, String)> = vec![
+                ("auto".into(), tl!("Auto").into()),
+                ("patch".into(), tl!("Patch").into()),
+                ("lama|standard".into(), tl!("LaMa Standard").into()),
+                ("lama|high".into(), tl!("LaMa High").into()),
+            ];
+            choices.extend(o.ai_presets.iter().cloned());
+            let labels: Vec<(String, &str)> = choices.iter().map(|(id, label)| (id.clone(), label.as_str())).collect();
+            if crate::widgets::dropdown(ui, "remove-model", tl!("Model"), &mut pick, &labels, 170.0) && pick != selected {
+                if let Some((base, quality)) = pick.split_once('|') {
+                    o.remove_model = base.into();
+                    o.remove_quality = quality.into();
+                } else {
+                    o.remove_model = pick;
+                }
+            }
+            if crate::widgets::secondary_button(ui, "⚙", 22.0).on_hover_text(tl!("Configure the AI model")).clicked() {
+                configure_model = Some(o.remove_model.clone());
+            }
+            crate::widgets::vline(ui, 22.0);
+            crate::widgets::checkbox(ui, &mut o.remove_restore_detail, tl!("Screentone & Edge Tone"))
+                .on_hover_text(tl!("Keep the fill's grain and halftone dots in phase with the surroundings"));
+            crate::widgets::vline(ui, 22.0);
             // Photoshop's options bar (#12546): Sample all layers, Remove after each stroke, Create
             // new layer; with strokes waiting, ✓ applies them and ⊘ drops them.
             crate::widgets::checkbox(ui, &mut o.sample_all.remove, tl!("Sample all layers")).on_hover_text(tl!("Sample content from all visible layers"));
@@ -1201,6 +1274,39 @@ pub fn options_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui, tool: Tool) -> bo
         }
         _ => {}
     }
+    if let Some(model) = configure_model {
+        let opened = {
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                open_bridge_configure(app, ui, &model)
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                let _ = model;
+                false
+            }
+        };
+        if !opened {
+            let _ = crate::prefs::prefs_ui::open_preferences(app, "plugIns");
+        }
+    }
+    true
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn open_bridge_configure(app: &mut PhotocraftApp, ui: &egui::Ui, model: &str) -> bool {
+    let Some((id, _)) = model.strip_prefix("bridge:").and_then(|rest| rest.split_once(':')) else { return false };
+    let Ok(value) = app.run("ai.bridges.list", json!({})) else { return false };
+    let Some(url) = value
+        .get("bridges")
+        .and_then(Value::as_array)
+        .and_then(|bridges| bridges.iter().find(|b| b.get("id").and_then(Value::as_str) == Some(id)))
+        .and_then(|b| b.get("configureUrl"))
+        .and_then(Value::as_str)
+    else {
+        return false;
+    };
+    crate::links::open(app, ui.ctx(), url);
     true
 }
 

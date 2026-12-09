@@ -640,3 +640,12 @@ layers	Fill:	Заливка:
 	Compact	Компактный
 	Medium	Средний
 	Large	Крупный
+	Configure this AI model	Настроить эту ИИ-модель
+	Remove the selection with the chosen AI model	Удалить выделенное выбранной ИИ-моделью
+	Generative Fill / Prompt...	Генеративная заливка / промпт…
+	Generate	Сгенерировать
+	AI Remove	ИИ-удаление
+	AI model	ИИ-модель
+	Add bridges in Preferences › Plug-ins	Добавьте мосты в Настройки › Модули
+	Patch	Заплатка
+	LaMa	LaMa

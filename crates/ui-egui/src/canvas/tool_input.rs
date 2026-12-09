@@ -507,6 +507,7 @@ pub fn tool_event(app: &mut PhotocraftApp, ev: ToolEvent, mods: egui::Modifiers)
 }
 
 /// Dispatches a tool event through preflight, pre-tool overlays, and tool handlers within an explicit view context.
+#[allow(clippy::cognitive_complexity)]
 pub(super) fn tool_event_with_view(app: &mut PhotocraftApp, ev: ToolEvent, mods: egui::Modifiers, view: Option<ToolViewContext<'_>>) {
     if consumes_cancelled_vector_event(app, ev) {
         return;

@@ -24,6 +24,8 @@ Ports from `wilwal2020/photocraft`, branch `photoshop-parity-0.23`, into this re
 | 3B | Fill: скринтон-точки, долины штриховки, слои и интерфейс | `wilwal2020/photocraft@22a206c49505ca92d11c151199292b66fb6eca93` | wilwal2020 | MIT OR Apache-2.0 | `crates/algo/src/fill.rs`, `crates/engine/src/cmd/manga_cmds/fill_tool.rs`, `crates/ui-egui/src/tools/fill_tool_ui.rs` |
 | 3B | Smart Fill brush, аккорд кнопок и правый клик | `wilwal2020/photocraft@0bf3fcbf66cc73c357f670ffcdcf18ed13a1fd32` | wilwal2020 | MIT OR Apache-2.0 | `crates/algo/src/fill/smart.rs`, `crates/algo/src/fill/smart/tests.rs`, `crates/engine/src/cmd/manga_cmds/fill_tool.rs`, `crates/engine/src/cmd/selection_cmds.rs`, `crates/ui-egui/src/tools/fill_tool_ui.rs`, `crates/ui-egui/src/canvas/{paint_mouse,strokes,tool_input,gesture}.rs` |
 | 3B | Smart Fill: Fill Loops, Auto Close Gap, `over_nothing`/`PAPER_NEAR`, `same_paint` | `wilwal2020/photocraft@2cd95079829760f21dbdd38923706ce8f3f34d18` | wilwal2020 | MIT OR Apache-2.0 | `crates/algo/src/fill/smart.rs`, `crates/algo/src/fill/tests.rs`, `crates/engine/src/cmd/manga_cmds/fill_tool.rs`, `crates/engine/src/cmd/manga_cmds/fill_tool/tests.rs`, `crates/engine/src/cmd/selection_cmds.rs`, `crates/ui-egui/src/tools/fill_tool_ui.rs`, `crates/manga-ui/src/i18n/ru.tsv` |
+| 3C | LaMa detail: гармоническая мембрана тона, автодетект скринтона, квилтинг Эфроса–Фримана | `wilwal2020/photocraft@2cd95079829760f21dbdd38923706ce8f3f34d18` | wilwal2020 | MIT OR Apache-2.0 | `crates/algo/src/detail.rs`, `crates/algo/src/lib.rs` |
+| 3C | Inpaint: группы, кольца 1:1, correct/push-pull, restore_detail; резидентный `--serve` протокол | `wilwal2020/photocraft@2cd95079829760f21dbdd38923706ce8f3f34d18`, `ussoewwin/photocraft@6e4738d46` | wilwal2020, ussoewwin | MIT OR Apache-2.0 | `crates/ml/src/{inpaint,codec,backend,lama_serve,http_bridge}.rs`, `crates/ml/Cargo.toml`, `crates/engine/src/cmd/retouch_cmds/remove.rs`, `crates/engine/src/cmd/manga_cmds/layer_extras.rs`, `crates/engine/src/cmd/ai_bridge_cmds.rs`, `crates/engine/src/prefs.rs`, `crates/ui-egui/src/tools/retouch_ui.rs`, `crates/ui-egui/src/state/tool_options.rs`, `crates/ui-egui/src/prefs/prefs_ui/fields.rs`, `crates/manga-ui/src/comic_canvas_capsule.rs`, `crates/ui-egui/src/manga_seam.rs`, `docs/AI_BRIDGE_PROTOCOL.md` |
 
 ## Не перенесено
 
@@ -36,7 +38,7 @@ Ports from `wilwal2020/photocraft`, branch `photoshop-parity-0.23`, into this re
 - `prefetch` (параллельное кодирование слоёв с потолком `PREFETCH_BYTES`) из `e75fc2148`
   требует полей `Ex::pre_pixels` / `Ex::pre_masks` и вызова из `psd_export/document.rs`,
   которых нет на `manga/glm`; перенос отложен до отдельного шага.
-- Посторонние фичи перечисленных коммитов (AI Remove / LaMa / SDXL / Nano Banana,
+- Посторонние фичи перечисленных коммитов (SDXL / Nano Banana,
   Chromatic Aberration, Shading/Lighting, Line Weight/Thinning, Timelapse, Topaz,
   Camera Raw, Photoshop UI-рестайлинг, Puppet, `brush_key_repeat`/`Drag::sizes` и правки `tablet/windows.rs`)
   не переносились.

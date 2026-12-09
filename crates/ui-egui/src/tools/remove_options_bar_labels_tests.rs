@@ -12,14 +12,15 @@ use crate::canvas::{ToolEvent, tool_event};
 use crate::i18n::Lang;
 use crate::state::Tool;
 
-const BOXES: [(&str, &str); 3] = [
+const BOXES: [(&str, &str); 4] = [
+    ("Screentone & Edge Tone", "Keep the fill's grain and halftone dots in phase with the surroundings"),
     ("Sample all layers", "Sample content from all visible layers"),
     ("Remove after each stroke", "Remove area after a single stroke"),
     ("Create new layer", "Create new layer with results"),
 ];
 
 fn remove_bar() -> Harness<'static, PhotocraftApp> {
-    bar(Tool::Remove, Lang::EN, 1600.0, 1.0, false)
+    bar(Tool::Remove, Lang::EN, 1900.0, 1.0, false)
 }
 
 fn checked(h: &Harness<'static, PhotocraftApp>, label: &str) -> bool {
@@ -45,8 +46,8 @@ fn hovering_each_checkbox_shows_its_tooltip() {
         hover(&mut h, Role::CheckBox, label, tip);
         let o = &h.state().ui.tool_options;
         assert_eq!(
-            (o.sample_all.remove, o.remove_after_each_stroke, o.remove_new_layer),
-            (before.sample_all.remove, before.remove_after_each_stroke, before.remove_new_layer)
+            (o.remove_restore_detail, o.sample_all.remove, o.remove_after_each_stroke, o.remove_new_layer),
+            (before.remove_restore_detail, before.sample_all.remove, before.remove_after_each_stroke, before.remove_new_layer)
         );
     }
 }
@@ -54,7 +55,7 @@ fn hovering_each_checkbox_shows_its_tooltip() {
 #[test]
 fn defaults_show_only_remove_after_each_stroke_on_and_reset_tool_restores_them() {
     let mut h = remove_bar();
-    let defaults = [false, true, false];
+    let defaults = [true, false, true, false];
     assert_eq!(BOXES.map(|(label, _)| checked(&h, label)), defaults);
     for (label, _) in BOXES {
         control(&h, Role::CheckBox, label).click();

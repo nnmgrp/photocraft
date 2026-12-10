@@ -2357,6 +2357,21 @@ fn ruler_autoscroll_move(app: &mut PhotocraftApp, view: &mut View, xf: &mut View
     true
 }
 
+/// A brush or drawing drag held past the canvas edge scrolls the camera and keeps feeding the
+/// stroke, exactly like [`ruler_autoscroll_move`] does for the Ruler: the point in the view that
+/// scrolled under the pointer becomes a synthetic `Move`, so a held stroke (Shift-lines included)
+/// extends smoothly instead of freezing until the mouse moves again. Crop tools are not `app.drag`
+/// and keep their own autoscroll path.
+fn brush_autoscroll_move(app: &mut PhotocraftApp, view: &mut View, xf: &mut ViewXform, p: egui::Pos2, mods: egui::Modifiers, step: egui::Vec2) -> bool {
+    if app.drag.is_none() || !crate::canvas_autoscroll::scroll(view, step, *xf) {
+        return false;
+    }
+    xf.center = view.center;
+    let d = xf.to_doc(p);
+    tool_event(app, ToolEvent::Move { x: d[0], y: d[1], pressure: app.stylus.pressure() }, mods);
+    true
+}
+
 fn finish_canvas_view(app: &mut PhotocraftApp, ui: &mut egui::Ui, view: &mut View, input: &CanvasTailInput<'_>) {
     let ctx = input.ctx;
     let painter = input.painter;
@@ -2393,9 +2408,24 @@ fn finish_canvas_view(app: &mut PhotocraftApp, ui: &mut egui::Ui, view: &mut Vie
         && !middle
         && let Some(p) = ui.input(|i| i.pointer.primary_down().then(|| i.pointer.latest_pos()).flatten())
     {
-        let step = crate::canvas_autoscroll::edge_step(p, rect, ui.input(|i| i.stable_dt));
+        let now = ui.input(|i| i.time);
+        let dt = ui.input(|i| i.stable_dt);
+        let inside = rect.contains(p);
+        // Hold ramp: the longer the pointer is held past an edge without moving, the faster the
+        // view runs (up to `HOLD_MAX_RAMP` over `HOLD_RAMP_SECONDS`). Returning inside the canvas
+        // or stopping the scroll starts the ramp over.
+        if inside {
+            app.ui.autoscroll_ramp_started = None;
+        }
+        let ramp_started = if inside { now } else { *app.ui.autoscroll_ramp_started.get_or_insert(now) };
+        let elapsed = (now - ramp_started).max(0.0);
+        let ramp_fraction = (elapsed / crate::canvas_autoscroll::HOLD_RAMP_SECONDS) as f32;
+        let ramp = (1.0 + ramp_fraction * (crate::canvas_autoscroll::hold_max_ramp() - 1.0)).min(crate::canvas_autoscroll::hold_max_ramp());
+        let step = crate::canvas_autoscroll::edge_step_with_ramp(p, rect, dt, ramp);
         let moved = if ruler_drag {
             ruler_autoscroll_move(app, view, &mut xf, p, ui.input(|i| i.modifiers), step)
+        } else if app.drag.is_some() && !crop_drag {
+            brush_autoscroll_move(app, view, &mut xf, p, ui.input(|i| i.modifiers), step)
         } else {
             crate::canvas_autoscroll::scroll(view, step, xf)
         };

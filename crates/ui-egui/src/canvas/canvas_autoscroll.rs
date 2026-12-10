@@ -8,20 +8,37 @@ use crate::state::View;
 use egui::{Pos2, Rect, Vec2, vec2};
 
 /// Slowest and fastest auto-scroll, in egui points per second.
-const MIN_SPEED: f32 = 120.0;
-const MAX_SPEED: f32 = 2400.0;
+const MIN_SPEED: f32 = 360.0;
+const MAX_SPEED: f32 = 4800.0;
 /// Extra speed per point the pointer is past the edge.
-const GAIN: f32 = 12.0;
+const GAIN: f32 = 36.0;
 /// A long frame moves at most this many seconds' worth, so a stall doesn't jump the view.
-const MAX_DT: f32 = 0.05;
+const MAX_DT: f32 = 0.12;
+/// Seconds of continuous auto-scroll to ramp the speed from 1.0x to [`HOLD_MAX_RAMP`]x.
+pub const HOLD_RAMP_SECONDS: f64 = 0.6;
+/// Top multiplier applied by the hold ramp-up while the pointer stays past the edge.
+const HOLD_MAX_RAMP: f32 = 2.5;
+
+/// The top hold-ramp multiplier, for callers that need to compute the ramp curve themselves.
+pub fn hold_max_ramp() -> f32 {
+    HOLD_MAX_RAMP
+}
 
 /// How far, in screen points, to scroll this frame for a drag whose pointer is at `pointer` over a
 /// canvas of `rect`. Zero while the pointer is inside the canvas. Each axis points toward the
 /// pointer and speeds up the further past the edge it is.
 pub fn edge_step(pointer: Pos2, rect: Rect, dt: f32) -> Vec2 {
+    edge_step_with_ramp(pointer, rect, dt, 1.0)
+}
+
+/// [`edge_step`] with a hold ramp multiplier (`1.0..=`[`HOLD_MAX_RAMP`]): while the pointer is
+/// held past the edge without moving, the view keeps speeding up, so a cursor pinned to the very
+/// edge of the screen still accelerates instead of crawling at [`MIN_SPEED`].
+pub fn edge_step_with_ramp(pointer: Pos2, rect: Rect, dt: f32, ramp: f32) -> Vec2 {
     if !pointer.x.is_finite() || !pointer.y.is_finite() || !dt.is_finite() || dt <= 0.0 || rect.width() <= 0.0 || rect.height() <= 0.0 {
         return Vec2::ZERO;
     }
+    let ramp = if ramp.is_finite() { ramp.clamp(1.0, HOLD_MAX_RAMP) } else { 1.0 };
     let past = |p: f32, lo: f32, hi: f32| {
         if p < lo {
             p - lo
@@ -32,7 +49,7 @@ pub fn edge_step(pointer: Pos2, rect: Rect, dt: f32) -> Vec2 {
         }
     };
     let dt = dt.min(MAX_DT);
-    let axis = |d: f32| if d == 0.0 { 0.0 } else { d.signum() * (MIN_SPEED + GAIN * d.abs()).min(MAX_SPEED) * dt };
+    let axis = |d: f32| if d == 0.0 { 0.0 } else { d.signum() * (MIN_SPEED + GAIN * d.abs()).min(MAX_SPEED) * ramp * dt };
     vec2(axis(past(pointer.x, rect.left(), rect.right())), axis(past(pointer.y, rect.top(), rect.bottom())))
 }
 
@@ -118,6 +135,36 @@ mod tests {
         let very_far = edge_step(pos2(50_000.0, 200.0), rect(), dt).x;
         assert!(near < far, "{near} < {far}");
         assert!((very_far - MAX_SPEED * dt).abs() < 1e-3, "capped: {very_far}");
+    }
+
+    #[test]
+    fn a_small_edge_overshoot_still_scrolls_fast_after_the_ramp_up() {
+        // The pointer sits 20 px past the right edge. Without the hold ramp the speed is
+        // MIN_SPEED + GAIN * 20 = 1080 px/s; ramped to the top the same step exceeds 2400 px/s.
+        let dt = 1.0 / 60.0;
+        let p = pos2(520.0, 200.0);
+        let plain = edge_step(p, rect(), dt).x;
+        let ramped = edge_step_with_ramp(p, rect(), dt, crate::canvas_autoscroll::hold_max_ramp()).x;
+        assert!(plain > 0.0, "{plain}");
+        assert!(ramped > plain * 1.9, "the 2.5x ramp must move the small overshoot briskly: {plain} vs {ramped}");
+        assert!(ramped <= MAX_SPEED * dt + 1e-3, "still capped: {ramped}");
+    }
+
+    #[test]
+    fn hold_ramp_speeds_up_over_time_until_it_caps() {
+        let dt = 1.0 / 60.0;
+        let p = pos2(502.0, 200.0); // 2 px past the edge: `plain` is near MIN_SPEED.
+        let early = edge_step_with_ramp(p, rect(), dt, 1.0).x;
+        let later = edge_step_with_ramp(p, rect(), dt, crate::canvas_autoscroll::hold_max_ramp()).x;
+        assert!(early > 0.0, "{early}");
+        assert!((later - early * crate::canvas_autoscroll::hold_max_ramp()).abs() < 1e-3, "{early} vs {later}");
+    }
+
+    #[test]
+    fn hostile_ramp_does_not_amplify_or_crash() {
+        let dt = 1.0 / 60.0;
+        assert_eq!(edge_step_with_ramp(pos2(f32::NAN, 200.0), rect(), dt, f32::NAN), Vec2::ZERO);
+        assert_eq!(edge_step_with_ramp(pos2(600.0, 200.0), rect(), dt, -5.0), edge_step(pos2(600.0, 200.0), rect(), dt));
     }
 
     #[test]

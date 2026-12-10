@@ -658,6 +658,10 @@ pub struct UiState {
     pub camera_raw_scope: CameraRawScopeState,
     #[serde(default)]
     pub camera_raw_preview: CameraRawPreviewState,
+    /// Frame time the edge auto-scroll started ramping up (egui `input.time`, seconds); reset when
+    /// the pointer is inside the canvas or no tool drag is auto-scrolling. Never serialized.
+    #[serde(skip)]
+    pub autoscroll_ramp_started: Option<f64>,
 }
 
 impl Default for UiState {
@@ -780,6 +784,7 @@ impl Default for UiState {
             chrome: Default::default(),
             camera_raw_scope: Default::default(),
             camera_raw_preview: Default::default(),
+            autoscroll_ramp_started: None,
         }
     }
 }

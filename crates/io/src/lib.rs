@@ -19,7 +19,8 @@
 //! * OpenRaster (`.ora`) documents open and save with their layers, groups, blend modes,
 //!   opacity and visibility; see `ora`.
 //! * Krita (`.kra`, `.krz`) documents open with their paint layers, groups and transparency
-//!   masks (import only); see `kra`.
+//!   masks (import only); see `kra`. Krita brush presets (`.kpp`, `.bundle`) import through
+//!   `krita_brush`, and Clip Studio Paint materials (`.sut`) through `csp_brush`.
 //! * GIMP XCF (`.xcf`, `.xcf.gz`) documents open with their layers, groups, masks, blend modes,
 //!   channels and selection, read only; see `xcf`.
 //! * Affinity documents (`.af`, `.afdesign`, `.afphoto`, `.afpub`) open natively
@@ -40,9 +41,11 @@ pub mod affinity;
 pub mod annotations_map;
 pub mod asl_map;
 pub mod blocks;
+mod brush_tip;
 pub mod camera_raw_xmp;
 mod channel_map;
 pub mod comps_map;
+pub mod csp_brush;
 pub mod doc_path;
 pub mod effects_map;
 pub mod export_estimate;
@@ -56,6 +59,7 @@ mod png_steps;
 pub use gradient_bake::{Method as GradientMethod, bake as bake_gradient, bake_smooth_opacity as bake_gradient_smooth_opacity};
 mod duotone_map;
 mod kra;
+pub mod krita_brush;
 pub mod linked;
 pub mod memory;
 mod multichannel_map;

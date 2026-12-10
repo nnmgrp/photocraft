@@ -691,6 +691,203 @@ BrushFlow REAL, BrushHardness REAL, BrushSizeEffector BLOB, BrushOpacityEffector
     assert_eq!(b.transfer.opacity.curve.points(), vec![[0.0, 0.0], [0.5, 0.25], [1.0, 1.0]], "pressure curve");
 }
 
+/// Like [`synthetic_c2f_layer`], but with caller-chosen `Parameter` values and a
+/// caller-chosen declared-uncompressed tile size, for budget-rejection tests.
+fn synthetic_c2f_layer_with(parameter_values: [u32; 9], uncompressed_declared: u32) -> Vec<u8> {
+    let mut attribute = Vec::new();
+    let section_size = 4 + 18 + 36;
+    attribute.extend_from_slice(&8u32.to_be_bytes());
+    attribute.extend_from_slice(&(section_size as u32).to_be_bytes());
+    attribute.extend_from_slice(&9u32.to_be_bytes());
+    attribute.extend_from_slice(&utf16be("Parameter"));
+    for value in parameter_values {
+        attribute.extend_from_slice(&value.to_be_bytes());
+    }
+    let compressed = zlib_bytes(&[255, 0]);
+    let mut body = Vec::new();
+    for word in [0u32, uncompressed_declared, 2, 1, 0, compressed.len() as u32, 0] {
+        body.extend_from_slice(&word.to_be_bytes());
+    }
+    body.extend_from_slice(&compressed);
+    let mut block_data = Vec::new();
+    block_data.extend_from_slice(&((8 + 38 + body.len()) as u32).to_be_bytes());
+    block_data.extend_from_slice(&19u32.to_be_bytes());
+    block_data.extend_from_slice(&utf16be("BlockDataBeginChunk"));
+    block_data.extend_from_slice(&body);
+
+    let schema = headerless_leaf_page(
+        1024,
+        &[(
+            1,
+            record(&[
+                V::Text("table".into()),
+                V::Text("Offscreen".into()),
+                V::Text("Offscreen".into()),
+                V::Int(2),
+                V::Text("CREATE TABLE Offscreen (a, b, c, d, Attribute, BlockData)".into()),
+            ]),
+        )],
+    );
+    let offscreen =
+        headerless_leaf_page(1024, &[(1, record(&[V::Int(1), V::Text("x".into()), V::Text("x".into()), V::Int(0), V::Blob(attribute), V::Blob(block_data)]))]);
+    let mut layer = vec![0x89, b'C', b'2', b'F'];
+    layer.resize(52, 0);
+    layer.extend_from_slice(&schema);
+    layer.extend_from_slice(&offscreen);
+    layer
+}
+
+#[test]
+fn sut_previewimage_column_and_tar_preview_names_never_become_tips() {
+    // A Variant `PreviewImage` PNG is a preview, not a stamp.
+    const PREVIEW_SQL: &str = "CREATE TABLE Variant (VariantID INTEGER, VariantName TEXT, Size REAL, PreviewImage BLOB)";
+    let preview = pngout::png_rgba(2, 2, &[0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255]);
+    let mut db = DbBuilder::new(1024);
+    let node_page = db.alloc();
+    let variant_page = db.alloc();
+    db.write_leaf(variant_page, &[(1, record(&[V::Int(10), V::Text("Pen".into()), V::Real(12.0), V::Blob(preview.clone())]))]);
+    db.write_leaf(node_page, &[(1, record(&[V::Int(1), V::Text("N".into()), V::Int(10), V::Int(0)]))]);
+    db.master(&[("Node", node_page, NODE_SQL), ("Variant", variant_page, PREVIEW_SQL)]);
+    let imp = read_sut(&db.finish(), "g").unwrap();
+    assert!(matches!(imp.presets[0].brush.tip, TipShape::Round), "PreviewImage must not become the tip: {:?}", imp.presets[0].brush.tip);
+
+    // A non-preview PNG column next to the preview still stands in as the tip.
+    const BOTH_SQL: &str = "CREATE TABLE Variant (VariantID INTEGER, VariantName TEXT, Size REAL, PreviewImage BLOB, TipImage BLOB)";
+    let tip = pngout::png_rgba(1, 1, &[0, 0, 0, 255]);
+    let mut db = DbBuilder::new(1024);
+    let node_page = db.alloc();
+    let variant_page = db.alloc();
+    db.write_leaf(variant_page, &[(1, record(&[V::Int(10), V::Text("Pen".into()), V::Real(12.0), V::Blob(preview), V::Blob(tip)]))]);
+    db.write_leaf(node_page, &[(1, record(&[V::Int(1), V::Text("N".into()), V::Int(10), V::Int(0)]))]);
+    db.master(&[("Node", node_page, NODE_SQL), ("Variant", variant_page, BOTH_SQL)]);
+    let imp = read_sut(&db.finish(), "g").unwrap();
+    let TipShape::Sampled(tile) = &imp.presets[0].brush.tip else { panic!("TipImage PNG expected, got {:?}", imp.presets[0].brush.tip) };
+    assert_eq!((tile.width, tile.height), (1, 1), "the 1x1 TipImage, not the 2x2 preview");
+    assert_eq!(tile.data[0], 65535);
+
+    // TAR members named preview/sample are previews too, never tips.
+    let tip = pngout::png_rgba(2, 1, &[0, 0, 0, 255, 255, 255, 255, 255]);
+    let blob = tar_archive(&[("data/preview.png", &tip), ("data/sample.png", &tip)]);
+    let imp = read_sut(&sut_with_material_blob(blob), "g").unwrap();
+    assert!(matches!(imp.presets[0].brush.tip, TipShape::Round), "TAR preview/sample must not become the tip: {:?}", imp.presets[0].brush.tip);
+    assert!(imp.warnings.iter().any(|w| w.contains("no usable brush tip")), "{:?}", imp.warnings);
+}
+
+#[test]
+fn sut_angle_of_1e300_stays_finite() {
+    const ANGLE_SQL: &str = "CREATE TABLE Variant (VariantID INTEGER, VariantName TEXT, Size REAL, Angle REAL)";
+    let mut db = DbBuilder::new(1024);
+    let node_page = db.alloc();
+    let variant_page = db.alloc();
+    db.write_leaf(variant_page, &[(1, record(&[V::Int(10), V::Text("Pen".into()), V::Real(12.0), V::Real(1e300)]))]);
+    db.write_leaf(node_page, &[(1, record(&[V::Int(1), V::Text("N".into()), V::Int(10), V::Int(0)]))]);
+    db.master(&[("Node", node_page, NODE_SQL), ("Variant", variant_page, ANGLE_SQL)]);
+    let imp = read_sut(&db.finish(), "g").unwrap();
+    let angle = imp.presets[0].brush.angle;
+    assert!(angle.is_finite() && (0.0..360.0).contains(&angle), "angle {angle} must be finite and in range");
+}
+
+#[test]
+fn sut_crafted_c2f_over_pixel_and_inflate_budgets_is_rejected_without_panic() {
+    // Oversized plane: 20000x20000 would exceed the 32 MP plane budget.
+    let layer = synthetic_c2f_layer_with([20_000, 20_000, 10_000, 10_000, 0, 0, 0, 0, 2], 2);
+    let imp = read_sut(&sut_with_material_blob(layer), "g").unwrap();
+    assert!(matches!(imp.presets[0].brush.tip, TipShape::Round), "over-budget plane must be rejected: {:?}", imp.presets[0].brush.tip);
+    assert!(imp.warnings.iter().any(|w| w.contains("C2F")), "{:?}", imp.warnings);
+
+    // Declared uncompressed tile size beyond the whole-decode inflate budget.
+    let layer = synthetic_c2f_layer_with([2, 1, 2, 1, 0, 0, 0, 0, 2], 100_000_000);
+    let imp = read_sut(&sut_with_material_blob(layer), "g").unwrap();
+    assert!(matches!(imp.presets[0].brush.tip, TipShape::Round), "over-budget tile must be rejected: {:?}", imp.presets[0].brush.tip);
+
+    // Direct budget checks: inflation past the remaining budget and assembly
+    // past the pixel budget are refused without allocating the claimed size.
+    let compressed = zlib_bytes(&vec![0u8; 4096]);
+    let mut remaining = 16u64;
+    assert!(inflate_bounded(&compressed, &mut remaining).is_none(), "inflating past the remaining budget fails");
+    assert_eq!(remaining, 0, "an over-budget inflation exhausts the budget");
+    let tiles = vec![(0, C2fTile { width: 2, height: 1, px: vec![255, 0] })];
+    let mut plane_bytes = MAX_C2F_PLANE_TOTAL;
+    let mut attempts = MAX_C2F_ASSEMBLE_ATTEMPTS;
+    assert!(
+        assemble_c2f_plane(&tiles, 20_000, 20_000, 10_000, 10_000, &mut plane_bytes, &mut attempts).is_none(),
+        "a 20000x20000 plane exceeds MAX_C2F_PLANE_PIXELS"
+    );
+}
+
+/// A C2F layer with one `Offscreen` row holding an `Attribute` plus
+/// `block_columns` separate `BlockData` blobs, each a valid 2×1 tile. A hostile
+/// row may advertise hundreds of columns; the whole-`.layer` plane/byte/attempt
+/// caps must hold without decoding all of them.
+fn synthetic_c2f_layer_with_many_blocks(block_columns: usize) -> Vec<u8> {
+    let page_size = 4096usize;
+    let mut attribute = Vec::new();
+    let section_size = 4 + 18 + 36;
+    attribute.extend_from_slice(&8u32.to_be_bytes());
+    attribute.extend_from_slice(&(section_size as u32).to_be_bytes());
+    attribute.extend_from_slice(&9u32.to_be_bytes());
+    attribute.extend_from_slice(&utf16be("Parameter"));
+    for value in [2u32, 1, 2, 1, 0, 0, 0, 0, 2] {
+        attribute.extend_from_slice(&value.to_be_bytes());
+    }
+    let compressed = zlib_bytes(&[255, 0]);
+    let mut body = Vec::new();
+    for word in [0u32, 2, 2, 1, 0, compressed.len() as u32, 0] {
+        body.extend_from_slice(&word.to_be_bytes());
+    }
+    body.extend_from_slice(&compressed);
+    let mut block_data = Vec::new();
+    block_data.extend_from_slice(&((8 + 38 + body.len()) as u32).to_be_bytes());
+    block_data.extend_from_slice(&19u32.to_be_bytes());
+    block_data.extend_from_slice(&utf16be("BlockDataBeginChunk"));
+    block_data.extend_from_slice(&body);
+
+    let mut row = vec![V::Int(1), V::Text("x".into()), V::Text("x".into()), V::Int(0), V::Blob(attribute)];
+    for _ in 0..block_columns {
+        row.push(V::Blob(block_data.clone()));
+    }
+    let schema = headerless_leaf_page(
+        page_size,
+        &[(
+            1,
+            record(&[
+                V::Text("table".into()),
+                V::Text("Offscreen".into()),
+                V::Text("Offscreen".into()),
+                V::Int(2),
+                V::Text("CREATE TABLE Offscreen (a, b, c, d, Attribute, BlockData)".into()),
+            ]),
+        )],
+    );
+    let offscreen = headerless_leaf_page(page_size, &[(1, record(&row))]);
+    let mut layer = vec![0x89, b'C', b'2', b'F'];
+    layer.resize(52, 0);
+    layer.extend_from_slice(&schema);
+    layer.extend_from_slice(&offscreen);
+    layer
+}
+
+#[test]
+fn c2f_many_block_columns_are_capped_and_the_layer_budgets_are_shared() {
+    let layer = synthetic_c2f_layer_with_many_blocks(32);
+    let planes = c2f_planes(&layer).expect("the many-column C2F layer still decodes");
+    assert_eq!(planes.len(), MAX_C2F_PLANES, "a whole .layer assembles at most MAX_C2F_PLANES planes");
+    assert!(planes.iter().all(|p| (p.width, p.height) == (2, 1)));
+
+    // The payload/inflate/plane budgets live in `c2f_planes`: handing the same
+    // ones to a second grid must not give it a fresh ceiling.
+    let mut payload_budget = MAX_HEADERLESS_TOTAL_BYTES;
+    let mut inflate_budget = 2u64;
+    let mut remaining_plane_bytes = MAX_C2F_PLANE_TOTAL;
+    let mut remaining_attempts = MAX_C2F_ASSEMBLE_ATTEMPTS;
+    let first = planes_for_grid(&layer, 52, 4096, &mut payload_budget, &mut inflate_budget, &mut remaining_plane_bytes, &mut remaining_attempts)
+        .expect("the aligned grid decodes with a 2-byte inflate budget");
+    assert_eq!(first.len(), 1);
+    assert_eq!(inflate_budget, 0, "the shared inflate budget is spent on the first tile");
+    let second = planes_for_grid(&layer, 52, 4096, &mut payload_budget, &mut inflate_budget, &mut remaining_plane_bytes, &mut remaining_attempts);
+    assert!(second.is_none(), "an exhausted shared budget is not reset for the next grid");
+}
+
 #[test]
 fn create_table_column_parsing_honours_quotes_and_skips_constraints() {
     let cols = parse_create_table_columns(

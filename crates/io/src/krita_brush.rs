@@ -30,6 +30,10 @@ use crate::brush_tip::{StampTile, png_bytes_to_stamp};
 pub const MAX_BUNDLE_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
 /// Largest single entry read from a `.bundle`.
 pub const MAX_BUNDLE_ENTRY_BYTES: u64 = 32 * 1024 * 1024;
+/// Total decompressed `preset` XML a `.bundle` may spend across every `.kpp` in it.
+/// Thousands of tiny presets must not expand into gigabytes of XML even though each
+/// `.kpp` file itself is small (and mostly preview pixels).
+pub const MAX_BUNDLE_XML_TOTAL_BYTES: u64 = 32 * 1024 * 1024;
 /// Largest decompressed `preset` XML taken from a `.kpp` PNG text chunk.
 const MAX_PRESET_XML_BYTES: usize = 8 * 1024 * 1024;
 /// Largest GIMP brush pixel count accepted before downsampling.
@@ -41,6 +45,10 @@ const MAX_GBR_HEADER_BYTES: usize = 1024 * 1024;
 const MAX_XML_DEPTH: usize = 64;
 /// Most entries collected from one preset tree (outer XML plus nested fragments).
 const MAX_XML_ENTRIES: usize = 100_000;
+/// Longest string handed to tokenisation. A hostile multi-megabyte `name="…"` value
+/// must not be turned into a `Vec<char>`/`String` per descendant: only the first
+/// bytes participate in key matching, which a real key never needs beyond this.
+const MAX_TOKEN_INPUT_BYTES: usize = 256;
 
 /// The presets read from one file plus everything that could not be mapped.
 #[derive(Clone, Debug, Default)]
@@ -82,12 +90,23 @@ fn read_bundle_with_limits(bytes: &[u8], group: &str, max_total: u64, max_entry:
     if kpps.is_empty() {
         return Err("no Krita paintop presets (.kpp) found in the bundle".into());
     }
-    let mut budget = BundleBudget { total_read: 0, max_total, max_entry };
+    let mut budget = BundleBudget { total_read: 0, tip_read: 0, xml_read: 0, max_total, max_entry, max_xml_total: MAX_BUNDLE_XML_TOTAL_BYTES.min(max_total) };
     let mut warnings = Vec::new();
     let mut pending: Vec<(PendingPreset, Vec<String>)> = Vec::new();
     for kpp in &kpps {
         let data = budget.read(&reader, &kpp.original)?;
-        match preset_xml_from_png(&data).and_then(|xml| parse_preset_xml(&xml)) {
+        let xml = match preset_xml_from_png(&data) {
+            Ok(xml) => xml,
+            Err(e) => {
+                warnings.push(format!("\"{}\": {e}; skipped", kpp.original));
+                continue;
+            }
+        };
+        // Charge the decompressed XML against the bundle-wide XML budget before
+        // parsing it; exceeding it aborts the import instead of decompressing
+        // thousands of further presets.
+        budget.charge_xml(xml.len() as u64)?;
+        match parse_preset_xml(&xml) {
             Ok(mut parsed) => {
                 if parsed.name.is_none() {
                     parsed.name = Some(file_stem(&kpp.normalized));
@@ -107,7 +126,7 @@ fn read_bundle_with_limits(bytes: &[u8], group: &str, max_total: u64, max_entry:
                     let decoded = match tip_cache.get(&entry_name) {
                         Some(cached) => cached.clone(),
                         None => {
-                            let decoded = budget.read(&reader, &entry_name).and_then(|data| decode_tip_bytes(&entry_name, &data));
+                            let decoded = budget.read_tip(&reader, &entry_name).and_then(|data| decode_tip_bytes(&entry_name, &data));
                             tip_cache.insert(entry_name.clone(), decoded.clone());
                             decoded
                         }
@@ -150,23 +169,49 @@ fn read_bundle_with_limits(bytes: &[u8], group: &str, max_total: u64, max_entry:
 }
 
 struct BundleBudget {
+    /// Bytes read for `.kpp` presets (preview pixels included).
     total_read: u64,
+    /// Bytes read for brush tips under `brushes/`. Kept separate from
+    /// `total_read` so a large bundle's `.kpp` previews cannot silently starve
+    /// tip reads; tips still have their own ceiling of `max_total`.
+    tip_read: u64,
+    /// Decompressed `preset` XML charged across the whole bundle.
+    xml_read: u64,
     max_total: u64,
     max_entry: u64,
+    max_xml_total: u64,
 }
 
 impl BundleBudget {
     fn read(&mut self, reader: &photocraft_format::zip::ZipReader<'_>, original_name: &str) -> Result<Vec<u8>, String> {
-        let remaining = self.max_total.saturating_sub(self.total_read);
+        let data = self.read_with_allowance(reader, original_name, self.total_read)?;
+        self.total_read = self.total_read.saturating_add(data.len() as u64);
+        Ok(data)
+    }
+
+    fn read_tip(&mut self, reader: &photocraft_format::zip::ZipReader<'_>, original_name: &str) -> Result<Vec<u8>, String> {
+        let data = self.read_with_allowance(reader, original_name, self.tip_read)?;
+        self.tip_read = self.tip_read.saturating_add(data.len() as u64);
+        Ok(data)
+    }
+
+    fn read_with_allowance(&self, reader: &photocraft_format::zip::ZipReader<'_>, original_name: &str, already_read: u64) -> Result<Vec<u8>, String> {
+        let remaining = self.max_total.saturating_sub(already_read);
         let allowance = remaining.min(self.max_entry);
         if allowance == 0 {
             return Err(format!("Krita bundle exceeds its unpacked-size budget ({:?} bytes total, {:?} per entry)", self.max_total, self.max_entry));
         }
         let max = usize::try_from(allowance).unwrap_or(usize::MAX);
-        let data =
-            reader.read_by_name(original_name, max).map_err(|e| format!("bundle entry \"{original_name}\" cannot be read within its size limits: {e}"))?;
-        self.total_read = self.total_read.saturating_add(data.len() as u64);
-        Ok(data)
+        reader.read_by_name(original_name, max).map_err(|e| format!("bundle entry \"{original_name}\" cannot be read within its size limits: {e}"))
+    }
+
+    fn charge_xml(&mut self, len: u64) -> Result<(), String> {
+        let next = self.xml_read.saturating_add(len);
+        if next > self.max_xml_total {
+            return Err(format!("Krita bundle preset XML exceeds its budget ({:?} bytes total)", self.max_xml_total));
+        }
+        self.xml_read = next;
+        Ok(())
     }
 }
 
@@ -335,25 +380,44 @@ fn zlib_bounded(data: &[u8]) -> Result<Vec<u8>, String> {
 
 /// One element of a preset tree. The element is owned (not borrowed) so that elements
 /// parsed out of a nested XML fragment inside a `brush_definition` can live in the same list.
+///
+/// Ancestor context is *not* materialised as a glued `path` string per node (that made
+/// memory quadratic in depth and in the length of ancestor `name="…"` values). Instead
+/// each entry stores only its own tokens plus a `parent` index; lookups walk the parent
+/// chain, which is at most [`MAX_XML_DEPTH`] steps.
 struct XmlEntry {
     el: El,
-    /// Lower-cased alphanumeric tokens of the element's ancestor path (itself included)
-    /// plus its own attribute names: element names split on separators, `name="…"` values
-    /// and camel-case parts, and attribute names such as a nested `Brush` element's
-    /// `filename`/`spacing` or a `MaskGenerator`'s `diameter`/`ratio`.
-    tokens: Vec<String>,
-    path: String,
+    /// Lower-cased alphanumeric tokens of this node only: its (local) tag name,
+    /// its `name="…"` value (bounded, see [`MAX_TOKEN_INPUT_BYTES`]) and its attribute
+    /// names, split on separators with camel-case parts. Ancestors contribute their own
+    /// tokens when a lookup walks the `parent` chain.
+    own_tokens: Vec<String>,
+    /// Lower-cased local tag name (namespace prefix stripped).
+    local_name: String,
+    /// True when this node or any ancestor carries a preview/thumbnail token.
+    in_preview_subtree: bool,
+    /// Index of the parent entry in the entries list, if any.
+    parent: Option<usize>,
 }
 
-fn segment_of(el: &El) -> String {
-    let local = el.name.rsplit(':').next().unwrap_or(&el.name);
-    match el.attr("name") {
-        Some(n) => format!("{local}:{n}"),
-        None => local.to_string(),
+/// The first [`MAX_TOKEN_INPUT_BYTES`] bytes of `text`, cut at a char boundary.
+fn bounded_token_text(text: &str) -> &str {
+    if text.len() <= MAX_TOKEN_INPUT_BYTES {
+        return text;
     }
+    let mut end = MAX_TOKEN_INPUT_BYTES;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text.get(..end).unwrap_or("")
+}
+
+fn local_name_of(el: &El) -> String {
+    el.name.rsplit(':').next().unwrap_or(&el.name).to_ascii_lowercase()
 }
 
 fn camel_parts(chunk: &str) -> Vec<String> {
+    let chunk = bounded_token_text(chunk);
     let chars: Vec<char> = chunk.chars().collect();
     let mut parts = Vec::new();
     let mut start = 0usize;
@@ -372,6 +436,7 @@ fn camel_parts(chunk: &str) -> Vec<String> {
 }
 
 fn tokens_of(text: &str) -> Vec<String> {
+    let text = bounded_token_text(text);
     let mut out = Vec::new();
     for chunk in text.split(|c: char| !c.is_ascii_alphanumeric()) {
         if chunk.is_empty() {
@@ -388,84 +453,121 @@ fn tokens_of(text: &str) -> Vec<String> {
     out
 }
 
-fn entry_tokens(el: &El, path: &str) -> Vec<String> {
-    let mut tokens = tokens_of(path);
+/// Tokens of this node only: local tag, `name="…"` value and attribute names.
+fn own_tokens_of(el: &El) -> Vec<String> {
+    let mut tokens = tokens_of(&local_name_of(el));
+    if let Some(name) = el.attr("name") {
+        tokens.extend(tokens_of(name));
+    }
     for (name, _) in &el.attrs {
         tokens.extend(tokens_of(name));
     }
     tokens
 }
 
-/// Local names of the element and its ancestors (from its path segments, without the
-/// `name="…"` suffixes) that may hold a nested XML fragment as text.
-fn nested_context(path: &str, el: &El) -> bool {
-    let matches = |local: &str| matches!(local, "param" | "brush" | "brush_definition");
-    if matches(segment_of(el).rsplit(':').next().unwrap_or(&el.name)) {
+fn is_nested_context_name(local: &str) -> bool {
+    matches!(local, "param" | "brush" | "brush_definition")
+}
+
+/// Is `el` itself, or any ancestor reached via the parent chain, an element that may
+/// hold a nested XML fragment as text? Walks at most [`MAX_XML_DEPTH`] parents.
+fn nested_context(el: &El, parent: Option<usize>, entries: &[XmlEntry]) -> bool {
+    if is_nested_context_name(&local_name_of(el)) {
         return true;
     }
-    path.split('/')
-        .filter_map(|segment| segment.split(':').next())
-        .any(|local| matches!(local.to_ascii_lowercase().as_str(), "param" | "brush" | "brush_definition"))
+    let mut cur = parent;
+    let mut steps = 0usize;
+    while let Some(at) = cur {
+        if steps >= MAX_XML_DEPTH {
+            break;
+        }
+        steps += 1;
+        let Some(entry) = entries.get(at) else { break };
+        if is_nested_context_name(&entry.local_name) {
+            return true;
+        }
+        cur = entry.parent;
+    }
+    false
 }
 
 /// The nested XML fragment held as text by `el` (a `brush_definition`/`brush`/`param`
 /// element whose trimmed text starts with `<`), parsed into its own root element.
-fn nested_xml_root(el: &El, path: &str, depth: usize) -> Option<El> {
-    if depth >= MAX_XML_DEPTH || !nested_context(path, el) {
+/// `nested_budget` is the remaining total byte budget for nested fragments of this
+/// preset (initialised to [`MAX_PRESET_XML_BYTES`]); a fragment is only parsed when
+/// it fits, and its length is charged against the budget.
+fn nested_xml_root(el: &El, parent: Option<usize>, entries: &[XmlEntry], depth: usize, nested_budget: &mut usize) -> Option<El> {
+    if depth >= MAX_XML_DEPTH || !nested_context(el, parent, entries) {
         return None;
     }
     let text = el.text();
     let trimmed = text.trim();
-    if !trimmed.starts_with('<') || trimmed.len() > MAX_PRESET_XML_BYTES {
+    if !trimmed.starts_with('<') || trimmed.len() > *nested_budget || trimmed.len() > MAX_PRESET_XML_BYTES {
         return None;
     }
+    *nested_budget -= trimmed.len();
     craft_xml::parse(trimmed.as_bytes()).ok()
 }
 
 /// A shallow copy of an element for its entry: name, attributes and its own text
-/// children (everything the mapping reads), without cloning descendant subtrees.
+/// (and CDATA) children — everything the mapping reads — without cloning
+/// descendant subtrees. Child elements are dropped entirely: they are walked
+/// separately as their own [`XmlEntry`]s, so keeping (even empty) copies here
+/// only multiplies the clone work for a hostile element with millions of children.
 fn shallow_el(el: &El) -> El {
-    let children = el
-        .children
-        .iter()
-        .map(|node| match node {
-            craft_xml::Node::El(child) => craft_xml::Node::El(El { name: child.name.clone(), attrs: Vec::new(), children: Vec::new() }),
-            other => other.clone(),
-        })
-        .collect();
+    let children = el.children.iter().filter(|node| matches!(node, craft_xml::Node::Text(_) | craft_xml::Node::CData(_))).cloned().collect();
     El { name: el.name.clone(), attrs: el.attrs.clone(), children }
 }
 
 fn collect_entries(root: &El) -> Vec<XmlEntry> {
     let mut entries = Vec::new();
-    collect_tree(root, segment_of(root), 0, &mut entries);
+    let mut nested_budget = MAX_PRESET_XML_BYTES;
+    collect_tree(root, None, 0, false, &mut entries, &mut nested_budget);
     entries
 }
 
 /// Walk one tree (the outer preset XML, or one nested fragment) with an explicit
 /// stack, then recurse into nested fragments — at most [`MAX_XML_DEPTH`] levels
 /// deep overall, a strictly smaller text each time.
-fn collect_tree(root: &El, root_path: String, root_depth: usize, entries: &mut Vec<XmlEntry>) {
-    let mut stack: Vec<(&El, String, usize)> = vec![(root, root_path, root_depth)];
-    while let Some((el, path, depth)) = stack.pop() {
+///
+/// The stack carries only `(&El, parent index, depth, in_preview_subtree)`; no
+/// ancestor path string is ever built or copied. Entry/stack growth is checked
+/// against [`MAX_XML_ENTRIES`] before pushing children and on every pop: only
+/// `room = MAX_XML_ENTRIES - (entries + stack)` children are ever materialised,
+/// so a lone element with millions of children cannot blow up the tree walk.
+fn collect_tree(root: &El, root_parent: Option<usize>, root_depth: usize, root_in_preview: bool, entries: &mut Vec<XmlEntry>, nested_budget: &mut usize) {
+    let mut stack: Vec<(&El, Option<usize>, usize, bool)> = vec![(root, root_parent, root_depth, root_in_preview)];
+    while let Some((el, parent, depth, parent_in_preview)) = stack.pop() {
         if entries.len() >= MAX_XML_ENTRIES {
             return;
         }
-        let nested = nested_xml_root(el, &path, depth);
-        entries.push(XmlEntry { tokens: entry_tokens(el, &path), path: path.clone(), el: shallow_el(el) });
+        let nested = nested_xml_root(el, parent, entries, depth, nested_budget);
+        let own_tokens = own_tokens_of(el);
+        let own_is_preview = own_tokens.iter().any(|t| t.contains("preview") || t.contains("thumbnail"));
+        let in_preview_subtree = parent_in_preview || own_is_preview;
+        let my_index = entries.len();
+        entries.push(XmlEntry { el: shallow_el(el), own_tokens, local_name: local_name_of(el), in_preview_subtree, parent });
         if depth >= MAX_XML_DEPTH {
             continue;
         }
         if let Some(nested_el) = nested {
-            let nested_path = format!("{path}/{}", segment_of(&nested_el));
-            collect_tree(&nested_el, nested_path, depth + 1, entries);
+            if entries.len().saturating_add(stack.len()) < MAX_XML_ENTRIES {
+                collect_tree(&nested_el, Some(my_index), depth + 1, in_preview_subtree, entries, nested_budget);
+            }
             if entries.len() >= MAX_XML_ENTRIES {
                 return;
             }
         }
-        let children: Vec<&El> = el.elements().collect();
+        let room = MAX_XML_ENTRIES.saturating_sub(entries.len().saturating_add(stack.len()));
+        if room == 0 {
+            continue;
+        }
+        let children: Vec<&El> = el.elements().take(room).collect();
         for child in children.into_iter().rev() {
-            stack.push((child, format!("{path}/{}", segment_of(child)), depth + 1));
+            if entries.len().saturating_add(stack.len()) >= MAX_XML_ENTRIES {
+                break;
+            }
+            stack.push((child, Some(my_index), depth + 1, in_preview_subtree));
         }
     }
 }
@@ -541,14 +643,29 @@ fn entry_bool(entry: &XmlEntry) -> Option<bool> {
     None
 }
 
-fn has_token(entry: &XmlEntry, key: &str) -> bool {
-    entry.tokens.iter().any(|t| t == key) || (key == "size" && entry.tokens.iter().any(|t| t == "brushsize"))
+/// Does `entries[index]` or any ancestor (walked via `parent`, at most
+/// [`MAX_XML_DEPTH`] steps) carry token `key` among its own tokens?
+fn has_token(entries: &[XmlEntry], index: usize, key: &str) -> bool {
+    let mut cur = Some(index);
+    let mut steps = 0usize;
+    while let Some(at) = cur {
+        if steps >= MAX_XML_DEPTH {
+            break;
+        }
+        steps += 1;
+        let Some(entry) = entries.get(at) else { break };
+        if entry.own_tokens.iter().any(|t| t == key) || (key == "size" && entry.own_tokens.iter().any(|t| t == "brushsize")) {
+            return true;
+        }
+        cur = entry.parent;
+    }
+    false
 }
 
 fn find_number(entries: &[XmlEntry], keys: &[&str]) -> Option<f64> {
     for key in keys {
-        for entry in entries {
-            if has_token(entry, key)
+        for (index, entry) in entries.iter().enumerate() {
+            if has_token(entries, index, key)
                 && let Some(v) = entry_number(entry, key)
             {
                 return Some(v);
@@ -559,9 +676,22 @@ fn find_number(entries: &[XmlEntry], keys: &[&str]) -> Option<f64> {
 }
 
 fn pressure_flag(entries: &[XmlEntry], target: &str) -> bool {
-    entries.iter().any(|entry| {
-        let pressure = entry.tokens.iter().any(|t| t.contains("pressure"));
-        let targeted = entry.tokens.iter().any(|t| t == target || (t.contains("pressure") && t.contains(target)));
+    entries.iter().enumerate().any(|(index, entry)| {
+        let (mut pressure, mut targeted) = (false, false);
+        let mut cur = Some(index);
+        let mut steps = 0usize;
+        while let Some(at) = cur {
+            if steps >= MAX_XML_DEPTH {
+                break;
+            }
+            steps += 1;
+            let Some(chain_entry) = entries.get(at) else { break };
+            for token in &chain_entry.own_tokens {
+                pressure |= token.contains("pressure");
+                targeted |= token == target || (token.contains("pressure") && token.contains(target));
+            }
+            cur = chain_entry.parent;
+        }
         pressure && targeted && entry_bool(entry) == Some(true)
     })
 }
@@ -614,10 +744,14 @@ fn preset_name(entries: &[XmlEntry]) -> Option<String> {
 
 fn tip_candidate_score(source_lower: &str, value: &str) -> Option<(usize, usize)> {
     let value_lower = value.to_ascii_lowercase();
+    // Only a literal `icon` *file* is filtered by the value: a stamp named after
+    // a brush whose name merely contains the substring "icon" (e.g. "Silicon Pen",
+    // "Icon Ink") must still be linkable.
+    let icon_file = value_lower.split(|c: char| !c.is_ascii_alphanumeric()).any(|t| t == "icon");
     if value_lower.contains("://")
         || value_lower.contains("preview")
         || value_lower.contains("thumbnail")
-        || value_lower.contains("icon")
+        || icon_file
         || source_lower.contains("preview")
         || source_lower.contains("thumbnail")
         // A texture/pattern image is not the tip, even inside a brush paintop section.
@@ -648,13 +782,62 @@ fn tip_candidate_score(source_lower: &str, value: &str) -> Option<(usize, usize)
     Some((priority, ext_rank))
 }
 
+/// Bounded ancestor source for tip scoring: `local:name` segments walked via the
+/// parent chain (each `name` value truncated to [`MAX_TOKEN_INPUT_BYTES`], the whole
+/// string capped), plus an optional extra attribute name. Replaces the old glued
+/// `path`, which copied every ancestor's full `name="…"` into every descendant.
+fn ancestor_source(entries: &[XmlEntry], index: usize, extra: Option<&str>) -> String {
+    const MAX_SOURCE_BYTES: usize = 1024;
+    let mut source = String::new();
+    let mut cur = Some(index);
+    let mut steps = 0usize;
+    while let Some(at) = cur {
+        if steps >= MAX_XML_DEPTH || source.len() >= MAX_SOURCE_BYTES {
+            break;
+        }
+        steps += 1;
+        let Some(entry) = entries.get(at) else { break };
+        if entry.in_preview_subtree && !source.contains("preview") {
+            source.push_str(" preview");
+        }
+        source.push_str(&entry.local_name);
+        if let Some(name) = entry.el.attr("name") {
+            source.push(':');
+            source.push_str(&bounded_token_text(name).to_ascii_lowercase());
+        }
+        source.push('/');
+        cur = entry.parent;
+    }
+    if let Some(extra) = extra {
+        source.push(' ');
+        source.push_str(&bounded_token_text(extra).to_ascii_lowercase());
+    }
+    if source.len() > MAX_SOURCE_BYTES {
+        let mut end = MAX_SOURCE_BYTES;
+        while end > 0 && !source.is_char_boundary(end) {
+            end -= 1;
+        }
+        source.truncate(end);
+    }
+    source
+}
+
+/// A trimmed tip value that is worth scoring: non-empty, at most 512 bytes, a
+/// local file (no `://`) ending in `.gbr`/`.png`. Anything else is rejected here
+/// so [`ancestor_source`] is only ever built for real file candidates.
+fn tip_value_candidate(value: &str) -> Option<&str> {
+    let value = value.trim().trim_matches('"').trim();
+    if value.is_empty() || value.len() > 512 || value.contains("://") {
+        return None;
+    }
+    let tail = value.len().checked_sub(4).and_then(|i| value.get(i..))?;
+    let filelike = tail.len() == 4 && (tail.eq_ignore_ascii_case(".gbr") || tail.eq_ignore_ascii_case(".png"));
+    filelike.then_some(value)
+}
+
 fn tip_ref_of(entries: &[XmlEntry]) -> Option<String> {
     let mut best: Option<(usize, usize, usize, String)> = None;
-    let consider = |source: String, value: &str, order: usize, best: &mut Option<(usize, usize, usize, String)>| {
-        let value = value.trim().trim_matches('"').trim();
-        if value.is_empty() || value.len() > 512 {
-            return;
-        }
+    let consider = |source: &str, value: &str, order: usize, best: &mut Option<(usize, usize, usize, String)>| {
         let Some((priority, ext_rank)) = tip_candidate_score(&source.to_ascii_lowercase(), value) else { return };
         let candidate = (priority, ext_rank, order, value.to_string());
         if best.as_ref().is_none_or(|b| (candidate.0, candidate.1, candidate.2) < (b.0, b.1, b.2)) {
@@ -662,14 +845,18 @@ fn tip_ref_of(entries: &[XmlEntry]) -> Option<String> {
         }
     };
     for (order, entry) in entries.iter().enumerate() {
+        if entry.in_preview_subtree {
+            continue;
+        }
         for (attr_name, attr_value) in &entry.el.attrs {
-            consider(format!("{} {attr_name}", entry.path), attr_value, order, &mut best);
+            let Some(value) = tip_value_candidate(attr_value) else { continue };
+            let source = ancestor_source(entries, order, Some(attr_name));
+            consider(&source, value, order, &mut best);
         }
         let text = entry.el.text();
-        let trimmed = text.trim();
-        if !trimmed.is_empty() && trimmed.len() <= 512 {
-            consider(entry.path.clone(), trimmed, order, &mut best);
-        }
+        let Some(value) = tip_value_candidate(&text) else { continue };
+        let source = ancestor_source(entries, order, None);
+        consider(&source, value, order, &mut best);
     }
     best.map(|(_, _, _, value)| value)
 }
@@ -699,14 +886,16 @@ fn parse_preset_xml(xml: &[u8]) -> Result<PendingPreset, String> {
     if let Some(v) = find_number(&entries, &["flow"]) {
         brush.flow = normalized_fraction(v);
     }
-    if let Some(v) = find_number(&entries, &["angle", "rotation"]) {
-        brush.angle = (v as f32).rem_euclid(360.0);
+    if let Some(v) = find_number(&entries, &["angle", "rotation"]).filter(|v| v.is_finite()) {
+        // Reduce in f64 first: `(1e300 as f32)` is infinite and its `rem_euclid`
+        // would be NaN, poisoning `brush.angle`.
+        brush.angle = v.rem_euclid(360.0) as f32;
     }
     if let Some(v) = find_number(&entries, &["roundness"]) {
         brush.roundness = normalized_fraction(v).clamp(0.01, 1.0);
     } else {
-        for entry in &entries {
-            if entry.tokens.iter().any(|t| t == "maskgenerator") && has_token(entry, "ratio") {
+        for (index, entry) in entries.iter().enumerate() {
+            if has_token(&entries, index, "maskgenerator") && has_token(&entries, index, "ratio") {
                 if let Some(v) = entry_number(entry, "ratio") {
                     brush.roundness = normalized_fraction(v).clamp(0.01, 1.0);
                 }
@@ -766,19 +955,10 @@ fn is_gbr_header(bytes: &[u8]) -> bool {
 }
 
 /// Does a run of alpha bytes (`bpp == 4` stamps) carry the silhouette, as in
-/// `crate::brush_tip`: some pixel (partly) transparent and some pixel painting?
+/// `crate::brush_tip`: some pixel (partly) transparent? A fully transparent stamp
+/// therefore keeps zero coverage instead of becoming a black square via `1.0 - luma`.
 fn gbr_alpha_carries_shape(data: &[u8], bpp: usize) -> bool {
-    let mut saw_transparent = false;
-    let mut saw_paint = false;
-    for px in data.chunks_exact(bpp) {
-        let alpha = *px.get(bpp - 1).unwrap_or(&0);
-        saw_transparent |= alpha < 255;
-        saw_paint |= alpha > 0;
-        if saw_transparent && saw_paint {
-            return true;
-        }
-    }
-    false
+    data.chunks_exact(bpp).any(|px| px.get(bpp - 1).copied().unwrap_or(0) < 255)
 }
 
 fn parse_gbr(bytes: &[u8]) -> Result<GbrTip, String> {

@@ -2,11 +2,12 @@
 //! [`GrayTile`]s with the polarity PhotoCraft expects.
 //!
 //! `GrayTile` stores coverage: `65535` (`1.0`) is full paint and `0` is transparent. Stamp
-//! files draw in two opposite ways, so the polarity is auto-detected per image: when the
-//! alpha channel actually varies (a drawing on a transparent background) the coverage is the
-//! alpha itself — a white stamp on transparency must not be inverted away — and otherwise
-//! (no alpha, or a fully opaque image: the classic black shape on white) the coverage is
-//! `1.0 - luma`. Tips larger than [`crate::abr_map::MAX_TIP_EDGE`] are box-downsampled to it.
+//! files draw in two opposite ways, so the polarity is auto-detected per image: when any
+//! pixel is (partly) transparent the coverage is the alpha itself — a white stamp on
+//! transparency must not be inverted away, and a fully transparent stamp stays empty — and
+//! otherwise (no alpha, or a fully opaque image: the classic black shape on white) the
+//! coverage is `1.0 - luma`. Tips larger than [`crate::abr_map::MAX_TIP_EDGE`] are
+//! box-downsampled to it.
 
 use photocraft_codecs::{ChannelLayout, Format, Image};
 use photocraft_paint::GrayTile;
@@ -37,24 +38,17 @@ pub(crate) fn image_to_stamp(img: &Image) -> Result<StampTile, String> {
 }
 
 /// Does the alpha channel of an image with `channels` per pixel carry the silhouette?
-/// True when some pixel is (partly) transparent and some pixel paints at all.
+/// True when some pixel is (partly) transparent. A fully transparent stamp therefore
+/// also takes its (zero) coverage from alpha instead of becoming a black square via
+/// `1.0 - luma`; the luma branch is only for fully opaque images.
 fn alpha_carries_shape(img: &Image, pixels: usize, channels: usize) -> bool {
-    let mut saw_transparent = false;
-    let mut saw_paint = false;
-    for p in 0..pixels {
-        let alpha = img.sample_normalized(p * channels + channels - 1).clamp(0.0, 1.0);
-        saw_transparent |= alpha < 0.999;
-        saw_paint |= alpha > 0.0;
-        if saw_transparent && saw_paint {
-            return true;
-        }
-    }
-    false
+    (0..pixels).any(|p| img.sample_normalized(p * channels + channels - 1).clamp(0.0, 1.0) < 0.999)
 }
 
-/// The ink-coverage plane of a decoded image. When the alpha channel varies it *is* the
-/// coverage (a light or white stamp on a transparent background keeps its shape); otherwise
-/// the image is a black-on-white stamp and the coverage is `1.0 - luma`.
+/// The ink-coverage plane of a decoded image. When any pixel is (partly) transparent the
+/// alpha *is* the coverage (a light or white stamp on a transparent background keeps its
+/// shape, and a fully transparent stamp stays empty); otherwise the image is a
+/// black-on-white stamp and the coverage is `1.0 - luma`.
 fn ink_plane(img: &Image) -> Result<Vec<f32>, String> {
     let layout = img.layout();
     let channels = layout.channels();
@@ -253,5 +247,13 @@ mod tests {
         let stamp = png_bytes_to_stamp(&pngout::png_rgba(3, 3, &pixels)).unwrap();
         assert_eq!(stamp.tile.data[4], 65535, "opaque black centre paints");
         assert!(stamp.tile.data.iter().enumerate().all(|(i, &v)| i == 4 || v == 0), "opaque white edges paint nothing: {:?}", stamp.tile.data);
+    }
+
+    #[test]
+    fn a_fully_transparent_stamp_has_zero_coverage_everywhere() {
+        // `[0, 0, 0, 0]` pixels: alpha carries the (empty) shape, so `1.0 - luma`
+        // must not turn the stamp into a fully painted black square.
+        let stamp = png_bytes_to_stamp(&pngout::png_rgba(2, 2, &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])).unwrap();
+        assert_eq!(stamp.tile.data.as_ref(), [0u16, 0, 0, 0].as_slice(), "a fully transparent stamp paints nothing");
     }
 }

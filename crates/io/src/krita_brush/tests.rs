@@ -149,6 +149,22 @@ fn bundle_links_the_external_png_tip_with_correct_polarity() {
 }
 
 #[test]
+fn bundle_preset_name_containing_icon_does_not_discard_its_tip() {
+    // "Silicon Pen" merely contains the substring "icon". The preview heuristic
+    // must not treat the whole preset as a preview: `brushes/silicon.png` is the
+    // stamp and has to be linked as a sampled tip.
+    let xml =
+        r#"<Preset name="Silicon Pen"><paintop><param name="size" value="20"/><param name="predefinedBrush" value="brushes/silicon.png"/></paintop></Preset>"#;
+    let tip = pngout::png_rgba(2, 1, &[0, 0, 0, 255, 255, 255, 255, 255]);
+    let bytes = bundle_zip(&kpp(xml), "brushes/silicon.png", &tip);
+    let imp = read_bundle(&bytes, "MyBundle").unwrap();
+    assert!(imp.presets[0].name == "Silicon Pen");
+    let TipShape::Sampled(tile) = &imp.presets[0].brush.tip else { panic!("silicon.png stamp expected, got {:?}", imp.presets[0].brush.tip) };
+    assert_eq!((tile.width, tile.height), (2, 1));
+    assert_eq!(tile.data[0], 65535, "black opaque paints");
+}
+
+#[test]
 fn png_stamp_polarity_is_auto_detected_from_the_alpha_channel() {
     // A white stamp on a transparent background: coverage comes from the alpha,
     // so the white centre paints fully instead of being inverted away.
@@ -292,6 +308,40 @@ fn bundle_presets_without_tips_use_round_and_keep_folders() {
     assert_eq!(imp.presets[0].folder, vec!["ink".to_string(), "sub".to_string()]);
     assert!(imp.presets[1].folder.is_empty());
     assert!(imp.presets.iter().all(|p| matches!(p.brush.tip, TipShape::Round)));
+}
+
+#[test]
+fn kpp_with_a_huge_ancestor_name_and_thousands_of_children_parses_without_quadratic_blowup() {
+    // A ~200 KB `name="…"` on an ancestor of thousands of `<b/>` children used to be
+    // copied into every descendant's glued path string (quadratic time/memory).
+    // Parsing must now stay linear-ish and still map the sibling size parameter.
+    let long_name = "A".repeat(200_000);
+    let children = "<b/>".repeat(5_000);
+    let xml = format!(r#"<Preset name="Big"><paintop><wrap name="{long_name}">{children}</wrap><param name="size" value="17"/></paintop></Preset>"#);
+    let started = std::time::Instant::now();
+    let imp = read_kpp(&kpp(&xml), "g").unwrap();
+    assert!(started.elapsed() < std::time::Duration::from_secs(10), "elapsed {:?}", started.elapsed());
+    assert_eq!(imp.presets.len(), 1);
+    assert_eq!(imp.presets[0].brush.size, 17.0, "the size parameter after the huge subtree still maps");
+}
+
+#[test]
+fn a_fully_transparent_gbr_stamp_has_zero_coverage_everywhere() {
+    // 4-bpp pixels `[0, 0, 0, 0]`: alpha carries the (empty) shape, so the stamp
+    // must not become a fully painted black square via `1.0 - luma`.
+    let gbr = real_gbr(2, 2, 2, 4, 10, "empty", &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    let direct = read_gbr(&gbr, "G").unwrap();
+    let TipShape::Sampled(tile) = &direct.presets[0].brush.tip else { panic!("gbr tip expected") };
+    assert_eq!(tile.data.as_ref(), [0u16, 0, 0, 0].as_slice(), "a fully transparent .gbr paints nothing");
+}
+
+#[test]
+fn kpp_angle_of_1e300_stays_finite() {
+    // `(1e300 as f32)` is infinite; reducing in f64 keeps the angle finite.
+    let xml = r#"<Preset name="A"><paintop><param name="angle" value="1e300"/></paintop></Preset>"#;
+    let imp = read_kpp(&kpp(xml), "g").unwrap();
+    let angle = imp.presets[0].brush.angle;
+    assert!(angle.is_finite() && (0.0..360.0).contains(&angle), "angle {angle} must be finite and in range");
 }
 
 #[test]

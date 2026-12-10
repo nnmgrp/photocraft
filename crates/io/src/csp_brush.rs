@@ -702,7 +702,7 @@ pub fn read_sut(bytes: &[u8], group: &str) -> Result<CspImport, String> {
         let variant_row_slice = variant_row.map(|v| &**v);
         let tip_file_data: Option<Vec<u8>> =
             linked_material_bytes(variants.as_ref(), variant_row_slice, materials.as_ref(), &material_by_id, single_working_node);
-        let blob = tip_file_data.or_else(|| direct_png_blob(variant_row_slice));
+        let blob = tip_file_data.or_else(|| direct_png_blob(variants.as_ref(), variant_row_slice));
         if let Some(data) = &blob {
             apply_embedded_tip(data, &mut brush, size_from_variant, &mut warnings);
         }
@@ -841,8 +841,10 @@ fn apply_variant_settings(table: &Table, row: &[Value], brush: &mut BrushSetting
     if let Some(v) = table.float(row, &["BrushHardness", "Hardness"]) {
         brush.hardness = normalized_fraction(v);
     }
-    if let Some(v) = table.float(row, &["BrushRotation", "Angle", "Rotation"]) {
-        brush.angle = (v as f32).rem_euclid(360.0);
+    if let Some(v) = table.float(row, &["BrushRotation", "Angle", "Rotation"]).filter(|v| v.is_finite()) {
+        // Reduce in f64 first: `(1e300 as f32)` is infinite and its `rem_euclid`
+        // would be NaN, poisoning `brush.angle`.
+        brush.angle = v.rem_euclid(360.0) as f32;
     }
     if let Some(v) = table.float(row, &["BrushThickness"]) {
         brush.roundness = normalized_fraction(v).clamp(0.01, 1.0);
@@ -989,9 +991,23 @@ fn linked_material_bytes(
     None
 }
 
-fn direct_png_blob(variant_row: Option<&[Value]>) -> Option<Vec<u8>> {
+/// Column names that hold a preview/thumbnail rather than the brush tip itself.
+fn column_name_is_preview(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    ["thumb", "icon", "preview", "sample", "snapshot"].iter().any(|needle| lower.contains(needle))
+}
+
+fn direct_png_blob(variants: Option<&Table>, variant_row: Option<&[Value]>) -> Option<Vec<u8>> {
     let row = variant_row?;
-    for value in row {
+    for (at, value) in row.iter().enumerate() {
+        // A `PreviewImage`/`Thumbnail`/... column is a preview, never the tip:
+        // only PNG blobs in non-preview columns may stand in directly.
+        if let Some(table) = variants
+            && let Some(column) = table.schema.columns.get(at)
+            && column_name_is_preview(column)
+        {
+            continue;
+        }
         if let Some(blob) = value.as_blob()
             && is_png_blob(blob)
         {
@@ -1052,19 +1068,59 @@ fn png_to_raw_plane(png: &[u8]) -> Option<RawPlane> {
     Some(RawPlane { width, height, data })
 }
 
-fn raw_plane_to_f32(plane: &RawPlane, inverted: bool) -> Vec<f32> {
-    plane
-        .data
-        .iter()
-        .map(|&v| {
-            let coverage = if inverted { 255 - v } else { v };
-            f32::from(coverage) / 255.0
-        })
-        .collect()
+fn raw_plane_to_f32(plane: &RawPlane, inverted: bool) -> (u32, u32, Vec<f32>) {
+    let max = crate::abr_map::MAX_TIP_EDGE;
+    if plane.width <= max && plane.height <= max {
+        let data = plane
+            .data
+            .iter()
+            .map(|&v| {
+                let coverage = if inverted { 255 - v } else { v };
+                f32::from(coverage) / 255.0
+            })
+            .collect();
+        return (plane.width, plane.height, data);
+    }
+    // Box-downsample the u8 plane to MAX_TIP_EDGE *before* allocating any f32
+    // plane, so a huge C2F plane never materialises as `pixels × 4` bytes.
+    let k = (plane.width.max(plane.height) as f32 / max as f32).max(1.0);
+    let nw = ((plane.width as f32 / k).round() as u32).clamp(1, max);
+    let nh = ((plane.height as f32 / k).round() as u32).clamp(1, max);
+    let span = |i: u32, n: u32, m: u32| {
+        let at = |idx: u32| usize::try_from(u64::from(idx) * u64::from(n) / u64::from(m)).unwrap_or(usize::MAX);
+        (at(i), at(i + 1).max(at(i).saturating_add(1)).min(n as usize))
+    };
+    let mut out = vec![0.0f32; nw as usize * nh as usize];
+    for y in 0..nh {
+        let (y0, y1) = span(y, plane.height, nh);
+        for x in 0..nw {
+            let (x0, x1) = span(x, plane.width, nw);
+            let (mut sum, mut n) = (0u64, 0u64);
+            for yy in y0..y1 {
+                for xx in x0..x1 {
+                    if let Some(&v) = plane.data.get(yy * plane.width as usize + xx) {
+                        sum += u64::from(if inverted { 255 - v } else { v });
+                        n += 1;
+                    }
+                }
+            }
+            if let Some(slot) = out.get_mut(y as usize * nw as usize + x as usize) {
+                *slot = sum.checked_div(n).map_or(0.0, |avg| avg as f32 / 255.0);
+            }
+        }
+    }
+    (nw, nh, out)
 }
 
 fn apply_raw_plane(plane: &RawPlane, inverted: bool, brush: &mut BrushSettings, size_from_variant: bool, warnings: &mut BTreeSet<String>) {
-    let stamp = crate::brush_tip::plane_to_stamp(plane.width, plane.height, raw_plane_to_f32(plane, inverted));
+    let original_max_edge = plane.width.max(plane.height);
+    let (width, height, data) = raw_plane_to_f32(plane, inverted);
+    let mut stamp = crate::brush_tip::plane_to_stamp(width, height, data);
+    // The plane was already fitted above; report the plane's true original size.
+    stamp.original_max_edge = original_max_edge;
+    if original_max_edge > crate::abr_map::MAX_TIP_EDGE {
+        stamp.downsampled = true;
+    }
     apply_stamp(stamp, brush, size_from_variant, warnings);
 }
 
@@ -1163,7 +1219,7 @@ fn parse_tar(data: &[u8]) -> Option<Vec<TarEntry<'_>>> {
 
 fn tar_name_is_preview(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
-    lower.contains("thumbnail") || lower.contains("icon")
+    ["thumbnail", "icon", "preview", "sample"].iter().any(|needle| lower.contains(needle))
 }
 
 fn apply_tar_tip(entries: &[TarEntry<'_>], brush: &mut BrushSettings, size_from_variant: bool, warnings: &mut BTreeSet<String>) {
@@ -1237,8 +1293,29 @@ fn apply_embedded_tip(data: &[u8], brush: &mut BrushSettings, size_from_variant:
 // either 8 or 1 bit per pixel.
 
 const MAX_C2F_TILE_PIXELS: u64 = 1 << 24;
-const MAX_C2F_PLANE_PIXELS: u64 = 1 << 28;
+/// 32 MP is ample for real CSP brushes (~2352×11394) while keeping the u8 plane
+/// (and the downsampled f32 conversion) in the tens of megabytes even on wasm32.
+const MAX_C2F_PLANE_PIXELS: u64 = 32_000_000;
 const MAX_C2F_INFLATED: u64 = 1 << 26;
+/// Total inflated bytes budgeted across the whole `.layer`/C2F decode, not per tile.
+const MAX_C2F_INFLATE_TOTAL: u64 = 64 * 1024 * 1024;
+/// Total assembled-plane byte budget across the whole `.layer`/C2F decode.
+const MAX_C2F_PLANE_TOTAL: usize = 64 * 1024 * 1024;
+/// Upper bound on the number of planes assembled for a whole `.layer`.
+const MAX_C2F_PLANES: usize = 16;
+/// Upper bound on plane-assembly attempts across a whole `.layer`.
+const MAX_C2F_ASSEMBLE_ATTEMPTS: usize = 64;
+/// Headerless (C2F page-space) table limits.
+const MAX_HEADERLESS_ROWS: usize = 100_000;
+const MAX_HEADERLESS_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_HEADERLESS_PAGES: usize = 65_536;
+/// Bounds for the `offscreen_roots` fallback scan and root collection.
+const MAX_OFFSCREEN_SCAN_PAGES: usize = 4096;
+const MAX_OFFSCREEN_SCAN_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_OFFSCREEN_ROOTS: usize = 8;
+/// Bytes of the page space sounded out per fallback grid in `c2f_planes`.
+const MAX_FALLBACK_SCORE_BYTES: usize = 256 * 1024;
+const MAX_FALLBACK_SCORE_CALLS: usize = 16_384;
 const C2F_FAST_BASE: usize = 52;
 const C2F_FAST_PAGE: usize = 1024;
 /// Mean absolute difference (0..1) a decoded plane may have from the shipped
@@ -1254,6 +1331,15 @@ struct HeaderlessDb<'a> {
     data: &'a [u8],
     base: usize,
     page_size: usize,
+}
+
+/// Mutable state of one bounded headerless-table walk.
+struct HeaderlessWalk<'x> {
+    max_payload: usize,
+    max_rows: usize,
+    budget: &'x mut u64,
+    seen: &'x mut HashSet<u32>,
+    rows: &'x mut Vec<Vec<Value>>,
 }
 
 impl<'a> HeaderlessDb<'a> {
@@ -1311,51 +1397,63 @@ impl<'a> HeaderlessDb<'a> {
         db.decode_record(payload).ok()
     }
 
-    fn rows(&self, root: u32) -> Vec<Vec<Value>> {
-        self.rows_limited(root, usize::MAX)
+    /// Records larger than `max_payload` are skipped without being copied — a
+    /// schema (`sqlite_master`) scan over every page must not inflate megabytes
+    /// of `Offscreen` blobs to find one small row. Row count, visited pages and
+    /// total payload bytes (local + overflow, charged from the declared cell
+    /// payload length before any copy) are hard-bounded as well.
+    fn rows_limited(&self, root: u32, max_payload: usize) -> Vec<Vec<Value>> {
+        let mut budget = MAX_HEADERLESS_TOTAL_BYTES;
+        self.rows_bounded(root, max_payload, MAX_HEADERLESS_ROWS, &mut budget)
     }
 
-    /// Like [`Self::rows`] but records larger than `max_payload` are skipped
-    /// without being copied — a schema (`sqlite_master`) scan over every page
-    /// must not inflate megabytes of `Offscreen` blobs to find one small row.
-    fn rows_limited(&self, root: u32, max_payload: usize) -> Vec<Vec<Value>> {
+    /// Like [`Self::rows_limited`], but the caller supplies the remaining total
+    /// payload budget so several tables/roots in one decode share one ceiling
+    /// instead of each getting a fresh one.
+    fn rows_bounded(&self, root: u32, max_payload: usize, max_rows: usize, budget: &mut u64) -> Vec<Vec<Value>> {
         let mut rows = Vec::new();
         let mut seen = HashSet::new();
-        self.walk(root, 0, max_payload, &mut seen, &mut rows);
+        let mut state = HeaderlessWalk { max_payload, max_rows, budget, seen: &mut seen, rows: &mut rows };
+        self.walk(root, 0, &mut state);
         rows
     }
 
-    fn walk(&self, page_no: u32, depth: usize, max_payload: usize, seen: &mut HashSet<u32>, rows: &mut Vec<Vec<Value>>) {
-        if depth > 16 || !seen.insert(page_no) {
+    fn walk(&self, page_no: u32, depth: usize, state: &mut HeaderlessWalk<'_>) {
+        if depth > 16 || state.rows.len() >= state.max_rows || state.seen.len() >= MAX_HEADERLESS_PAGES || !state.seen.insert(page_no) {
             return;
         }
         let Some(page) = self.page(page_no) else { return };
         match page.first() {
-            Some(0x0d) => self.walk_leaf(page, max_payload, rows),
-            Some(0x05) => self.walk_interior(page, depth, max_payload, seen, rows),
+            Some(0x0d) => self.walk_leaf(page, state),
+            Some(0x05) => self.walk_interior(page, depth, state),
             _ => {}
         }
     }
 
-    fn walk_leaf(&self, page: &[u8], max_payload: usize, rows: &mut Vec<Vec<Value>>) {
+    fn walk_leaf(&self, page: &[u8], state: &mut HeaderlessWalk<'_>) {
         let Some(count) = be_u16(page, 3) else { return };
         for i in 0..usize::from(count) {
+            if state.rows.len() >= state.max_rows || *state.budget == 0 {
+                return;
+            }
             let Some(cell_offset) = be_u16(page, 8 + i * 2).map(usize::from) else { continue };
             if cell_offset < 8 || cell_offset >= self.page_size {
                 continue;
             }
-            if self.cell_head(page, cell_offset).is_none_or(|(len, _)| len > max_payload) {
+            let Some((len, _)) = self.cell_head(page, cell_offset) else { continue };
+            if len > state.max_payload || (len as u64) > *state.budget {
                 continue;
             }
+            *state.budget -= len as u64;
             if let Some(payload) = self.payload(page, cell_offset)
                 && let Some(values) = self.record_values(&payload)
             {
-                rows.push(values);
+                state.rows.push(values);
             }
         }
     }
 
-    fn walk_interior(&self, page: &[u8], depth: usize, max_payload: usize, seen: &mut HashSet<u32>, rows: &mut Vec<Vec<Value>>) {
+    fn walk_interior(&self, page: &[u8], depth: usize, state: &mut HeaderlessWalk<'_>) {
         let Some(count) = be_u16(page, 3) else { return };
         for i in 0..usize::from(count) {
             let Some(cell_offset) = be_u16(page, 12 + i * 2).map(usize::from) else { continue };
@@ -1363,11 +1461,11 @@ impl<'a> HeaderlessDb<'a> {
                 continue;
             }
             if let Some(child) = be_u32(page, cell_offset) {
-                self.walk(child, depth + 1, max_payload, seen, rows);
+                self.walk(child, depth + 1, state);
             }
         }
         if let Some(rightmost) = be_u32(page, 8) {
-            self.walk(rightmost, depth + 1, max_payload, seen, rows);
+            self.walk(rightmost, depth + 1, state);
         }
     }
 }
@@ -1402,10 +1500,22 @@ fn attribute_params(att: &[u8]) -> Option<(u32, u32, u32, u32, usize)> {
     None
 }
 
-fn inflate_bounded(body: &[u8]) -> Option<Vec<u8>> {
+/// Inflate `body`, charging the output against the shared `remaining` budget for
+/// the whole C2F decode (and the per-tile [`MAX_C2F_INFLATED`] cap). On excess the
+/// budget is exhausted and `None` is returned.
+fn inflate_bounded(body: &[u8], remaining: &mut u64) -> Option<Vec<u8>> {
+    let cap = (*remaining).min(MAX_C2F_INFLATED);
+    if cap == 0 {
+        return None;
+    }
     let mut out = Vec::new();
-    flate2::read::ZlibDecoder::new(body).take(MAX_C2F_INFLATED + 1).read_to_end(&mut out).ok()?;
-    (out.len() as u64 <= MAX_C2F_INFLATED).then_some(out)
+    flate2::read::ZlibDecoder::new(body).take(cap + 1).read_to_end(&mut out).ok()?;
+    if out.len() as u64 > cap {
+        *remaining = 0;
+        return None;
+    }
+    *remaining -= out.len() as u64;
+    Some(out)
 }
 
 struct C2fTile {
@@ -1442,7 +1552,7 @@ fn c2f_tile(segment: &[u8], tw: u32, th: u32, plane: usize) -> Option<C2fTile> {
     None
 }
 
-fn collect_c2f_tiles(body: &[u8], plane: usize, grids: &mut Vec<(usize, Vec<(u32, C2fTile)>)>) {
+fn collect_c2f_tiles(body: &[u8], plane: usize, grids: &mut Vec<(usize, Vec<(u32, C2fTile)>)>, inflate_budget: &mut u64) {
     if body.len() < 32 || body[28] != 0x78 || (u32::from(body[28]) * 256 + u32::from(body[29])) % 31 != 0 {
         return;
     }
@@ -1454,8 +1564,13 @@ fn collect_c2f_tiles(body: &[u8], plane: usize, grids: &mut Vec<(usize, Vec<(u32
     if tw == 0 || th == 0 || u64::from(tw) * u64::from(th) > MAX_C2F_TILE_PIXELS {
         return;
     }
+    // The declared uncompressed size must fit the remaining whole-decode budget
+    // (and the per-tile cap) before any inflation is attempted.
+    if u64::from(uncompressed) > *inflate_budget || u64::from(uncompressed) > MAX_C2F_INFLATED {
+        return;
+    }
     let end = 28usize.saturating_add(clen as usize).min(body.len());
-    let Some(raw) = inflate_bounded(body.get(28..end).unwrap_or(&[])) else { return };
+    let Some(raw) = inflate_bounded(body.get(28..end).unwrap_or(&[]), inflate_budget) else { return };
     if raw.len() < plane || plane == 0 {
         return;
     }
@@ -1480,7 +1595,19 @@ fn collect_c2f_tiles(body: &[u8], plane: usize, grids: &mut Vec<(usize, Vec<(u32
     }
 }
 
-fn assemble_c2f_plane(tiles: &[(u32, C2fTile)], width: u32, height: u32, cols: u32, rows: u32) -> Option<RawPlane> {
+fn assemble_c2f_plane(
+    tiles: &[(u32, C2fTile)],
+    width: u32,
+    height: u32,
+    cols: u32,
+    rows: u32,
+    remaining_plane_bytes: &mut usize,
+    remaining_attempts: &mut usize,
+) -> Option<RawPlane> {
+    if *remaining_attempts == 0 {
+        return None;
+    }
+    *remaining_attempts -= 1;
     let first = tiles.first()?;
     let (bw, bh) = (first.1.width, first.1.height);
     if bw == 0 || bh == 0 || cols == 0 || rows == 0 {
@@ -1491,7 +1618,13 @@ fn assemble_c2f_plane(tiles: &[(u32, C2fTile)], width: u32, height: u32, cols: u
     if out_w == 0 || out_h == 0 || u64::from(out_w) * u64::from(out_h) > MAX_C2F_PLANE_PIXELS {
         return None;
     }
-    let mut px = vec![0u8; (out_w as usize).checked_mul(out_h as usize)?];
+    let area = (out_w as usize).checked_mul(out_h as usize)?;
+    // Refuse before the allocation, not after: a hostile grid must not make
+    // the decoder reserve tens of megabytes it is not allowed to keep.
+    if area > *remaining_plane_bytes {
+        return None;
+    }
+    let mut px = vec![0u8; area];
     for (index, tile) in tiles {
         if tile.width != bw || tile.height != bh {
             continue;
@@ -1519,10 +1652,17 @@ fn assemble_c2f_plane(tiles: &[(u32, C2fTile)], width: u32, height: u32, cols: u
     if px.iter().all(|&v| v == 0) {
         return None;
     }
+    *remaining_plane_bytes = remaining_plane_bytes.saturating_sub(px.len());
     Some(RawPlane { width: out_w, height: out_h, data: px })
 }
 
-fn planes_from_block_data(params: (u32, u32, u32, u32, usize), block_data: &[u8]) -> Vec<RawPlane> {
+fn planes_from_block_data(
+    params: (u32, u32, u32, u32, usize),
+    block_data: &[u8],
+    inflate_budget: &mut u64,
+    remaining_plane_bytes: &mut usize,
+    remaining_attempts: &mut usize,
+) -> Vec<RawPlane> {
     let (width, height, cols, rows, plane_bytes) = params;
     let mut grids: Vec<(usize, Vec<(u32, C2fTile)>)> = Vec::new();
     let mut offset = 0usize;
@@ -1538,11 +1678,20 @@ fn planes_from_block_data(params: (u32, u32, u32, u32, usize), block_data: &[u8]
             break;
         }
         if name_end <= offset + size {
-            collect_c2f_tiles(&block_data[name_end..offset + size], plane_bytes, &mut grids);
+            collect_c2f_tiles(&block_data[name_end..offset + size], plane_bytes, &mut grids, inflate_budget);
         }
         offset += size;
     }
-    grids.iter().filter_map(|(_, tiles)| assemble_c2f_plane(tiles, width, height, cols, rows)).collect()
+    let mut planes = Vec::new();
+    for (_, tiles) in &grids {
+        if *remaining_attempts == 0 || *remaining_plane_bytes == 0 {
+            break;
+        }
+        if let Some(plane) = assemble_c2f_plane(tiles, width, height, cols, rows, remaining_plane_bytes, remaining_attempts) {
+            planes.push(plane);
+        }
+    }
+    planes
 }
 
 fn offscreen_roots(db: &HeaderlessDb<'_>) -> Vec<u32> {
@@ -1561,11 +1710,22 @@ fn offscreen_roots(db: &HeaderlessDb<'_>) -> Vec<u32> {
     };
     for row in db.rows_limited(1, 64 * 1024) {
         consider(&row, &mut roots);
+        if roots.len() >= MAX_OFFSCREEN_ROOTS {
+            return roots;
+        }
     }
     if roots.is_empty() {
-        for page_no in 2..=db.page_count() {
+        // Fallback scan is summed-budgeted: at most MAX_OFFSCREEN_SCAN_PAGES
+        // pages and MAX_OFFSCREEN_SCAN_BYTES of payload, however large the
+        // (possibly hostile) page space claims to be.
+        let mut scan_budget = MAX_OFFSCREEN_SCAN_BYTES;
+        let last = db.page_count().min(MAX_OFFSCREEN_SCAN_PAGES as u32 + 1);
+        for page_no in 2..=last {
+            if roots.len() >= MAX_OFFSCREEN_ROOTS || scan_budget == 0 {
+                break;
+            }
             if db.page(page_no).is_some_and(|p| p.first() == Some(&0x0d)) {
-                for row in db.rows_limited(page_no, 64 * 1024) {
+                for row in db.rows_bounded(page_no, 64 * 1024, MAX_HEADERLESS_ROWS, &mut scan_budget) {
                     consider(&row, &mut roots);
                 }
             }
@@ -1574,7 +1734,16 @@ fn offscreen_roots(db: &HeaderlessDb<'_>) -> Vec<u32> {
     roots
 }
 
-fn planes_for_grid(data: &[u8], base: usize, page_size: usize) -> Option<Vec<RawPlane>> {
+#[allow(clippy::too_many_arguments)]
+fn planes_for_grid(
+    data: &[u8],
+    base: usize,
+    page_size: usize,
+    payload_budget: &mut u64,
+    inflate_budget: &mut u64,
+    remaining_plane_bytes: &mut usize,
+    remaining_attempts: &mut usize,
+) -> Option<Vec<RawPlane>> {
     if page_size < 512 || base >= data.len() {
         return None;
     }
@@ -1584,12 +1753,18 @@ fn planes_for_grid(data: &[u8], base: usize, page_size: usize) -> Option<Vec<Raw
         return None;
     }
     let mut planes = Vec::new();
-    for root in roots {
-        for row in db.rows(root) {
+    // The payload, inflate, plane-byte and attempt budgets all arrive from
+    // `c2f_planes`: every candidate grid shares one ceiling instead of each
+    // getting a fresh 64 MiB (the ×9 amplification the audit flagged).
+    'roots: for root in roots {
+        for row in db.rows_bounded(root, usize::try_from(MAX_HEADERLESS_TOTAL_BYTES).unwrap_or(usize::MAX), MAX_HEADERLESS_ROWS, payload_budget) {
             let blobs: Vec<&[u8]> = row.iter().filter_map(Value::as_blob).collect();
             let Some(params) = blobs.iter().find_map(|blob| attribute_params(blob)) else { continue };
             for blob in &blobs {
-                planes.extend(planes_from_block_data(params, blob));
+                planes.extend(planes_from_block_data(params, blob, inflate_budget, remaining_plane_bytes, remaining_attempts));
+                if planes.len() >= MAX_C2F_PLANES || *payload_budget == 0 || *inflate_budget == 0 || *remaining_plane_bytes == 0 || *remaining_attempts == 0 {
+                    break 'roots;
+                }
             }
         }
     }
@@ -1617,19 +1792,36 @@ fn grid_score(data: &[u8], base: usize, page_size: usize) -> usize {
 }
 
 fn c2f_planes(data: &[u8]) -> Option<Vec<RawPlane>> {
-    if let Some(planes) = planes_for_grid(data, C2F_FAST_BASE, C2F_FAST_PAGE) {
+    // One set of ceilings for the whole `.layer`: the fast grid and every
+    // fallback candidate share these, so a hostile file cannot spend a fresh
+    // 64 MiB payload/inflate/plane budget per candidate.
+    let mut payload_budget = MAX_HEADERLESS_TOTAL_BYTES;
+    let mut inflate_budget = MAX_C2F_INFLATE_TOTAL;
+    let mut remaining_plane_bytes = MAX_C2F_PLANE_TOTAL;
+    let mut remaining_attempts = MAX_C2F_ASSEMBLE_ATTEMPTS;
+    let mut run_grid = |base: usize, page_size: usize| {
+        planes_for_grid(data, base, page_size, &mut payload_budget, &mut inflate_budget, &mut remaining_plane_bytes, &mut remaining_attempts)
+    };
+    if let Some(planes) = run_grid(C2F_FAST_BASE, C2F_FAST_PAGE) {
         return Some(planes);
     }
     // Score the scan on a bounded prefix: the alignment repeats across the
-    // whole page space, so a few megabytes decide it.
-    let window = &data[..data.len().min(4 * 1024 * 1024 + 4096)];
+    // whole page space, so a few hundred KiB decide it. The number of scored
+    // (base, page_size) combinations is capped, and only the best few
+    // candidates get a full decode attempt below.
+    let window = &data[..data.len().min(MAX_FALLBACK_SCORE_BYTES + 4096)];
     let mut candidates: Vec<(usize, usize, usize)> = Vec::new();
-    for page_size in [1024usize, 2048, 4096, 512] {
+    let mut score_calls = 0usize;
+    'outer: for page_size in [1024usize, 2048, 4096, 512] {
         for base in 0..window.len().min(4096) {
             let (base, page_size) = (base, page_size);
             if (base, page_size) == (C2F_FAST_BASE, C2F_FAST_PAGE) {
                 continue;
             }
+            if score_calls >= MAX_FALLBACK_SCORE_CALLS {
+                break 'outer;
+            }
+            score_calls += 1;
             let score = grid_score(window, base, page_size);
             if score > 0 {
                 candidates.push((score, base, page_size));
@@ -1638,7 +1830,7 @@ fn c2f_planes(data: &[u8]) -> Option<Vec<RawPlane>> {
     }
     candidates.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
     for (_, base, page_size) in candidates.into_iter().take(8) {
-        if let Some(planes) = planes_for_grid(data, base, page_size) {
+        if let Some(planes) = run_grid(base, page_size) {
             return Some(planes);
         }
     }
@@ -1689,25 +1881,31 @@ fn plane_diff(candidate: &RawPlane, oracle: &RawPlane, inverted: bool) -> f32 {
 }
 
 fn decode_c2f_tip(data: &[u8], oracle: Option<&RawPlane>) -> Option<DecodedPlane> {
-    let planes = c2f_planes(data)?;
+    let mut planes = c2f_planes(data)?;
     if let Some(oracle) = oracle {
-        let mut best: Option<(f32, bool, &RawPlane)> = None;
-        for plane in &planes {
+        let mut best: Option<(f32, bool, usize)> = None;
+        for (index, plane) in planes.iter().enumerate() {
             for inverted in [false, true] {
                 let diff = plane_diff(plane, oracle, inverted);
                 if best.is_none_or(|(d, _, _)| diff < d) {
-                    best = Some((diff, inverted, plane));
+                    best = Some((diff, inverted, index));
                 }
             }
         }
-        let (diff, inverted, plane) = best?;
+        let (diff, inverted, index) = best?;
         if diff > C2F_MAX_DIFF {
             return None;
         }
-        return Some(DecodedPlane { plane: RawPlane { width: plane.width, height: plane.height, data: plane.data.clone() }, inverted });
+        // Move the chosen plane out instead of cloning its pixel buffer.
+        if index >= planes.len() {
+            return None;
+        }
+        let plane = planes.swap_remove(index);
+        return Some(DecodedPlane { plane, inverted });
     }
-    let plane = planes.iter().max_by_key(|p| p.data.len())?;
-    Some(DecodedPlane { plane: RawPlane { width: plane.width, height: plane.height, data: plane.data.clone() }, inverted: false })
+    let index = planes.iter().enumerate().max_by_key(|(_, p)| p.data.len())?.0;
+    let plane = planes.swap_remove(index);
+    Some(DecodedPlane { plane, inverted: false })
 }
 
 #[cfg(test)]

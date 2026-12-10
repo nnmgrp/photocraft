@@ -234,3 +234,22 @@ fn absent_preset_choice_keeps_the_new_group_default() {
         f.check_import(id, false);
     }
 }
+
+/// Every brush-file import lands in the brush library, so each one counts the group's presets:
+/// a `.kpp`, `.sut` or `.brushset` must ask exactly as `.abr` does (#10640).
+#[test]
+fn every_brush_file_command_counts_the_groups_presets() {
+    let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+    let mut own = app.session.tools.presets.iter().find(|p| p.builtin).expect("a built-in preset").clone();
+    own.name = "My Ink".into();
+    own.group = "Kit".into();
+    own.builtin = false;
+    app.session.tools.presets.push(own);
+    for cmd in ["brush.presets.importAbr", "brush.presets.importKrita", "brush.presets.importSut", "brush.presets.importProcreate"] {
+        assert_eq!(clashing(&app, cmd, "Kit"), 1, "{cmd} must see the user's preset");
+        assert_eq!(clashing(&app, cmd, "Other"), 0, "{cmd} must not invent a clash");
+    }
+    // A built-in brush never counts: Replace leaves built-ins alone.
+    let builtin_group = app.session.tools.presets.iter().find(|p| p.builtin).map(|p| p.group.clone()).unwrap_or_default();
+    assert_eq!(clashing(&app, "brush.presets.importKrita", &builtin_group), 0);
+}

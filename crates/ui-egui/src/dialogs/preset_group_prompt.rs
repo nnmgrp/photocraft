@@ -1,7 +1,8 @@
-//! Importing a brush (`.abr`) or gradient (`.grd`) file asks first when the library already has
-//! a group of the file's name with presets of the user's (#10640). The group key is only the file
-//! name, so it can be another author's set, or hold brushes the user edited or moved there, and
-//! the preset libraries are outside document history.
+//! Importing a brush (`.abr`, `.kpp`, `.bundle`, `.gbr`, `.sut`, `.brush`, `.brushset`) or
+//! gradient (`.grd`) file asks first when the library already has a group of the file's name with
+//! presets of the user's (#10640). The group key is only the file name, so it can be another
+//! author's set, or hold brushes the user edited or moved there, and the preset libraries are
+//! outside document history.
 //!
 //! Import as New Group (the default) imports beside it as "Kit (2)"; Replace deletes the group's
 //! presets first, which can't be undone; Cancel imports nothing. Without a clash the file imports
@@ -34,7 +35,10 @@ pub fn owns(fields: &Map<String, Value>) -> bool {
 /// (built-in brushes are never replaced, so they don't count).
 fn clashing(app: &PhotocraftApp, cmd: &str, group: &str) -> usize {
     match cmd {
-        "brush.presets.importAbr" => app.session.tools.presets.iter().filter(|x| !x.builtin && x.group == group).count(),
+        // Every brush-file import lands in the brush library, whichever format it read.
+        "brush.presets.importAbr" | "brush.presets.importKrita" | "brush.presets.importSut" | "brush.presets.importProcreate" => {
+            app.session.tools.presets.iter().filter(|x| !x.builtin && x.group == group).count()
+        }
         "gradient.presets.importGrd" => app.session.presets.gradients.iter().filter(|g| g.name == group).map(|g| g.items.len()).sum(),
         _ => 0,
     }

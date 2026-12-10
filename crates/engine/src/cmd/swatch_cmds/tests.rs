@@ -438,3 +438,64 @@ fn values_beyond_f32_range_are_rejected_so_presets_survive_a_restart() {
     assert_eq!(t.presets.swatches, s.presets.swatches, "user swatches survive a save and reload");
     assert!(names(&t).contains(&"Keep me".to_string()));
 }
+
+/// A Procreate `.swatches` file: a zip holding `Swatches.json`, whose hues are stored 0..1.
+/// Green and blue make a misread hue obvious: as degrees they would come out red.
+fn swatches_file(name: &str, wide_gamut: bool) -> Vec<u8> {
+    let json = format!(
+        r#"{{"name":"{name}","swatches":[{{"hue":0.33333334,"saturation":1.0,"brightness":1.0,"alpha":1.0,"colorSpace":0}},{{"hue":0.6666667,"saturation":1.0,"brightness":1.0,"alpha":1.0,"colorSpace":{}}}]}}"#,
+        u8::from(wide_gamut)
+    );
+    let mut writer = photocraft_format::zip::ZipWriter::new();
+    writer.add("Swatches.json", json.as_bytes()).unwrap();
+    writer.finish().unwrap()
+}
+
+#[test]
+fn procreate_swatches_import_keeps_the_hsb_units() {
+    let mut s = Session::new();
+    let r = s.execute("swatches.import", json!({"data": b64_encode(&swatches_file("Sea", true))})).unwrap();
+    assert_eq!((r["format"].as_str(), r["count"].as_u64()), (Some("swatches"), Some(2)));
+    assert_eq!(r["groups"], json!(["Sea"]));
+    assert!(
+        r["warnings"].as_array().is_some_and(|w| w.iter().any(|m| m.as_str().unwrap_or_default().contains("wide-gamut"))),
+        "a Display P3 colour must be reported: {r}"
+    );
+    // `ProcreateSwatch::hsb` and `SwatchColor::Hsb` both hold the hue in degrees between 0 and 360
+    // with saturation and brightness 0..1, so the values pass through unchanged.
+    let group = s.presets.swatches.iter().find(|g| g.name == "Sea").unwrap();
+    let hsb = |i: usize| match group.items[i].color {
+        SwatchColor::Hsb(v) => v,
+        other => panic!("an HSB swatch expected, got {other:?}"),
+    };
+    assert!((hsb(0)[0] - 120.0).abs() < 1e-3 && hsb(0)[1..] == [1.0, 1.0], "green: {:?}", hsb(0));
+    assert!((hsb(1)[0] - 240.0).abs() < 1e-3 && hsb(1)[1..] == [1.0, 1.0], "blue: {:?}", hsb(1));
+    let conv = SwatchConv::new(&s);
+    let hexes: Vec<String> = group.items.iter().map(|sw| hex(conv.rgb(&sw.color))).collect();
+    assert_eq!(hexes, ["#00ff00", "#0000ff"], "green and blue, not the red a degrees/0..1 mix-up gives");
+}
+
+#[test]
+fn procreate_swatches_import_by_name_and_format() {
+    let mut s = Session::new();
+    // A palette without a name keeps the file's name as its group.
+    let dir = std::env::temp_dir().join(format!("pc-swatches-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("Palette.swatches");
+    std::fs::write(&path, swatches_file("", false)).unwrap();
+    let r = s.execute("swatches.import", json!({"path": path.to_string_lossy()})).unwrap();
+    assert_eq!((r["format"].as_str(), r["groups"][0].as_str()), (Some("swatches"), Some("Palette")));
+    assert!(r["warnings"].as_array().is_some_and(Vec::is_empty), "no wide-gamut colour: {r}");
+    // `data` with an explicit format, as the panel's Import sends for a `.swatches` name.
+    let r = s.execute("swatches.import", json!({"data": b64_encode(&swatches_file("", false)), "format": "swatches", "group": "Board"})).unwrap();
+    assert_eq!(r["groups"], json!(["Board"]));
+    // The format is read only: exporting a `.swatches` is refused instead of writing something else.
+    let err = s.execute("swatches.export", json!({"format": "swatches"})).unwrap_err();
+    assert!(err.to_string().contains("not written"), "{err}");
+    for p in
+        [json!({"data": b64_encode(b"not a swatch file")}), json!({"data": b64_encode(&swatches_file("", false)), "format": "swatches", "mode": "sideways"})]
+    {
+        assert!(s.execute("swatches.import", p.clone()).is_err(), "{p}");
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}

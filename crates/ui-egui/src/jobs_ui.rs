@@ -657,13 +657,27 @@ fn on_event(app: &mut PhotocraftApp, ctx: &egui::Context, e: JobEvent) {
         return;
     }
     match e.outcome {
-        JobOutcome::Done(v) if e.command == "brush.presets.importAbr" => {
+        JobOutcome::Done(v)
+            if matches!(
+                e.command.as_str(),
+                "brush.presets.importAbr" | "brush.presets.importKrita" | "brush.presets.importSut" | "brush.presets.importProcreate"
+            ) =>
+        {
             let n = v.get("count").and_then(Value::as_u64).unwrap_or(0);
             let group = v.get("group").and_then(Value::as_str).unwrap_or_default();
-            app.ui.status = crate::i18n::fmt(
+            let imported = crate::i18n::fmt(
                 &crate::i18n::trn(crate::i18n::current(), n, "Imported {n} brush from {group}", "Imported {n} brushes from {group}"),
                 &[("group", group)],
             );
+            // The decoder's notes (a skipped sub-brush, a stand-in round tip) name the first one.
+            let warnings: Vec<String> = v.get("warnings").and_then(|w| serde_json::from_value(w.clone()).ok()).unwrap_or_default();
+            app.ui.status = match warnings.first() {
+                Some(warning) => {
+                    let template = "{message} (notes: {n}; {warning})";
+                    crate::i18n::fmt(tl!(template), &[("message", &imported), ("n", &warnings.len().to_string()), ("warning", warning)])
+                }
+                None => imported,
+            };
             app.ui.status_error = false;
             app.ui.panels.brush_settings = true;
             app.ui.brush_tab = 1;

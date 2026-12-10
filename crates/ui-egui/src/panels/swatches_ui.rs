@@ -151,15 +151,18 @@ pub(crate) fn source(name: &str, bytes: &[u8]) -> Value {
     json!({"data": photocraft_engine::paint::tile::b64_encode(bytes)})
 }
 
-/// Import an `.aco`/`.act`/`.ase` file's bytes (File › Open, drag and drop, the panel menu).
+/// Import an `.aco`/`.act`/`.ase`/`.swatches` file's bytes (File › Open, drag and drop, the panel menu).
 pub fn import_bytes(app: &mut PhotocraftApp, name: &str, bytes: &[u8], replace: bool) -> Result<Value, String> {
     let stem = std::path::Path::new(name).file_stem().map(|s| s.to_string_lossy().to_string()).filter(|s| !s.trim().is_empty());
     let mut p = source(name, bytes);
     p["mode"] = json!(if replace { "replace" } else { "append" });
     // Bytes without a path (the browser, drag and drop) are sniffed by content, and `.act` has
-    // no signature: one starting 00 01 or 00 02 reads as `.aco`. Its file name decides.
-    if std::path::Path::new(name).extension().and_then(OsStr::to_str).is_some_and(|e| e.eq_ignore_ascii_case("act")) {
-        p["format"] = json!("act");
+    // no signature: one starting 00 01 or 00 02 reads as `.aco`. Its file name decides. A
+    // `.swatches` file is a zip, which the bytes show, but the name says so without opening it.
+    match std::path::Path::new(name).extension().and_then(OsStr::to_str).map(str::to_ascii_lowercase).as_deref() {
+        Some("act") => p["format"] = json!("act"),
+        Some("swatches") => p["format"] = json!("swatches"),
+        _ => {}
     }
     if let Some(stem) = stem {
         p["group"] = json!(stem);
@@ -185,7 +188,9 @@ pub fn import_bytes(app: &mut PhotocraftApp, name: &str, bytes: &[u8], replace: 
 }
 
 fn import_dialog(app: &mut PhotocraftApp, replace: bool) -> Result<Value, String> {
-    app.pick_file_bytes(move |app, name, bytes| import_bytes(app, &name, &bytes, replace))
+    // `.swatches` sits beside the Photoshop and Adobe Exchange files so the panel's Import can
+    // pick one; `import_bytes` tells it apart by the name.
+    app.pick_file_bytes_filtered(&["aco", "act", "ase", "swatches"], move |app, name, bytes| import_bytes(app, &name, &bytes, replace))
 }
 
 fn export_dialog(app: &mut PhotocraftApp, format: &str) -> Result<Value, String> {
@@ -291,6 +296,44 @@ mod tests {
         let bytes = craft_psd::act::write(&colors, None, None).unwrap();
         let r = import_bytes(&mut app, "Palette.act", &bytes, true).unwrap();
         assert_eq!((r["format"].as_str(), r["count"].as_u64()), (Some("act"), Some(256)));
+    }
+
+    /// A Procreate `.swatches`: a zip holding `Swatches.json`.
+    fn procreate_swatches(name: &str) -> Vec<u8> {
+        let json = format!(r#"{{"name":"{name}","swatches":[{{"hue":0.5,"saturation":1.0,"brightness":1.0,"alpha":1.0,"colorSpace":0}}]}}"#);
+        let mut writer = photocraft_format::zip::ZipWriter::new();
+        writer.add("Swatches.json", json.as_bytes()).unwrap();
+        writer.finish().unwrap()
+    }
+
+    /// A `.swatches` picked from the panel's Import is named as such, so the browser's pathless
+    /// bytes are read as a Procreate palette rather than sniffed as an `.aco`.
+    #[test]
+    fn a_swatches_file_from_the_panel_imports_by_its_file_name() {
+        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+        let r = import_bytes(&mut app, "Sea.swatches", &procreate_swatches("Palette"), true).unwrap();
+        assert_eq!((r["format"].as_str(), r["count"].as_u64()), (Some("swatches"), Some(1)));
+        assert_eq!(r["groups"], json!(["Palette"]));
+        assert!(app.session.presets.swatches.iter().any(|g| g.name == "Palette" && g.items.len() == 1));
+    }
+
+    /// The Import Swatches dialog offers `.swatches` beside the Photoshop and Adobe files.
+    #[test]
+    fn the_import_dialog_offers_swatches_files() {
+        let (show, asked) =
+            crate::file_dialog::fake(vec![Some(crate::file_dialog::FileDialogAnswer::Contents("Sea.swatches".into(), procreate_swatches("Sea")))]);
+        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services { file_dialog: Some(show), ..Default::default() });
+        import_dialog(&mut app, false).unwrap();
+        app.poll_file_dialog(&egui::Context::default(), None);
+        match asked.borrow().first() {
+            Some(crate::file_dialog::FileDialogRequest::Open { extensions: Some(e), .. }) => {
+                for wanted in ["aco", "act", "ase", "swatches"] {
+                    assert!(e.iter().any(|x| x == wanted), "{wanted} is missing from {e:?}");
+                }
+            }
+            other => panic!("expected a filtered open dialog, got {other:?}"),
+        }
+        assert!(app.session.presets.swatches.iter().any(|g| g.name == "Sea"), "{}", app.ui.status);
     }
 
     /// #5568: clicking a swatch with a shape tool and a shape layer selected fills the shape with it, one undo

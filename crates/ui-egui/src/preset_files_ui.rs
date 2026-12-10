@@ -1,10 +1,13 @@
 //! Preset files opened like documents (File › Open, drag-and-drop, the Brushes panel's
-//! Import Brushes…, the Preset Manager's Load…): Photoshop brushes (`.abr`) go to the brush
-//! library through `brush.presets.importAbr`, gradients (`.grd`) to the Gradients panel through
+//! Import Brushes…, the Preset Manager's Load…): brush libraries go to the brush library —
+//! Photoshop (`.abr`) through `brush.presets.importAbr`, Krita (`.kpp`, `.bundle`) and GIMP
+//! (`.gbr`) through `brush.presets.importKrita`, Clip Studio Paint (`.sut`) through
+//! `brush.presets.importSut`, Procreate (`.brush`, `.brushset`) through
+//! `brush.presets.importProcreate` — gradients (`.grd`) to the Gradients panel through
 //! `gradient.presets.importGrd`, layer styles (`.asl`) to the Styles panel through
-//! `style.presets.importAsl`, swatches (`.aco`, `.act`, `.ase`) to the Swatches panel through
-//! `swatches.import`, patterns (`.pat`) to the Patterns panel through `pattern.import`, keyboard
-//! shortcut sets (`.kys`) to Edit › Keyboard Shortcuts through
+//! `style.presets.importAsl`, swatches (`.aco`, `.act`, `.ase`, `.swatches`) to the Swatches panel
+//! through `swatches.import`, patterns (`.pat`) to the Patterns panel through `pattern.import`,
+//! keyboard shortcut sets (`.kys`) to Edit › Keyboard Shortcuts through
 //! [`crate::kys_import`], instead of opening as documents. Import Brushes… also takes an image
 //! file, which becomes a brush tip through `brush.presets.importImage` (TOOL-213-12).
 
@@ -12,11 +15,12 @@ use serde_json::{Value, json};
 
 use crate::PhotocraftApp;
 
-/// Extensions handled here rather than by the document importer (`.aco`/`.act`/`.ase` swatches go to
-/// the Swatches panel through [`crate::swatches_ui::import_bytes`]).
+/// Extensions handled here rather than by the document importer (`.aco`/`.act`/`.ase`/`.swatches`
+/// swatches go to the Swatches panel through [`crate::swatches_ui::import_bytes`]).
 /// `.psp` is Photoshop's live `Keyboard Shortcuts.psp` (the same XML as a `.kys`); other `.psp`
 /// settings files are refused with a clear message.
-pub const PRESET_EXTS: &[&str] = &["abr", "grd", "asl", "pat", "aco", "act", "ase", "kys", "psp"];
+pub const PRESET_EXTS: &[&str] =
+    &["abr", "kpp", "bundle", "gbr", "sut", "brush", "brushset", "grd", "asl", "pat", "aco", "act", "ase", "swatches", "kys", "psp"];
 
 fn ext(name: &str) -> String {
     std::path::Path::new(name).extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default()
@@ -27,13 +31,16 @@ pub fn is_preset_file(name: &str) -> bool {
     PRESET_EXTS.contains(&ext(name).as_str())
 }
 
-/// Image files Import Brushes… offers besides `.abr`: each becomes a sampled brush tip.
+/// Image files Import Brushes… offers besides the brush files: each becomes a sampled brush tip.
 pub const BRUSH_IMAGE_EXTS: &[&str] = &["png", "jpg", "jpeg", "tif", "tiff", "psd", "psb", "bmp", "gif", "webp", "tga"];
 
-/// Brushes panel / brush preset picker › Import Brushes…: an `.abr` joins the brush library as a
-/// group (as File › Open does), an image file becomes a new brush preset with that image as its tip.
+/// Brush libraries Import Brushes… reads, each into one group of the brush library.
+const BRUSH_FILE_EXTS: &[&str] = &["abr", "kpp", "bundle", "gbr", "sut", "brush", "brushset"];
+
+/// Brushes panel / brush preset picker › Import Brushes…: a brush file joins the brush library as
+/// a group (as File › Open does), an image file becomes a new brush preset with that image as its tip.
 pub fn import_brushes(app: &mut PhotocraftApp) -> Result<Value, String> {
-    let exts: Vec<&str> = std::iter::once("abr").chain(BRUSH_IMAGE_EXTS.iter().copied()).collect();
+    let exts: Vec<&str> = BRUSH_FILE_EXTS.iter().chain(BRUSH_IMAGE_EXTS.iter()).copied().collect();
     app.pick_file_bytes_filtered(&exts, |app, name, bytes| match open(app, &name, &bytes) {
         Some(r) => r.map(|()| Value::Null),
         None => import_brush_image(app, &name, &bytes),
@@ -86,12 +93,16 @@ fn source(name: &str, bytes: &[u8]) -> Value {
 
 /// Import a preset file; `None` when `name` isn't one.
 pub fn open(app: &mut PhotocraftApp, name: &str, bytes: &[u8]) -> Option<Result<(), String>> {
-    let (cmd, what) = match ext(name).as_str() {
+    let ext = ext(name);
+    let (cmd, what) = match ext.as_str() {
         "abr" => ("brush.presets.importAbr", "brushes"),
+        "kpp" | "bundle" | "gbr" => ("brush.presets.importKrita", "brushes"),
+        "sut" => ("brush.presets.importSut", "brushes"),
+        "brush" | "brushset" => ("brush.presets.importProcreate", "brushes"),
         "grd" => ("gradient.presets.importGrd", "gradients"),
         "asl" => ("style.presets.importAsl", "styles"),
         "pat" => ("pattern.import", "patterns"),
-        "aco" | "act" | "ase" => return Some(crate::swatches_ui::import_bytes(app, name, bytes, false).map(|_| ())),
+        "aco" | "act" | "ase" | "swatches" => return Some(crate::swatches_ui::import_bytes(app, name, bytes, false).map(|_| ())),
         "kys" | "psp" => return Some(crate::kys_import::open_bytes(app, name, bytes).map(|_| ())),
         _ => return None,
     };
@@ -103,6 +114,10 @@ pub fn open(app: &mut PhotocraftApp, name: &str, bytes: &[u8]) -> Option<Result<
         .unwrap_or_else(|| tl!("Imported").into());
     let mut p = source(name, bytes);
     p["group"] = json!(stem);
+    if ext == "gbr" {
+        // A GIMP brush carries its own header, but the name says which reader to use.
+        p["format"] = json!("gbr");
+    }
     if what == "brushes" {
         p["select"] = json!(true);
     }
@@ -173,8 +188,71 @@ mod tests {
         assert!(is_preset_file("Brand.ACO"));
         assert!(is_preset_file("exchange.ase"));
         assert!(is_preset_file("Debaser-ColourLibrary-Part6.PAT"));
+        assert!(is_preset_file("gpen.kpp"));
+        assert!(is_preset_file("My Brushes.BUNDLE"));
+        assert!(is_preset_file("rough.gbr"));
+        assert!(is_preset_file("Pen.sut"));
+        assert!(is_preset_file("Inker.brush"));
+        assert!(is_preset_file("Sea.brushset"));
+        assert!(is_preset_file("Palette.SWATCHES"));
         assert!(!is_preset_file("photo.psd"));
         assert!(!is_preset_file("abr"));
+    }
+
+    /// A GIMP `.gbr` (version 2): a 1-byte-per-pixel strip 1 px tall.
+    fn gbr(name: &str) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend(((28 + name.len() + 1) as u32).to_be_bytes());
+        out.extend(2u32.to_be_bytes());
+        out.extend(2u32.to_be_bytes());
+        out.extend(1u32.to_be_bytes());
+        out.extend(1u32.to_be_bytes());
+        out.extend(b"GIMP");
+        out.extend(25u32.to_be_bytes());
+        out.extend_from_slice(name.as_bytes());
+        out.push(0);
+        out.extend([255, 0]);
+        out
+    }
+
+    /// A Procreate `.swatches`: a zip holding `Swatches.json` (hue stored 0..1).
+    fn swatches_zip(name: &str) -> Vec<u8> {
+        let json = format!(r#"{{"name":"{name}","swatches":[{{"hue":0.5,"saturation":1.0,"brightness":1.0,"alpha":1.0,"colorSpace":0}}]}}"#);
+        let mut writer = photocraft_format::zip::ZipWriter::new();
+        writer.add("Swatches.json", json.as_bytes()).unwrap();
+        writer.finish().unwrap()
+    }
+
+    /// Every brush-file format routes to its library, and the prompt guards the group name for
+    /// all of them, not only `.abr` (#10640).
+    #[test]
+    fn brush_file_formats_import_their_library_command() {
+        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+        let in_group = |app: &PhotocraftApp, g: &str| app.session.tools.presets.iter().filter(|p| p.group == g).count();
+        open(&mut app, "Kit.gbr", &gbr("Rough")).unwrap().unwrap();
+        assert_eq!(in_group(&app, "Kit"), 1, "a .gbr joins the brush library");
+        assert!(app.ui.status.ends_with("brush from Kit"), "{}", app.ui.status);
+        // The second import meets the group: the shared prompt asks first.
+        open(&mut app, "Kit.gbr", &gbr("Rough")).unwrap().unwrap();
+        let id = app.ui.dialogs.iter().find(|d| crate::preset_group_prompt::owns(&d.fields)).expect("the prompt is open").id;
+        crate::dialogs::cancel(&mut app, id).unwrap();
+        assert_eq!(in_group(&app, "Kit"), 1, "Cancel imports nothing");
+        // Through the same prompt, an answer imports into the sibling group.
+        open(&mut app, "Kit.gbr", &gbr("Rough")).unwrap().unwrap();
+        let id = app.ui.dialogs.iter().find(|d| crate::preset_group_prompt::owns(&d.fields)).expect("the prompt is open").id;
+        crate::dialogs::confirm(&mut app, id).unwrap();
+        assert_eq!((in_group(&app, "Kit"), in_group(&app, "Kit (2)")), (1, 1));
+    }
+
+    /// A `.swatches` file goes to the Swatches panel, not the document importer, and its format is
+    /// named so the browser's pathless bytes are not mistaken for an `.aco`.
+    #[test]
+    fn swatches_files_go_to_the_swatches_panel() {
+        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+        open(&mut app, "Sea.swatches", &swatches_zip("Sea")).unwrap().unwrap();
+        let group = app.session.presets.swatches.iter().find(|g| g.name == "Sea").expect("the palette became a group");
+        assert_eq!(group.items.len(), 1);
+        assert!(app.ui.status.ends_with("swatch from Sea.swatches"), "{}", app.ui.status);
     }
 
     /// Opening `Kit.abr` when the library has a "Kit" group of the user's asks first: Import as
@@ -290,7 +368,9 @@ mod tests {
         app.poll_file_dialog(&egui::Context::default(), None);
         match asked.borrow().first() {
             Some(crate::file_dialog::FileDialogRequest::Open { extensions: Some(e), .. }) => {
-                assert!(e.iter().any(|x| x == "abr") && e.iter().any(|x| x == "png"), "{e:?}")
+                for wanted in ["abr", "kpp", "bundle", "gbr", "sut", "brush", "brushset", "png"] {
+                    assert!(e.iter().any(|x| x == wanted), "{wanted} is missing from {e:?}");
+                }
             }
             other => panic!("expected a filtered open dialog, got {other:?}"),
         }

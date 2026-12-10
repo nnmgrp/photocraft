@@ -1,14 +1,24 @@
-//! Importing Photoshop preset files.
+//! Importing brush and gradient preset files.
 //!
 //! - `brush.presets.importAbr` adds the presets of an `.abr` file (v1, v2, v6+) to the brush
 //!   library as one group named after the file, with the file's own folders nested inside it
 //!   as Photoshop does (Brushes panel › Import Brushes…, Preset Manager). Parsing lives in
 //!   `photocraft-psd` (`abr`), the mapping onto [`BrushSettings`] in `photocraft-io` (`abr_map`).
+//! - `brush.presets.importKrita` adds a Krita `.kpp` preset or `.bundle` archive, or a GIMP
+//!   `.gbr` brush (the format Krita and GIMP share), through `photocraft-io` (`krita_brush`).
+//! - `brush.presets.importSut` adds the brushes of a Clip Studio Paint `.sut` material through
+//!   `photocraft-io` (`csp_brush`).
+//! - `brush.presets.importProcreate` adds a Procreate `.brush` or `.brushset` through
+//!   `photocraft-io` (`procreate_map`).
 //! - `brush.presets.importImage` turns an image file (anything File › Open reads: PNG, JPEG,
 //!   TIFF, PSD…) into a sampled-tip brush preset, as Edit › Define Brush Preset does with a
 //!   selection: dark pixels paint, white and transparent ones don't (TOOL-213-12).
 //! - `gradient.presets.importGrd` adds the gradients of a `.grd` file (version 5) to the
 //!   Gradients panel as one group.
+//!
+//! The brush library imports share one pipeline ([`import_brush_library`] and
+//! [`add_imported_brushes`]): the file is read and decoded on a worker, and the presets join the
+//! library as a group named after the file, beside one of the same name unless `replace` (#10640).
 //!
 //! [`BrushSettings`]: photocraft_paint::BrushSettings
 
@@ -111,11 +121,47 @@ impl UniqueNames {
     }
 }
 
-fn import_abr(s: &mut Session, p: &Value) -> Result<Value> {
-    let cmd = "brush.presets.importAbr";
-    let label = "Import Brushes";
-    // A background job when started with `Session::start` (#210): reading and decoding the
-    // file run on a worker, cancellable before each brush; the library changes on apply.
+/// The presets read from one brush file, as the shared import pipeline carries them from the
+/// worker to the apply step.
+struct ImportedBrushes {
+    presets: Vec<photocraft_paint::BrushPreset>,
+    warnings: Vec<String>,
+    /// The file's version when its format has one (`.abr`); the result reports it.
+    version: Option<Value>,
+}
+
+impl ImportedBrushes {
+    /// A format without a version number (Krita, CSP, Procreate).
+    fn new(presets: Vec<photocraft_paint::BrushPreset>, warnings: Vec<String>) -> Self {
+        ImportedBrushes { presets, warnings, version: None }
+    }
+
+    fn from_abr(imp: photocraft_io::abr_map::AbrImport) -> Self {
+        ImportedBrushes { presets: imp.presets, warnings: imp.warnings, version: Some(json!(imp.version)) }
+    }
+
+    fn from_krita(imp: photocraft_io::krita_brush::KritaImport) -> Self {
+        ImportedBrushes::new(imp.presets, imp.warnings)
+    }
+
+    fn from_sut(imp: photocraft_io::csp_brush::CspImport) -> Self {
+        ImportedBrushes::new(imp.presets, imp.warnings)
+    }
+}
+
+/// The shared brush-library import: a background job when started with `Session::start` (#210)
+/// that reads the file (bounded by `max_bytes`), names the group after the file unless `group`
+/// is given, and runs `decode` on the worker, cancellable throughout; the library changes on
+/// apply. `what` names the accepted files in the missing-parameter error.
+fn import_brush_library(
+    s: &mut Session,
+    cmd: &'static str,
+    label: &'static str,
+    what: &'static str,
+    max_bytes: u64,
+    p: &Value,
+    decode: impl FnOnce(&[u8], &str, &photocraft_raster::Interrupt) -> std::result::Result<ImportedBrushes, String> + Send + 'static,
+) -> Result<Value> {
     let params = p.clone();
     // Only the keys the apply step reads: `data` can be a ~1.3 GiB base64 string.
     let params_apply = json!({ "replace": p.get("replace"), "select": p.get("select") });
@@ -126,7 +172,7 @@ fn import_abr(s: &mut Session, p: &Value) -> Result<Value> {
         move |ctx| {
             ctx.progress(0.0, "Importing brushes");
             let p = &params;
-            let (bytes, stem) = file_bytes_limited(p, cmd, ".abr file", MAX_ABR_FILE_BYTES)?;
+            let (bytes, stem) = file_bytes_limited(p, cmd, what, max_bytes)?;
             let group = match p.get("group") {
                 Some(v) => v.as_str().map(str::trim).filter(|g| !g.is_empty()).ok_or_else(|| bad(cmd, "`group` must be a non-empty string"))?.to_string(),
                 None if !stem.is_empty() => stem,
@@ -134,12 +180,50 @@ fn import_abr(s: &mut Session, p: &Value) -> Result<Value> {
             };
             ctx.check()?;
             let imp = ctx
-                .stage(0.05, 1.0, "Importing brushes", |ctl| photocraft_io::abr_map::read_abr_with(&bytes, &group, ctl))
+                .stage(0.05, 1.0, "Importing brushes", |ctl| decode(&bytes, &group, ctl))
                 .map_err(|e| if ctx.cancelled() { EngineError::Cancelled } else { bad(cmd, e) })?;
             Ok((group, imp))
         },
-        move |s, (group, imp)| add_abr_presets(s, &params_apply, group, imp),
+        move |s, (group, imp)| add_imported_brushes(s, &params_apply, cmd, group, imp),
     )
+}
+
+fn import_abr(s: &mut Session, p: &Value) -> Result<Value> {
+    import_brush_library(s, "brush.presets.importAbr", "Import Brushes", ".abr file", MAX_ABR_FILE_BYTES, p, |bytes, group, ctl| {
+        photocraft_io::abr_map::read_abr_with(bytes, group, ctl).map(ImportedBrushes::from_abr)
+    })
+}
+
+/// Krita `.kpp`/`.bundle` and GIMP `.gbr` brushes. A lone `.gbr` is told from a Krita file by the
+/// path's extension, by `format`, or, for raw `data` without either, by its signature: a `.kpp` is
+/// a PNG and a `.bundle` a ZIP, so anything else is read as `.gbr`.
+fn import_krita(s: &mut Session, p: &Value) -> Result<Value> {
+    let ext =
+        p.get("path").and_then(Value::as_str).and_then(|path| std::path::Path::new(path).extension()).and_then(|e| e.to_str()).map(str::to_ascii_lowercase);
+    let by_format = p.get("format").and_then(Value::as_str).is_some_and(|f| f.trim().eq_ignore_ascii_case("gbr"));
+    let gbr = by_format || ext.as_deref() == Some("gbr");
+    // A path that already names a Krita file decides on its own; only a nameless payload needs sniffing.
+    let named = matches!(ext.as_deref(), Some("kpp" | "bundle" | "gbr"));
+    import_brush_library(s, "brush.presets.importKrita", "Import Brushes", ".kpp, .bundle or .gbr file", MAX_FILE_BYTES, p, move |bytes, group, _ctl| {
+        let krita_signature = bytes.starts_with(&[0x89, b'P', b'N', b'G']) || bytes.starts_with(b"PK");
+        if gbr || (!named && !krita_signature) {
+            photocraft_io::krita_brush::read_gbr(bytes, group).map(ImportedBrushes::from_krita)
+        } else {
+            photocraft_io::krita_brush::read_krita(bytes, group).map(ImportedBrushes::from_krita)
+        }
+    })
+}
+
+fn import_sut(s: &mut Session, p: &Value) -> Result<Value> {
+    import_brush_library(s, "brush.presets.importSut", "Import Brushes", ".sut file", MAX_FILE_BYTES, p, |bytes, group, _ctl| {
+        photocraft_io::csp_brush::read_sut(bytes, group).map(ImportedBrushes::from_sut)
+    })
+}
+
+fn import_procreate(s: &mut Session, p: &Value) -> Result<Value> {
+    import_brush_library(s, "brush.presets.importProcreate", "Import Brushes", ".brush or .brushset file", MAX_FILE_BYTES, p, |bytes, group, ctl| {
+        photocraft_io::procreate_map::read_brushset(bytes, group, ctl).map(|imp| ImportedBrushes::new(imp.presets, imp.warnings))
+    })
 }
 
 /// `name`, or `name (2)`, `name (3)`… when `taken` says it is in use.
@@ -150,7 +234,10 @@ fn free_group(name: &str, taken: impl Fn(&str) -> bool) -> String {
     (2..=u32::MAX).map(|i| format!("{name} ({i})")).find(|g| !taken(g)).unwrap_or_else(|| name.to_string())
 }
 
-fn add_abr_presets(s: &mut Session, p: &Value, group: String, imp: photocraft_io::abr_map::AbrImport) -> Result<Value> {
+/// Add the presets of [`ImportedBrushes`] to the library as a group: the shared apply step of
+/// every brush-file import.
+fn add_imported_brushes(s: &mut Session, p: &Value, cmd: &str, group: String, imp: ImportedBrushes) -> Result<Value> {
+    let ImportedBrushes { presets, warnings, version } = imp;
     // A file whose name matches a group already in the library becomes a new group beside it, as
     // in Photoshop, unless `replace` asks to drop that group's own presets first: the group name
     // is only the file name, and the library is outside document history (#10640).
@@ -163,8 +250,8 @@ fn add_abr_presets(s: &mut Session, p: &Value, group: String, imp: photocraft_io
         free_group(&group, |g| groups.contains(g))
     };
     let mut taken = UniqueNames::new(s.tools.presets.iter().map(|x| x.name.as_str()));
-    let mut names = Vec::with_capacity(imp.presets.len());
-    for mut preset in imp.presets {
+    let mut names = Vec::with_capacity(presets.len());
+    for mut preset in presets {
         preset.group.clone_from(&group);
         preset.name = taken.unique(&preset.name);
         names.push(preset.name.clone());
@@ -179,7 +266,7 @@ fn add_abr_presets(s: &mut Session, p: &Value, group: String, imp: photocraft_io
         // Opacity takes 1-100 %, as `tools.setBrush` floors it: a preset saved at 0 % would show
         // 1 % but paint nothing (#11812).
         b.opacity = b.opacity.max(0.01);
-        s.load_brush_tips(&mut b).map_err(|e| bad("brush.presets.importAbr", e))?;
+        s.load_brush_tips(&mut b).map_err(|e| bad(cmd, e))?;
         s.tools.brush = b;
         s.tools.brush_changed();
     }
@@ -187,7 +274,11 @@ fn add_abr_presets(s: &mut Session, p: &Value, group: String, imp: photocraft_io
     let folders: std::collections::BTreeSet<&[String]> =
         s.tools.presets.iter().filter(|x| !x.builtin && x.group == group).flat_map(|x| (1..=x.folder.len()).filter_map(|d| x.folder.get(..d))).collect();
     let folders = folders.len();
-    Ok(json!({ "group": group, "imported": names, "count": names.len(), "folders": folders, "version": imp.version, "warnings": imp.warnings }))
+    let mut out = json!({ "group": group, "imported": names, "count": names.len(), "folders": folders, "warnings": warnings });
+    if let Some(version) = version {
+        out["version"] = version;
+    }
+    Ok(out)
 }
 
 /// Largest canvas (268 MP) a brush may be made from.
@@ -290,6 +381,36 @@ pub fn specs() -> Vec<CommandSpec> {
             params: r##"{"path":".abr file"?,"data":base64 bytes?,"group":string?=file name,"replace":bool=false (first delete the non-built-in presets of a group of the same name; false imports beside it as <group> (2)),"select":bool=false (make the first imported preset current)} → {group, imported, count, folders (nested folders kept from the file), version, warnings}"##,
             enabled: always,
             run: import_abr,
+            journal: true,
+        },
+        CommandSpec {
+            id: "brush.presets.importKrita",
+            label: "Import Brushes…",
+            menu: &[],
+            shortcut: None,
+            params: r##"{"path":".kpp, .bundle or .gbr file"?,"data":base64 bytes?,"format":"kpp|bundle|gbr"?=from path, else by signature (a .kpp is a PNG, a .bundle a ZIP, anything else a .gbr),"group":string?=file name,"replace":bool=false (first delete the non-built-in presets of a group of the same name; false imports beside it as <group> (2)),"select":bool=false (make the first imported preset current)} → {group, imported, count, folders, warnings}"##,
+            enabled: always,
+            run: import_krita,
+            journal: true,
+        },
+        CommandSpec {
+            id: "brush.presets.importSut",
+            label: "Import Brushes…",
+            menu: &[],
+            shortcut: None,
+            params: r##"{"path":".sut file"?,"data":base64 bytes?,"group":string?=file name,"replace":bool=false (first delete the non-built-in presets of a group of the same name; false imports beside it as <group> (2)),"select":bool=false (make the first imported preset current)} → {group, imported, count, folders, warnings}"##,
+            enabled: always,
+            run: import_sut,
+            journal: true,
+        },
+        CommandSpec {
+            id: "brush.presets.importProcreate",
+            label: "Import Brushes…",
+            menu: &[],
+            shortcut: None,
+            params: r##"{"path":".brush or .brushset file"?,"data":base64 bytes?,"group":string?=the set's name, else the file name,"replace":bool=false (first delete the non-built-in presets of a group of the same name; false imports beside it as <group> (2)),"select":bool=false (make the first imported preset current)} → {group, imported, count, folders, warnings}"##,
+            enabled: always,
+            run: import_procreate,
             journal: true,
         },
         CommandSpec {
@@ -875,5 +996,364 @@ mod tests {
         let mut taken = UniqueNames::new(["A", "a 2"]);
         assert_eq!(taken.unique("a"), "a 3");
         assert_eq!(taken.unique("B"), "B");
+    }
+
+    // ------------------------------------------------ Krita, Clip Studio Paint and Procreate
+
+    /// A `.kpp` is a PNG whose `preset` text chunk carries the brush XML; its preview pixels are
+    /// never read as a tip, so the fixture needs no image data.
+    fn kpp(xml: &str) -> Vec<u8> {
+        fn chunk(ty: &[u8; 4], data: &[u8], out: &mut Vec<u8>) {
+            out.extend((data.len() as u32).to_be_bytes());
+            out.extend_from_slice(ty);
+            out.extend_from_slice(data);
+            out.extend_from_slice(&[0; 4]);
+        }
+        let mut out = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+        chunk(b"IHDR", &[0, 0, 0, 2, 0, 0, 0, 2, 8, 6, 0, 0, 0], &mut out);
+        let mut text = b"preset\0".to_vec();
+        text.extend_from_slice(xml.as_bytes());
+        chunk(b"tEXt", &text, &mut out);
+        chunk(b"IEND", &[], &mut out);
+        out
+    }
+
+    const KPP_XML: &str = r#"<Preset name="Gpen"><paintop><param name="BrushSize/size" value="42"/><param name="Spacing/spacing" value="0.08"/><param name="Opacity/opacity" value="0.75"/></paintop></Preset>"#;
+
+    /// A GIMP `.gbr` (version 2): a 1-byte-per-pixel grayscale strip 1 px tall.
+    fn gbr(name: &str, spacing_percent: u32, pixels: &[u8]) -> Vec<u8> {
+        let header_size = 28 + name.len() + 1;
+        let mut out = Vec::new();
+        out.extend((header_size as u32).to_be_bytes());
+        out.extend(2u32.to_be_bytes());
+        out.extend((pixels.len() as u32).to_be_bytes());
+        out.extend(1u32.to_be_bytes());
+        out.extend(1u32.to_be_bytes());
+        out.extend(b"GIMP");
+        out.extend(spacing_percent.to_be_bytes());
+        out.extend_from_slice(name.as_bytes());
+        out.push(0);
+        assert_eq!(out.len(), header_size);
+        out.extend_from_slice(pixels);
+        out
+    }
+
+    fn b64(bytes: &[u8]) -> String {
+        photocraft_paint::tile::b64_encode(bytes)
+    }
+
+    #[test]
+    fn krita_imports_kpp_gbr_and_bundle_as_groups() {
+        let mut s = Session::new();
+        let before = s.tools.presets.len();
+        let r = s.execute("brush.presets.importKrita", json!({"data": b64(&kpp(KPP_XML)), "group": "Krita", "select": true})).unwrap();
+        assert_eq!((r["group"].as_str(), r["imported"][0].as_str(), r["count"].as_u64()), (Some("Krita"), Some("Gpen"), Some(1)));
+        assert!(r.get("version").is_none(), "a Krita preset has no file version: {r}");
+        let gpen = s.tools.presets.iter().find(|p| p.name == "Gpen").unwrap();
+        assert!((gpen.brush.size - 42.0).abs() < 1e-6, "{}", gpen.brush.size);
+        // `select` made the imported preset the current brush.
+        assert!((s.tools.brush.size - 42.0).abs() < 1e-6, "{}", s.tools.brush.size);
+
+        // A `.gbr` by its extension, then the same bytes by `format`, then sniffed without either.
+        let tip = gbr("Rough", 25, &[255, 0, 255, 0]);
+        let dir = std::env::temp_dir().join(format!("pc-gbr-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("Rough.gbr");
+        std::fs::write(&path, &tip).unwrap();
+        let r = s.execute("brush.presets.importKrita", json!({"path": path.to_string_lossy()})).unwrap();
+        assert_eq!((r["group"].as_str(), r["imported"][0].as_str()), (Some("Rough"), Some("Rough")));
+        let r = s.execute("brush.presets.importKrita", json!({"data": b64(&tip), "format": "gbr", "group": "Raw"})).unwrap();
+        assert_eq!((r["group"].as_str(), r["imported"][0].as_str()), (Some("Raw"), Some("Rough 2")), "the preset name stays unique");
+        let r = s.execute("brush.presets.importKrita", json!({"data": b64(&tip), "group": "Sniffed"})).unwrap();
+        assert_eq!(r["imported"][0], "Rough 3", "a raw .gbr is told from a PNG or ZIP by its signature");
+        let rough = s.tools.presets.iter().find(|p| p.name == "Rough").unwrap();
+        assert!((rough.brush.spacing - 0.25).abs() < 1e-6, "the .gbr spacing percent {}", rough.brush.spacing);
+
+        // A `.bundle` is a ZIP of presets whose own folders become preset folders.
+        let mut writer = photocraft_format::zip::ZipWriter::new();
+        writer.add("paintoppresets/ink/gpen.kpp", &kpp(KPP_XML)).unwrap();
+        writer.add("paintoppresets/plain.kpp", &kpp(KPP_XML)).unwrap();
+        let bundle = writer.finish().unwrap();
+        let r = s.execute("brush.presets.importKrita", json!({"data": b64(&bundle), "group": "Bundle"})).unwrap();
+        assert_eq!((r["count"].as_u64(), r["folders"].as_u64()), (Some(2), Some(1)), "one preset sits in `ink`");
+        assert_eq!(s.tools.presets.len(), before + 6, "one .kpp, three .gbr imports and the bundle's two presets");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The pipeline's group handling is shared: a second import beside an existing group, `replace`
+    /// dropping that group's presets first, and name clashes numbered (#10640).
+    #[test]
+    fn krita_reimport_keeps_the_groups_brushes_unless_replace() {
+        let mut s = Session::new();
+        let data = b64(&kpp(KPP_XML));
+        let r = s.execute("brush.presets.importKrita", json!({"data": data, "group": "Ink"})).unwrap();
+        assert_eq!((r["group"].as_str(), r["imported"][0].as_str()), (Some("Ink"), Some("Gpen")));
+        let r = s.execute("brush.presets.importKrita", json!({"data": data, "group": "Ink"})).unwrap();
+        assert_eq!((r["group"].as_str(), r["imported"][0].as_str()), (Some("Ink (2)"), Some("Gpen 2")));
+        // `replace` drops only the same-named group's own presets; the sibling keeps its brush.
+        let r = s.execute("brush.presets.importKrita", json!({"data": data, "group": "Ink", "replace": true})).unwrap();
+        assert_eq!(r["group"], "Ink");
+        // The replaced group held the only "Gpen", so its name is free again; "Gpen 2" stays in the sibling.
+        assert_eq!(r["imported"], json!(["Gpen"]));
+        let in_group = |s: &Session, g: &str| s.tools.presets.iter().filter(|p| p.group == g).count();
+        assert_eq!((in_group(&s, "Ink"), in_group(&s, "Ink (2)")), (1, 1));
+    }
+
+    /// One record's values in the SQLite table-leaf format: the fixture only needs ints and text.
+    enum NodeValue {
+        Int(i64),
+        Text(String),
+    }
+
+    fn sqlite_varint(value: u64) -> Vec<u8> {
+        let mut out = vec![(value & 0x7f) as u8];
+        let mut rest = value >> 7;
+        while rest > 0 {
+            out.push((rest & 0x7f) as u8);
+            rest >>= 7;
+        }
+        // Big-endian groups; every byte but the last carries the continuation bit.
+        out.reverse();
+        let last = out.len().saturating_sub(1);
+        for (i, b) in out.iter_mut().enumerate() {
+            if i < last {
+                *b |= 0x80;
+            }
+        }
+        out
+    }
+
+    fn sqlite_record(values: &[NodeValue]) -> Vec<u8> {
+        let (mut serials, mut body) = (Vec::new(), Vec::new());
+        for value in values {
+            match value {
+                NodeValue::Int(i) => {
+                    serials.push(1u64);
+                    body.push(*i as u8);
+                }
+                NodeValue::Text(t) => {
+                    serials.push(13 + 2 * t.len() as u64);
+                    body.extend_from_slice(t.as_bytes());
+                }
+            }
+        }
+        let mut header = Vec::new();
+        for s in &serials {
+            header.extend(sqlite_varint(*s));
+        }
+        // The header length counts its own varint.
+        let mut len = header.len() + 1;
+        while sqlite_varint(len as u64).len() + header.len() != len {
+            len = sqlite_varint(len as u64).len() + header.len();
+        }
+        let mut out = sqlite_varint(len as u64);
+        out.extend(header);
+        out.extend(body);
+        out
+    }
+
+    fn sqlite_leaf_page(pages: &mut [Vec<u8>], index: usize, rows: &[(i64, Vec<u8>)]) {
+        let header_at = if index == 0 { 100 } else { 0 };
+        let page = &mut pages[index];
+        let mut cursor = header_at + 8 + rows.len() * 2;
+        let first_cell = cursor;
+        page[header_at] = 0x0d;
+        page[header_at + 3..header_at + 5].copy_from_slice(&(rows.len() as u16).to_be_bytes());
+        page[header_at + 5..header_at + 7].copy_from_slice(&(first_cell as u16).to_be_bytes());
+        for (i, (rowid, payload)) in rows.iter().enumerate() {
+            let at = header_at + 8 + i * 2;
+            page[at..at + 2].copy_from_slice(&(cursor as u16).to_be_bytes());
+            let mut cell = sqlite_varint(payload.len() as u64);
+            cell.extend(sqlite_varint(*rowid as u64));
+            cell.extend_from_slice(payload);
+            page[cursor..cursor + cell.len()].copy_from_slice(&cell);
+            cursor += cell.len();
+        }
+    }
+
+    /// A minimal Clip Studio Paint `.sut`: a SQLite file whose `Node` table names brushes. The
+    /// reader needs no `Variant` or `MaterialFile` table, so the fixture has neither.
+    fn sut(nodes: &[&str]) -> Vec<u8> {
+        const PAGE: usize = 1024;
+        const NODE_SQL: &str = "CREATE TABLE Node (NodeID INTEGER, NodeName TEXT, NodeVariantID INTEGER, NodeInitVariantID INTEGER)";
+        let mut pages = vec![vec![0u8; PAGE]; 2];
+        let master = sqlite_record(&[
+            NodeValue::Text("table".into()),
+            NodeValue::Text("Node".into()),
+            NodeValue::Text("Node".into()),
+            NodeValue::Int(2),
+            NodeValue::Text(NODE_SQL.into()),
+        ]);
+        sqlite_leaf_page(&mut pages, 0, &[(1, master)]);
+        let rows: Vec<(i64, Vec<u8>)> = nodes
+            .iter()
+            .enumerate()
+            .map(|(i, name)| {
+                let id = i as i64 + 1;
+                (id, sqlite_record(&[NodeValue::Int(id), NodeValue::Text((*name).into()), NodeValue::Int(0), NodeValue::Int(0)]))
+            })
+            .collect();
+        sqlite_leaf_page(&mut pages, 1, &rows);
+        let count = pages.len() as u32;
+        let header = &mut pages[0];
+        header[..16].copy_from_slice(b"SQLite format 3\0");
+        header[16..18].copy_from_slice(&(PAGE as u16).to_be_bytes());
+        header[18] = 1;
+        header[19] = 1;
+        header[21] = 64;
+        header[22] = 32;
+        header[23] = 32;
+        header[24..28].copy_from_slice(&1u32.to_be_bytes());
+        header[28..32].copy_from_slice(&count.to_be_bytes());
+        header[40..44].copy_from_slice(&1u32.to_be_bytes());
+        header[44..48].copy_from_slice(&4u32.to_be_bytes());
+        header[56..60].copy_from_slice(&1u32.to_be_bytes());
+        header[92..96].copy_from_slice(&count.to_be_bytes());
+        header[96..100].copy_from_slice(&1u32.to_be_bytes());
+        pages.concat()
+    }
+
+    #[test]
+    fn sut_import_adds_the_csp_brushes_as_a_group() {
+        let mut s = Session::new();
+        let r = s.execute("brush.presets.importSut", json!({"data": b64(&sut(&["Pen A", "Pen B"])), "group": "CSP", "select": true})).unwrap();
+        assert_eq!((r["group"].as_str(), r["count"].as_u64()), (Some("CSP"), Some(2)));
+        assert_eq!(r["imported"], json!(["Pen A", "Pen B"]));
+        // Without `Variant` and `MaterialFile` tables the settings are defaults, and the import says so.
+        let warnings = r["warnings"].as_array().map(Vec::len);
+        assert_eq!(warnings, Some(2), "{r}");
+        assert!(s.tools.presets.iter().any(|p| p.name == "Pen B" && p.group == "CSP"));
+        assert_eq!(s.tools.presets.iter().filter(|p| p.group == "CSP").count(), 2);
+    }
+
+    // ------------------------------------------------------------ Procreate `.brush`
+
+    /// A binary property-list value, only what a keyed archive needs.
+    enum Plist {
+        Dict(Vec<(usize, usize)>),
+        Arr(Vec<usize>),
+        Str(String),
+        Uid(usize),
+    }
+
+    fn plist_length(out: &mut Vec<u8>, value: usize) {
+        let bytes = (value as u64).to_be_bytes();
+        let first = bytes.iter().position(|&b| b != 0).unwrap_or(bytes.len() - 1);
+        let width = (bytes.len() - first).next_power_of_two().clamp(1, 8);
+        out.push(0x10 | (width.trailing_zeros() as u8));
+        out.extend(&bytes[bytes.len() - width..]);
+    }
+
+    fn plist(objs: &[Plist], top: usize) -> Vec<u8> {
+        let mut out = b"bplist00".to_vec();
+        let mut offsets = Vec::new();
+        for o in objs {
+            offsets.push(out.len());
+            match o {
+                Plist::Str(s) => {
+                    if s.len() < 15 {
+                        out.push(0x50 | s.len() as u8);
+                    } else {
+                        out.push(0x5f);
+                        plist_length(&mut out, s.len());
+                    }
+                    out.extend_from_slice(s.as_bytes());
+                }
+                Plist::Uid(u) => {
+                    out.push(0x80);
+                    out.push(*u as u8);
+                }
+                Plist::Arr(a) => {
+                    if a.len() < 15 {
+                        out.push(0xa0 | a.len() as u8);
+                    } else {
+                        out.push(0xaf);
+                        plist_length(&mut out, a.len());
+                    }
+                    out.extend(a.iter().map(|r| *r as u8));
+                }
+                Plist::Dict(d) => {
+                    if d.len() < 15 {
+                        out.push(0xd0 | d.len() as u8);
+                    } else {
+                        out.push(0xdf);
+                        plist_length(&mut out, d.len());
+                    }
+                    out.extend(d.iter().map(|(k, _)| *k as u8));
+                    out.extend(d.iter().map(|(_, v)| *v as u8));
+                }
+            }
+        }
+        let table = out.len();
+        for o in &offsets {
+            out.extend((*o as u32).to_be_bytes());
+        }
+        out.extend([0; 6]);
+        out.extend([4, 1]);
+        out.extend((objs.len() as u64).to_be_bytes());
+        out.extend((top as u64).to_be_bytes());
+        out.extend((table as u64).to_be_bytes());
+        out
+    }
+
+    /// A Procreate `Brush.archive`: the keyed archive of a brush with no properties of its own.
+    fn procreate_archive() -> Vec<u8> {
+        let objs = [
+            Plist::Dict(vec![(1, 2), (3, 4)]), // {$objects → 2, $top → 4}
+            Plist::Str("$objects".into()),
+            Plist::Arr(vec![5, 6]), // [$null, brush]
+            Plist::Str("$top".into()),
+            Plist::Dict(vec![(7, 8)]), // {root: Uid(1)}
+            Plist::Str("$null".into()),
+            Plist::Dict(Vec::new()), // the brush
+            Plist::Str("root".into()),
+            Plist::Uid(1),
+        ];
+        plist(&objs, 0)
+    }
+
+    #[test]
+    fn procreate_imports_a_brush_and_a_brushset() {
+        let mut s = Session::new();
+        // A single `.brush`: a ZIP holding only `Brush.archive`.
+        let mut writer = photocraft_format::zip::ZipWriter::new();
+        writer.add("Brush.archive", &procreate_archive()).unwrap();
+        let brush = writer.finish().unwrap();
+        let r = s.execute("brush.presets.importProcreate", json!({"data": b64(&brush), "group": "Procreate", "select": true})).unwrap();
+        assert_eq!((r["group"].as_str(), r["count"].as_u64()), (Some("Procreate"), Some(1)));
+        assert_eq!(r["imported"], json!(["Procreate brush 1"]));
+        // The decoder always notes that Procreate's sizes are relative to the canvas; it is not a failure.
+        assert!(r["warnings"].as_array().is_some_and(|w| w.iter().all(|m| m.as_str().is_some_and(|s| s.contains("relative to the canvas")))), "{r}");
+
+        // A `.brushset` lists its brushes in `brushset.plist`; each lives in its own folder.
+        let plist = br#"<plist><dict><key>name</key><string>Sea</string><key>brushes</key><array><string>A</string></array></dict></plist>"#;
+        let mut writer = photocraft_format::zip::ZipWriter::new();
+        writer.add("brushset.plist", plist).unwrap();
+        writer.add("A/Brush.archive", &procreate_archive()).unwrap();
+        let set = writer.finish().unwrap();
+        let r = s.execute("brush.presets.importProcreate", json!({"data": b64(&set), "group": "Sea Kit"})).unwrap();
+        assert_eq!((r["count"].as_u64(), r["group"].as_str()), (Some(1), Some("Sea Kit")));
+        assert_eq!(s.tools.presets.iter().filter(|p| p.group == "Sea Kit").count(), 1);
+    }
+
+    #[test]
+    fn bad_brush_library_files_fail_cleanly() {
+        let mut s = Session::new();
+        let n = s.tools.presets.len();
+        for cmd in ["brush.presets.importKrita", "brush.presets.importSut", "brush.presets.importProcreate"] {
+            for p in [
+                json!({}),
+                json!({"path": ""}),
+                json!({"path": "/nonexistent/brushes/file"}),
+                json!({"data": 42}),
+                json!({"data": "%%%not base64"}),
+                json!({"data": ""}),
+                json!({"data": b64(b"8BPS\0\x01junk")}),
+            ] {
+                assert!(s.execute(cmd, p.clone()).is_err(), "{cmd} {p}");
+            }
+            assert!(s.execute(cmd, json!({"data": b64(&kpp(KPP_XML)[..20]), "group": 5})).is_err(), "{cmd}: a bad group");
+        }
+        assert_eq!(s.tools.presets.len(), n, "a failed import adds nothing");
     }
 }

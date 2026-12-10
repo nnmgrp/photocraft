@@ -1,13 +1,13 @@
 //! Swatches panel commands (`swatches.*`): add, delete, rename, reorder and group swatches, set
 //! the foreground or background colour from one, restore the defaults, and import or export
-//! Photoshop `.aco` and Adobe Swatch Exchange `.ase` files.
+//! Photoshop `.aco` and Adobe Swatch Exchange `.ase` files, plus import-only Procreate `.swatches`.
 //!
 //! The library is [`PresetState::swatches`](crate::presets::PresetState) (model and colour
-//! conversions in [`crate::presets::swatches`]); file parsing is `craft_psd::{aco, ase}`.
-//! Swatches are addressed by name (names are kept unique across the library, as for the other
-//! presets), optionally narrowed by `group`, or by `index` (position across all groups, in
-//! panel order). Like the other preset commands they change the preferences document, not a
-//! document's history.
+//! conversions in [`crate::presets::swatches`]); file parsing is `craft_psd::{aco, ase}` and, for
+//! `.swatches`, `photocraft_io::procreate_map`. Swatches are addressed by name (names are kept
+//! unique across the library, as for the other presets), optionally narrowed by `group`, or by
+//! `index` (position across all groups, in panel order). Like the other preset commands they
+//! change the preferences document, not a document's history.
 
 use craft_psd::aco::{AcoColor, AcoSwatch};
 use craft_psd::ase::{AseColor, AseEntry, AseFile, AseKind, AseSwatch};
@@ -371,6 +371,8 @@ pub enum Format {
     Aco,
     Act,
     Ase,
+    /// Procreate `.swatches`: read only (the format has no writer here).
+    Procreate,
 }
 
 impl Format {
@@ -379,6 +381,7 @@ impl Format {
             "aco" => Some(Format::Aco),
             "act" => Some(Format::Act),
             "ase" => Some(Format::Ase),
+            "swatches" => Some(Format::Procreate),
             _ => None,
         }
     }
@@ -387,6 +390,7 @@ impl Format {
             Format::Aco => "aco",
             Format::Act => "act",
             Format::Ase => "ase",
+            Format::Procreate => "swatches",
         }
     }
 }
@@ -554,6 +558,26 @@ pub fn read_file(bytes: &[u8], format: Format, group: &str) -> std::result::Resu
                 warnings.push(format!("{skipped} swatches in an unknown colour model were skipped"));
             }
         }
+        Format::Procreate => {
+            let palette = photocraft_io::procreate_map::read_swatches(bytes).map_err(|e| format!("not a readable .swatches file: {e}"))?;
+            if palette.wide_gamut > 0 {
+                warnings.push(format!(
+                    "{} swatches are stored in a wide-gamut (Display P3) colour space; they were imported into the RGB working space",
+                    palette.wide_gamut
+                ));
+            }
+            // Procreate names the palette; without one the group keeps the file's name.
+            let name = if palette.name.trim().is_empty() { clip(group) } else { clip(&palette.name) };
+            // `procreate_map::ProcreateSwatch::hsb` holds hue 0..360° with saturation and
+            // brightness 0..1, the units `SwatchColor::Hsb` uses, so the values carry over as they are.
+            let items = palette
+                .colors
+                .iter()
+                .enumerate()
+                .map(|(i, s)| Swatch { name: format!("Swatch {}", i + 1), color: SwatchColor::Hsb(s.hsb), kind: SwatchKind::Process })
+                .collect();
+            out.push(Group::new(&name, items));
+        }
     }
     if total(&out) == 0 {
         return Err("the file holds no swatches".into());
@@ -630,23 +654,27 @@ pub fn write_file(groups: &[Group<Swatch>], format: Format) -> std::result::Resu
             let bytes = craft_psd::ase::write(&AseFile { entries }).map_err(|e| e.to_string())?;
             Ok((bytes, n, warnings))
         }
+        Format::Procreate => Err(".swatches files can be imported but not written; export as .aco or .ase instead".into()),
     }
 }
 
 fn import(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "swatches.import";
-    let (bytes, stem) = crate::preset_import_cmds::file_bytes(p, CMD, ".aco, .act or .ase file")?;
+    let (bytes, stem) = crate::preset_import_cmds::file_bytes(p, CMD, ".aco, .act, .ase or .swatches file")?;
     // `.act` has no magic: exactly 768/772 bytes. An `.act` whose first colour is `0, 1, x` or
     // `0, 2, x` starts like an `.aco`, and the .aco reader ignores trailing bytes, so at those
     // lengths an .aco header only counts when its sections fill the file exactly.
     let act_len = bytes.len() == craft_psd::act::PALETTE_LEN || bytes.len() == craft_psd::act::PALETTE_LEN + craft_psd::act::TRAILER_LEN;
     let format = match str_param(p, "format") {
-        Some(f) => Format::parse(f).ok_or_else(|| bad(CMD, format!("unknown format `{f}` (aco|act|ase)")))?,
+        Some(f) => Format::parse(f).ok_or_else(|| bad(CMD, format!("unknown format `{f}` (aco|act|ase|swatches)")))?,
+        None if ext_format(str_param(p, "path")) == Some(Format::Procreate) => Format::Procreate,
+        // A `.swatches` file is a ZIP holding `Swatches.json`: the bytes say so without a name.
+        None if photocraft_io::procreate_map::is_swatches(&bytes) => Format::Procreate,
         None if ext_format(str_param(p, "path")) == Some(Format::Act) => Format::Act,
         None if bytes.starts_with(craft_psd::ase::SIGNATURE) => Format::Ase,
         None if matches!(bytes.get(..2), Some([0, 1] | [0, 2])) && (!act_len || craft_psd::aco::sections_len(&bytes) == Some(bytes.len())) => Format::Aco,
         None if act_len => Format::Act,
-        None => ext_format(str_param(p, "path")).ok_or_else(|| bad(CMD, "not an .aco, .act or .ase swatch file"))?,
+        None => ext_format(str_param(p, "path")).ok_or_else(|| bad(CMD, "not an .aco, .act, .ase or .swatches swatch file"))?,
     };
     let mode = str_param(p, "mode").unwrap_or("append");
     let replace = match mode {
@@ -860,7 +888,7 @@ pub fn specs() -> Vec<CommandSpec> {
             label: "Import Swatches…",
             menu: &[],
             shortcut: None,
-            params: r##"{"path":".aco, .act or .ase file"?,"data":base64 bytes?,"format":"aco|act|ase"? (detected; an .act by its .act path or its 768/772-byte length),"mode":"append|replace"="append","group":str?=file name (the group for ungrouped colours)} → {format,mode,groups,count,warnings}"##,
+            params: r##"{"path":".aco, .act, .ase or .swatches file"?,"data":base64 bytes?,"format":"aco|act|ase|swatches"? (detected; an .act by its .act path or its 768/772-byte length, a .swatches by its .swatches path or its zip holding Swatches.json),"mode":"append|replace"="append","group":str?=file name, else the palette's own name (the group for ungrouped colours)} → {format,mode,groups,count,warnings}"##,
             enabled: always,
             run: import,
             journal: true,
@@ -870,7 +898,7 @@ pub fn specs() -> Vec<CommandSpec> {
             label: "Export Swatches…",
             menu: &[],
             shortcut: None,
-            params: r##"{"format":"aco|act|ase"?=from path, else aco,"path":file? (else the bytes come back as base64 `data`),"group":name? (only that group),"swatches":[names]? (only these)} → {format,count,bytes,warnings,path|data}"##,
+            params: r##"{"format":"aco|act|ase"?=from path, else aco (an .ase or .aco path chooses it; .swatches can only be imported),"path":file? (else the bytes come back as base64 `data`),"group":name? (only that group),"swatches":[names]? (only these)} → {format,count,bytes,warnings,path|data}"##,
             enabled: has_swatches,
             run: export,
             journal: true,

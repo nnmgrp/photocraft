@@ -1036,6 +1036,22 @@ impl GpuCanvas {
         Some(format)
     }
 
+    /// Forget everything the wgpu compositor holds (resident layer pages, effect maps, pattern
+    /// textures, lower-stack chunks) while keeping the display textures: memory-pressure relief
+    /// that evicts the compositor's capped pool without forcing a whole-document recomposite —
+    /// the kept textures already hold the right pixels, and the next edit re-uploads only the
+    /// pages its damage touches.
+    pub fn trim_compositor(&self) {
+        let mut renderer = self.rs.renderer.write();
+        let Some(res) = renderer.callback_resources.get_mut::<Resources>() else { return };
+        if let Some(c) = res.compositor.as_mut() {
+            c.retain_docs(|_| false);
+        }
+        // The fit numbers described the evicted pages: a later `OVER_BUDGET` fallback must not
+        // report a stale peak from before the trim.
+        res.layer_fit = None;
+    }
+
     /// Free textures, display LUTs and their signatures for documents not in `live`.
     pub fn retain(&self, live: &[u64]) {
         let mut renderer = self.rs.renderer.write();

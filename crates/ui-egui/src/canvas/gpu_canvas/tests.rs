@@ -507,3 +507,111 @@ fn preview_keys_composite_on_gpu_with_bounded_lru_and_viewport_pages_avoid_full_
     assert_eq!(ids, vec![0]);
     assert_eq!(page_bytes, bytes);
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_stroked_12k_page_and_dab_stay_on_the_gpu_under_a_realistic_cap() {
+    let _gpu = photocraft_testkit::gpu_lock();
+    let rs = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| egui_kittest::wgpu::create_render_state(wgpu_setup(), Default::default())));
+    let Ok(rs) = rs else {
+        return;
+    };
+    let gpu = GpuCanvas::new(&rs);
+    // `MIN_GPU_BUDGET`: a realistic VRAM-pressure floor, far below the layer's ~816 MB peak.
+    // The page is judged by its own cell-snapped tiles (64 MiB for the four 2048² cells it
+    // touches), never by the whole-document peak.
+    gpu.set_memory_budget(512 << 20);
+
+    let mut doc = photocraft_doc::Document::new(
+        "huge_stroke",
+        photocraft_doc::Size::new(12_000, 17_000),
+        photocraft_color::ColorMode::Rgb,
+        photocraft_doc::SampleType::U8,
+    );
+    let mut layer = photocraft_doc::Layer::raster("line", doc.pixel_format());
+    {
+        let s = layer.surface_mut().expect("a raster layer has a surface");
+        s.fill_rect(photocraft_geom::Rect::new(0, 0, 4096, 4096), &[1.0, 1.0, 1.0, 1.0]);
+    }
+    layer.effects.items = vec![photocraft_doc::Effect::Stroke(photocraft_doc::StrokeFx {
+        common: photocraft_doc::FxCommon::new(photocraft_color::BlendMode::Normal, 1.0),
+        size: 30.0,
+        position: photocraft_doc::StrokePosition::Outside,
+        paint: photocraft_doc::FxPaint::Color(photocraft_color::Color::rgb(0.0, 0.0, 1.0)),
+        overprint: false,
+    })];
+    doc.layers.push(layer);
+
+    // The 514² page crosses the 2048² compositor cell corner at (2048, 2048): it needs the
+    // 4096² block (64 MiB), which fits 512 MiB for this sparser-than-the-whole-canvas layer.
+    let stream = doc.id.0 ^ (1u64 << 57);
+    let core = photocraft_geom::Rect::new(1792, 1792, 2304, 2304);
+    let source = photocraft_geom::Rect::new(1791, 1791, 2305, 2305);
+    let whole = gpu.render_page_gpu(GpuPageRender {
+        key: stream,
+        page: 42,
+        size: [12_000, 17_000],
+        doc: &doc,
+        factor: 1,
+        core,
+        source,
+        region: None,
+        encode_srgb: false,
+    });
+    let bytes = match whole {
+        Ok(b) => b,
+        Err(e) => panic!("a stroked 12K page must render on GPU under a 512 MiB cap: {e}"),
+    };
+    assert!(bytes <= 514 * 514 * 4, "only the single page texture is allocated ({bytes} B)");
+    assert!(gpu.texture_info(doc.id.0).is_none(), "no full-document texture set may be allocated for 12K×17K");
+
+    // A 4×4 dab inside the resident page re-renders just its cell, still under the cap.
+    doc.layers[0].surface_mut().expect("a raster layer has a surface").fill_rect(photocraft_geom::Rect::new(2000, 2000, 2004, 2004), &[1.0, 0.0, 0.0, 1.0]);
+    let dab = photocraft_geom::Rect::new(2000, 2000, 2004, 2004);
+    match gpu.render_page_gpu(GpuPageRender {
+        key: stream,
+        page: 42,
+        size: [12_000, 17_000],
+        doc: &doc,
+        factor: 1,
+        core,
+        source,
+        region: Some(dab),
+        encode_srgb: false,
+    }) {
+        Ok(0) => {}
+        other => panic!("a 4×4 dab must re-render its page locally under a 512 MiB cap: {other:?}"),
+    }
+
+    // A many-layer page whose cell-snapped tiles exceed the cap is refused (CPU page), not
+    // rendered over budget.
+    let mut many = photocraft_doc::Document::new(
+        "huge_many",
+        photocraft_doc::Size::new(12_000, 17_000),
+        photocraft_color::ColorMode::Rgb,
+        photocraft_doc::SampleType::U8,
+    );
+    for i in 0..30 {
+        let mut l = photocraft_doc::Layer::raster(&format!("fill{i}"), many.pixel_format());
+        {
+            let s = l.surface_mut().expect("a raster layer has a surface");
+            s.fill_rect(photocraft_geom::Rect::new(0, 0, 4096, 4096), &[0.2, 0.4, 0.8, 1.0]);
+        }
+        many.layers.push(l);
+    }
+    let refusals = gpu.render_page_gpu(GpuPageRender {
+        key: many.id.0 ^ (1u64 << 57),
+        page: 7,
+        size: [12_000, 17_000],
+        doc: &many,
+        factor: 1,
+        core,
+        source,
+        region: None,
+        encode_srgb: false,
+    });
+    match refusals {
+        Err(e) if e.0.contains("layers exceed the GPU memory budget") => {}
+        other => panic!("30 stroked-cell layers must be refused under 512 MiB: {other:?}"),
+    }
+}

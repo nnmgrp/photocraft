@@ -104,7 +104,7 @@ pub(crate) type Cell = (i32, i32);
 pub(crate) type ResKey = (LayerId, Role, Cell);
 
 /// Effect maps of a layer: over its whole effect region (`None`), or one page cell of a region
-/// larger than the texture limit.
+/// that exceeds the texture limit or the effect-map budget (`Some(cell)`, see `fx_paged`).
 pub(crate) type FxKey = (LayerId, Option<Cell>);
 
 pub(crate) struct CachedPattern {

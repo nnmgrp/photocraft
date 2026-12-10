@@ -327,3 +327,38 @@ fn cached_effect_maps(layer: &Layer, region: Rect, key: u64, cx: &Ctx) -> std::s
     evict_fx_cache_over_budget(key);
     maps
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use photocraft_color::{BlendMode, Color, ColorMode, SampleType};
+    use photocraft_doc::{Effect, FxCommon, FxPaint, Size, StrokeFx, StrokePosition};
+
+    #[test]
+    fn a_4px_dab_on_a_stroked_12k_layer_builds_maps_over_the_dab_only() {
+        // 12000×17000 with a 30 px Outside stroke: the layer's whole-region maps (~2.4 GiB at
+        // three region-sized arrays) never fit the effect cache, so a render of a 4×4 dab must
+        // build its (local) maps over the dab padded by twice the reach, not over the canvas.
+        let mut d = photocraft_doc::Document::new("huge", Size::new(12_000, 17_000), ColorMode::Rgb, SampleType::U8);
+        let mut l = Layer::raster("line", d.pixel_format());
+        let s = l.surface_mut().expect("a raster layer has a surface");
+        s.fill_rect(Rect::new(0, 0, 1, 1), &[1.0, 1.0, 1.0, 1.0]);
+        s.fill_rect(Rect::new(11_999, 16_999, 12_000, 17_000), &[1.0, 1.0, 1.0, 1.0]);
+        l.effects.items = vec![Effect::Stroke(StrokeFx {
+            common: FxCommon::new(BlendMode::Normal, 1.0),
+            size: 30.0,
+            position: StrokePosition::Outside,
+            paint: FxPaint::Color(Color::rgb(0.0, 0.0, 1.0)),
+            overprint: false,
+        })];
+        d.layers.push(l);
+        let patterns = crate::pattern::PreparedPatterns::new(&d.patterns, crate::pattern::PREPARED_PATTERN_BYTES);
+        let cx = Ctx::for_doc(&d, &patterns);
+        assert!(cx.fx_over_budget, "the whole-region maps exceed the effect cache");
+        let dab = Rect::new(6000, 8000, 6004, 8004);
+        cx.set_fx_clip(dab);
+        let (part, clipped) = effect_region(&d.layers[0], dab, &cx);
+        assert!(clipped, "the dab's maps are built over the dab, not the layer's whole region");
+        assert!(part.width() <= 132 && part.height() <= 132, "maps over {part:?} for a 4×4 dab");
+    }
+}

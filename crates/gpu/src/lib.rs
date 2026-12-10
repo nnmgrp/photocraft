@@ -15,8 +15,9 @@
 //! - **Layer effects** (`fx.rs`). Each effect layer's maps (shadow, glow, satin, bevel, stroke
 //!   bands) are built by fragment passes over its effect region and cached on the GPU per layer
 //!   state; a brush stroke rebuilds only the damaged tiles grown by the effect reach. A region
-//!   larger than the texture limit is built per page cell, over the cell grown by the effects'
-//!   reach, so every map is exact inside its cell.
+//!   larger than the texture limit — or one whose whole-region maps would not fit the effect-map
+//!   budget — is built per page cell, over the cell grown by the effects' reach, so every map is
+//!   exact inside its cell.
 //! - **Execution.** The canvas is processed page cell by page cell, each in chunks (1024²
 //!   RGBA32F accumulators, reused) that bind only that cell's pages, and each finished chunk is
 //!   handed to a caller-supplied sink, e.g. to encode it straight into a display texture — no

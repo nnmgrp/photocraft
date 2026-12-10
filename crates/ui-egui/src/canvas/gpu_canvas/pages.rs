@@ -234,8 +234,13 @@ impl GpuCanvas {
             res.compositor = Some(comp);
             return Err(e);
         }
+        // One page is judged by its real cell-snapped tiles against the total budget (cold pages
+        // evict least recently used first), never by the whole document's peak layer need: on a
+        // 12000×17000 document that peak is the full layer (~816 MB), and refusing a 514² page —
+        // or a 4 px dab's partial update into it — for it sent the page to a whole-document CPU
+        // composite. The page brings its own up-to-4 cells of 2048², which `working_set` counts.
         let needed = comp.working_set(doc, render_rect);
-        if needed > comp.fit_layers(needed, false) {
+        if !comp.fits_page(needed) {
             res.compositor = Some(comp);
             return Err(photocraft_gpu::Unsupported(OVER_BUDGET.into()));
         }

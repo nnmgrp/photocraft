@@ -393,24 +393,49 @@ impl Compositor {
     /// Bytes of the layer pages a render of `region` needs resident (each layer and mask
     /// surface's tiles within the region's page cells, in their texture format).
     pub fn working_set(&self, doc: &Document, region: Rect) -> u64 {
-        let Ok(plan) = crate::plan::plan_with_options(doc, self.gpu_screentone) else { return 0 };
-        let grid = tile_grid(doc.bounds());
-        let cells = grid_rects(region.intersect(&doc.bounds()), self.page)
+        Self::cell_snapped_working_set(doc, self.gpu_screentone, self.page, region)
+    }
+
+    /// The layer-page bytes a render of `region` allocates, snapped to the compositor's page
+    /// cells: every cell the region touches binds its own page textures (`cells.rs` allocates
+    /// `tile_bounds ∩ cell` per cell), so a 514² page crossing a 2048² cell corner needs the
+    /// whole 4096² block of the four cells it touches, not just its own 514².
+    pub(crate) fn cell_snapped_working_set(doc: &Document, gpu_screentone: bool, page: u32, region: Rect) -> u64 {
+        let cells = grid_rects(region.intersect(&doc.bounds()), page)
             .into_iter()
-            .map(|r| cell_rect((r.x0.div_euclid(self.page as i32), r.y0.div_euclid(self.page as i32)), self.page))
+            .map(|r| cell_rect((r.x0.div_euclid(page as i32), r.y0.div_euclid(page as i32)), page))
             .fold(Rect::EMPTY, |a, c| if a.is_empty() { c } else { a.union(&c) });
+        Self::working_set_area(doc, gpu_screentone, cells)
+    }
+
+    fn working_set_area(doc: &Document, gpu_screentone: bool, area: Rect) -> u64 {
+        let Ok(plan) = crate::plan::plan_with_options(doc, gpu_screentone) else { return 0 };
+        let grid = tile_grid(doc.bounds());
         let mut seen = std::collections::HashSet::new();
         let mut total = 0u64;
         for p in &plan.passes {
             let sources = [p.tex.as_ref().map(|t| (t.layer, t.role, t.surface.get())), p.mask.as_ref().map(|m| (m.layer, Role::Mask, m.surface.get()))];
             for (layer, role, s) in sources.into_iter().flatten() {
                 if seen.insert((layer, role)) {
-                    let a = s.tile_bounds().intersect(&grid).intersect(&cells);
+                    let a = s.tile_bounds().intersect(&grid).intersect(&area);
                     total += a.width() as u64 * a.height() as u64 * TexKind::for_surface(role, s.format()).bytes_per_pixel() as u64;
                 }
             }
         }
         total
+    }
+
+    /// Whether a render of a single page needing `needed` bytes may run on the GPU: the page's
+    /// cell-snapped tiles fit the compositor's total budget, cold pages and effect maps giving
+    /// way least recently used first. Judged against the total, never against
+    /// [`Self::layer_need`] — that peak is what a whole 204 MP document needs, and a 4 px dab
+    /// must not be refused (and sent to a whole-document CPU composite) for it.
+    pub fn fits_page(&self, needed: u64) -> bool {
+        Self::page_fits_budget(needed, self.memory_budget())
+    }
+
+    fn page_fits_budget(needed: u64, total: u64) -> bool {
+        needed <= total
     }
 
     /// The GPU memory resident layer pages may hold (bytes; see [`Compositor::set_memory_budget`]).
@@ -453,9 +478,28 @@ impl Compositor {
         self.check_fx(doc, &p)
     }
 
-    /// Whether the maps of an effect region are built per page cell (it exceeds the limit).
+    /// Whether the maps of an effect region are built per page cell: it exceeds the texture
+    /// limit, or a whole-region entry at ~14 bytes a pixel (shape, fields and maps: a 12000×17000
+    /// layer's stroke region is ~2.7 GiB of textures) would not fit its share of the effect-map
+    /// budget. A whole-region entry over the budget is evicted and the next edit rebuilds it over
+    /// the whole region; per-cell entries are small and rebuild only the edited cell's window.
     pub(crate) fn fx_paged(&self, region: Rect) -> bool {
-        region.width() > self.max_dim || region.height() > self.max_dim
+        Self::fx_region_paged(region, self.max_dim, self.page, self.fx_budget)
+    }
+
+    fn fx_region_paged(region: Rect, max_dim: u32, page: u32, fx_budget: u64) -> bool {
+        if region.width() > max_dim || region.height() > max_dim {
+            return true;
+        }
+        let area = u64::from(region.width()) * u64::from(region.height());
+        // ~14 bytes a pixel for one layer's whole-region maps (see `FxEntry::bytes`). An entry
+        // spanning several cells would take more than half the effect budget and either evict
+        // everything else the frame needs or be rebuilt on every edit: page it instead (per-cell
+        // windows are ~page² and stay resident). A single-cell region is its own smallest
+        // window, so paging it buys nothing — the legacy 16-cell rule keeps very large
+        // whole-canvas regions out even when the budget estimate is optimistic.
+        let one_cell = u64::from(page) * u64::from(page);
+        (area > one_cell && area.saturating_mul(14) > fx_budget / 2) || area > 16 * one_cell
     }
 
     /// How far beyond a page cell the effect maps of `f` must be computed to be exact in it.
@@ -652,5 +696,106 @@ mod build_failure_tests {
         assert_eq!(classify_build_diagnostic("Validation Error: invalid bind group"), BuildFailureKind::TransientOrUnknown);
         assert_eq!(classify_build_diagnostic("out of memory"), BuildFailureKind::TransientOrUnknown);
         assert_eq!(classify_build_diagnostic("shader compilation failed"), BuildFailureKind::TransientOrUnknown);
+    }
+}
+
+#[cfg(test)]
+mod page_budget_tests {
+    use photocraft_color::{BlendMode, Color, ColorMode, SampleType};
+    use photocraft_doc::{Document, Effect, FxCommon, FxPaint, Layer, Size, StrokeFx, StrokePosition};
+    use photocraft_geom::Rect;
+
+    fn quad(layer: &mut Layer, x0: i32, y0: i32, x1: i32, y1: i32, color: [f32; 4]) {
+        let s = layer.surface_mut().expect("a raster layer has a surface");
+        s.fill_rect(Rect::new(x0, y0, x1, y1), &color);
+    }
+
+    /// A 12000×17000 (204 MP) document whose one RGBA8 layer holds only two single-pixel tiles,
+    /// at opposite corners, so its tile bounds span the canvas while the surface stays sparse.
+    /// With `stroke`, the layer carries a 30 px outside `Stroke` layer style.
+    fn huge_stroke_doc(stroke: bool) -> Document {
+        let mut d = Document::new("huge", Size::new(12_000, 17_000), ColorMode::Rgb, SampleType::U8);
+        let mut l = Layer::raster("line", d.pixel_format());
+        quad(&mut l, 0, 0, 1, 1, [1.0, 1.0, 1.0, 1.0]);
+        quad(&mut l, 11_999, 16_999, 12_000, 17_000, [1.0, 1.0, 1.0, 1.0]);
+        if stroke {
+            l.effects.items = vec![Effect::Stroke(StrokeFx {
+                common: FxCommon::new(BlendMode::Normal, 1.0),
+                size: 30.0,
+                position: StrokePosition::Outside,
+                paint: FxPaint::Color(Color::rgb(0.0, 0.0, 1.0)),
+                overprint: false,
+            })];
+        }
+        d.layers.push(l);
+        d
+    }
+
+    /// A document with `n` raster layers each covering the page's four cells with an opaque
+    /// quad, so every layer needs the whole 4096² block the page touches.
+    fn dense_doc(n: usize) -> Document {
+        let mut d = Document::new("dense", Size::new(12_000, 17_000), ColorMode::Rgb, SampleType::U8);
+        for i in 0..n {
+            let mut l = Layer::raster("fill", d.pixel_format());
+            quad(&mut l, 0, 0, 4096, 4096, [0.2, 0.4, 0.8, 1.0]);
+            l.name = format!("fill{i}");
+            d.layers.push(l);
+        }
+        d
+    }
+
+    #[test]
+    fn cell_snapped_page_and_dab_working_set_matches_what_the_compositor_allocates() {
+        // The 514² page at (1791, 1791) crosses the 2048² cell corner at (2048, 2048): every
+        // cell it touches binds its own page textures, so the four cells are the 4096² block
+        // (4 × 2048² × RGBA8 = 64 MiB), not the page's own 514².
+        for stroke in [false, true] {
+            let d = huge_stroke_doc(stroke);
+            let page = Rect::new(1791, 1791, 2305, 2305);
+            assert_eq!(super::super::Compositor::cell_snapped_working_set(&d, true, 2048, page), 4 * 2048 * 2048 * 4, "stroke={stroke}");
+            assert_eq!(super::super::Compositor::cell_snapped_working_set(&d, true, 2048, Rect::new(2000, 2000, 2004, 2004)), 2048 * 2048 * 4);
+            // The whole canvas snaps to the 256 px tile grid the surface tiles live on: the
+            // layer's tiles span 0..12032 × 0..17152, so the full refresh needs those texels.
+            assert_eq!(super::super::Compositor::cell_snapped_working_set(&d, true, 2048, d.bounds()), 12032 * 17152 * 4);
+        }
+        // One layer: its own cell-snapped block fits a realistic cap; a sparse dab needs one cell.
+        assert!(super::super::Compositor::page_fits_budget(4 * 2048 * 2048 * 4, 512 << 20), "one stroked layer's page fits 512 MiB");
+        assert!(!super::super::Compositor::page_fits_budget(4096 * 4096 * 4, 8 << 20), "the 4096² block does not fit 8 MiB");
+        assert!(!super::super::Compositor::page_fits_budget(12_000 * 17_000 * 4, 512 << 20), "the whole layer does not fit 512 MiB");
+    }
+
+    #[test]
+    fn a_many_layer_page_over_the_cap_refuses_the_page() {
+        // 30 dense RGBA8 layers covering the page's cells: 30 × 64 MiB = 1.875 GiB, over a
+        // 512 MiB cap; the page is refused (renders on the CPU) instead of overflowing VRAM.
+        let d = dense_doc(30);
+        let page = Rect::new(1791, 1791, 2305, 2305);
+        let needed = super::super::Compositor::cell_snapped_working_set(&d, true, 2048, page);
+        assert_eq!(needed, 30 * 4 * 2048 * 2048 * 4);
+        assert!(!super::super::Compositor::page_fits_budget(needed, 512 << 20));
+        assert!(super::super::Compositor::page_fits_budget(needed, needed), "exactly fits its own total");
+    }
+
+    #[test]
+    fn a_huge_stroke_region_is_paged_even_when_it_fits_the_texture_limit() {
+        // Default effect budget (1024 MiB after the 512 MiB prefix share): a 12000×17000 stroke
+        // region is paged by size, a 2000² region is not.
+        let huge = Rect::new(-32, -32, 12_032, 17_032);
+        assert!(super::super::Compositor::fx_region_paged(huge, 32_768, 2048, 1024 << 20));
+        assert!(!super::super::Compositor::fx_region_paged(Rect::new(0, 0, 2000, 2000), 16_384, 2048, 1024 << 20));
+        assert!(super::super::Compositor::fx_region_paged(Rect::new(0, 0, 20_000, 100), 16_384, 2048, 1024 << 20), "over the texture limit");
+        assert!(!super::super::Compositor::fx_region_paged(Rect::EMPTY, 16_384, 2048, 1024 << 20));
+    }
+
+    #[test]
+    fn a_mid_size_stroke_region_is_paged_under_a_capped_fx_budget() {
+        // 6000×8000 with a 30 px stroke ≈ 6008×8008 (12 cells of 2048², within even a 16384²
+        // texture limit): at the capped budget (64 MiB of effects after `set_memory_budget(512
+        // MiB)`), a whole-region entry (~14 B/px ≈ 641 MiB) cannot stay resident, so the region
+        // must build its maps per page cell.
+        let region = Rect::new(-32, -32, 6008, 8008);
+        assert!(super::super::Compositor::fx_region_paged(region, 16_384, 2048, 64 << 20));
+        // Under the default budget the same region may stay whole-region.
+        assert!(!super::super::Compositor::fx_region_paged(Rect::new(0, 0, 2000, 2000), 16_384, 2048, 64 << 20));
     }
 }

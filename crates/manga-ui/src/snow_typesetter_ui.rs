@@ -1412,7 +1412,7 @@ impl TypesetterUi {
                         } else {
                             &cur_text
                         };
-                        ui.add(egui::Label::new(RichText::new(display).color(Color32::WHITE).strong().size(11.5)).truncate());
+                        ui.add(egui::Label::new(RichText::new(display).color(ty.text).strong().size(11.5)).truncate());
                     },
                 );
             });
@@ -1861,7 +1861,7 @@ impl TypesetterUi {
                 }
             }
 
-            ui.painter().set(background_idx, egui::Shape::rect_filled(rect, CornerRadius::same(2), Color32::WHITE));
+            ui.painter().set(background_idx, egui::Shape::rect_filled(rect, CornerRadius::same(2), if t.is_light() { Color32::WHITE } else { t.field }));
 
             if let Some(target_idx) = clicked_target_line {
                 self.state.set_current_line(target_idx);
@@ -2464,6 +2464,13 @@ impl TypesetterUi {
         {
             self.auto_save();
         }
+        if ui
+            .checkbox(&mut self.state.options.auto_clean, tl!("Авто-клин баббла (TypeR Clean)"))
+            .on_hover_text(tl!("Fill the balloon on a TypeR Clean layer before pasting, hiding the original lettering"))
+            .changed()
+        {
+            self.auto_save();
+        }
         let mut matching_changed = ui.checkbox(&mut self.state.options.match_style_prefixes, tl!("Auto-select style from script prefixes")).changed();
         matching_changed |= ui.checkbox(&mut self.state.options.match_prefixes_across_folders, tl!("Match prefixes across all style folders")).changed();
         if matching_changed {
@@ -2605,7 +2612,7 @@ fn paint_script_marks(
 ) -> (bool, bool) {
     let rect = marks.rect;
     let num_color = if is_active {
-        Color32::WHITE
+        marks.t.text
     } else if is_applied {
         marks.t.text_faint
     } else {
@@ -2623,8 +2630,9 @@ fn paint_script_marks(
     let target_rect = egui::Rect::from_center_size(target_center, vec2(16.0, 16.0));
     let target_hovered = marks.mouse_pos.is_some_and(|pos| target_rect.contains(pos));
     if is_active {
-        ui.painter().circle_stroke(target_center, 4.5, Stroke::new(1.3, Color32::WHITE));
-        ui.painter().circle_filled(target_center, 2.3, Color32::WHITE);
+        let accent_color = if marks.t.is_light() { marks.t.primary_bg } else { marks.t.accent_text };
+        ui.painter().circle_stroke(target_center, 4.5, Stroke::new(1.3, accent_color));
+        ui.painter().circle_filled(target_center, 2.3, accent_color);
     } else {
         let stroke_color = if target_hovered {
             marks.t.accent

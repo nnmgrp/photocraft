@@ -455,7 +455,7 @@ pub struct TypesetterOptions {
     #[serde(default)]
     pub paste_on_click: bool,
     /// Fill the balloon on a `TypeR Clean` layer before pasting, hiding the original lettering.
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub auto_clean: bool,
     /// When a multi-chamber balloon sits side by side horizontally, read right-to-left (manga).
     #[serde(default = "default_true")]
@@ -479,7 +479,7 @@ impl Default for TypesetterOptions {
             match_prefixes_across_folders: false,
             minimum_fit_scale_percent: DEFAULT_TYPE_FIT_MIN_PERCENT,
             paste_on_click: false,
-            auto_clean: true,
+            auto_clean: false,
             manga_rtl_reading_order: true,
         }
     }
@@ -2992,6 +2992,12 @@ mod tests {
         assert_eq!(clean_script_line("- Привет!"), "Привет!");
         assert_eq!(clean_script_line("ГЕРОЙ: Стой на месте!"), "Стой на месте!");
         assert_eq!(clean_script_line("Обычная строка"), "Обычная строка");
+    }
+
+    #[test]
+    fn typesetter_options_default_to_no_auto_clean() {
+        let options = TypesetterOptions::default();
+        assert!(!options.auto_clean, "auto_clean must default to off");
     }
 
     #[test]

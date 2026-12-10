@@ -1,6 +1,6 @@
 use super::ime::interrupt_incoming;
 use super::ime_edit::note_ime_application_change;
-use super::layout::{hit_layer, hit_offset, shows_own_layout};
+use super::layout::{hit_layer, shows_own_layout};
 use super::{
     Arc, FontFieldEdit, HashMap, LayerId, PhotocraftApp, TextEdit, TextLayer, accept_row, active_doc_id, apply, byte_range, current_text, families,
     font_labels_id, font_menu_rows, insertion_style, json, selected_range, session_key, text_layer,
@@ -67,8 +67,8 @@ pub fn edit_active(app: &mut PhotocraftApp) -> Result<(), String> {
 }
 
 /// Double-click with the Move tool (Photoshop CC 2019+): edit the type layer under document
-/// point (`x`, `y`) with the caret on the glyph there, switching to the Type tool. False when no
-/// type is there.
+/// point (`x`, `y`), selecting all its text like [`edit_active`], while switching to the Type
+/// tool. False when no type is there.
 pub fn edit_at(app: &mut PhotocraftApp, x: f64, y: f64) -> bool {
     let Some(id) = hit_layer(app, x, y) else { return false };
     let previous_tool = app.ui.tool;
@@ -80,12 +80,12 @@ pub fn edit_at(app: &mut PhotocraftApp, x: f64, y: f64) -> bool {
     if begin_edit(app, id, &key).is_err() {
         return false;
     }
-    let off = hit_offset(app, id, x, y);
+    let n = app.session.active().and_then(|st| text_layer(&st.doc, id)).map_or(0, |t| t.text.chars().count());
     app.ui.text_edit = Some(TextEdit {
         layer: id.0,
         document: active_doc_id(app),
-        caret: off,
-        anchor: off,
+        caret: n,
+        anchor: 0,
         session: key,
         created: false,
         mask: false,

@@ -546,6 +546,35 @@ pub fn stroke_mask(points: &[(f32, f32)], radius: f32, area: Rect) -> Vec<bool> 
     stroke_mask_sized(&sized, area)
 }
 
+/// The pixel bounds (inside `area`) the brush stamps along `points` can touch, from the points
+/// and their radii alone - no plane allocated. (`None` for an empty or all-non-finite stroke.)
+pub fn stroke_bounds(points: &[(f32, f32, f32)], area: Rect) -> Option<Rect> {
+    let (mut x0, mut y0, mut x1, mut y1) = (i64::MAX, i64::MAX, i64::MIN, i64::MIN);
+    let mut any = false;
+    for &(x, y, r) in points.iter().filter(|(x, y, _)| x.is_finite() && y.is_finite()) {
+        // `walk_dabs` clamps stamps to this range, and a dab's radius is clamped the same way.
+        let (cx, cy) = (x.clamp(-1e6, 1e6) as f64, y.clamp(-1e6, 1e6) as f64);
+        let r = f64::from(finite(r, MAX_RADIUS).max(0.5));
+        let (lx, gx) = ((cx - r).floor() as i64, (cx + r).ceil() as i64);
+        let (ly, gy) = ((cy - r).floor() as i64, (cy + r).ceil() as i64);
+        x0 = x0.min(lx);
+        y0 = y0.min(ly);
+        x1 = x1.max(gx);
+        y1 = y1.max(gy);
+        any = true;
+    }
+    if !any {
+        return None;
+    }
+    let b = Rect::new(
+        x0.clamp(i64::from(area.x0), i64::from(i32::MAX)) as i32,
+        y0.clamp(i64::from(area.y0), i64::from(i32::MAX)) as i32,
+        x1.clamp(i64::from(i32::MIN), i64::from(area.x1)) as i32,
+        y1.clamp(i64::from(i32::MIN), i64::from(area.y1)) as i32,
+    );
+    (!b.is_empty()).then_some(b)
+}
+
 /// [`stroke_mask`] with each point's own brush radius, `(x, y, radius)`: a stroke whose size was
 /// changed while it was painted (`[` / `]`). The radius changes smoothly between two points.
 pub fn stroke_mask_sized(points: &[(f32, f32, f32)], area: Rect) -> Vec<bool> {

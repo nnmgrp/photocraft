@@ -692,12 +692,14 @@ fn main() -> eframe::Result {
             app.agent_link.mcp_flag = flags.enabled(&craft_flags::AI_MCP);
             if app.agent_link.mcp_flag {
                 app.services.launcher_agents = Some(agent_link::launcher_watch(&cc.egui_ctx));
-                app.services.video_memory = tablet::video_memory_service();
-                let restart_slot = device_loss_in_callback.clone();
-                app.services.restart_after_device_loss = Some(Box::new(move |restart| {
-                    *restart_slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(restart);
-                }));
             }
+            // VRAM/TDR protection runs in the normal build, not only behind the AI-MCP flag:
+            // the graphics memory budget and the device-lost restart are canvas safety, not agent consent.
+            app.services.video_memory = tablet::video_memory_service();
+            let restart_slot = device_loss_in_callback.clone();
+            app.services.restart_after_device_loss = Some(Box::new(move |restart| {
+                *restart_slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(restart);
+            }));
             if let Some((listener, token, _)) = control {
                 app.agent_link.launch_flags = true;
                 app.agent_link.port = listener.local_addr().ok().map(|a| a.port());

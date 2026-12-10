@@ -16,7 +16,7 @@ use photocraft_algo::fill::{self, FillOptions, Scaling, Target};
 use photocraft_algo::paint::FillMode;
 use photocraft_algo::selection::{Region, rgba8_image};
 use photocraft_color::BlendMode;
-use photocraft_doc::{Color, Document, Fill, Layer, LayerContent, LayerId};
+use photocraft_doc::{Color, Document, Fill, Layer, LayerContent, LayerId, ScreentoneSpec};
 use photocraft_geom::{Rect, TileCoord};
 use photocraft_raster::{Surface, Tile};
 use serde_json::{Value, json};
@@ -239,7 +239,7 @@ enum ContentKey {
     Group(Option<photocraft_doc::Artboard>),
     Adjustment(photocraft_doc::Adjustment),
     Fill(photocraft_doc::Fill),
-    Screentone,
+    Screentone(u64, [u32; 2]),
     Kakeami(u32, [u32; 4], [u32; 2], bool, Option<Rect>),
 }
 
@@ -290,6 +290,34 @@ pub(crate) struct ReferenceCache {
     pub(crate) img: Arc<Vec<[u8; 4]>>,
 }
 
+/// Hash of everything in a screentone spec that can change the tone's pixels.
+///
+/// WHY: a live screentone layer's `surface` is only a cache of `spec`, and that cache is empty
+/// for a GPU tone (the compositor evaluates the tone procedurally), so a key built from the
+/// surface alone cannot tell two different tones apart and the fill would keep reusing a stale
+/// composite. `ScreentoneSpec` has no `Hash`, so the spec is serialized and the bytes are folded
+/// into a u64: the serialization is deterministic and covers every field, so no tone parameter
+/// can be forgotten. Serialization failure (e.g. a hostile non-finite field) still needs a key,
+/// so it hashes to `u64::MAX`, which cannot collide with any valid spec: an invalid spec then
+/// keys differently from every valid one, and the fill simply recomposites.
+fn screentone_spec_hash(spec: &ScreentoneSpec) -> u64 {
+    let bytes = match serde_json::to_vec(spec) {
+        Ok(b) => b,
+        Err(_) => Vec::new(),
+    };
+    let mut hash: u64 = 0xcbf29ce484222325; // FNV-1a 64 offset basis
+    for byte in &bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    if bytes.is_empty() {
+        u64::MAX
+    } else {
+        hash ^= (bytes.len() as u64).wrapping_add(0x9e3779b97f4a7c15);
+        hash
+    }
+}
+
 /// The key of `doc` (with the layers left out of the reference already hidden), or `None` when a
 /// shown layer is video, whose look the key can't see cheaply: those documents are composited
 /// every time.
@@ -324,7 +352,9 @@ fn reference_key(doc: &Document, area: Rect) -> Option<ReferenceKey> {
             LayerContent::Group(g) => (ContentKey::Group(g.artboard.clone()), None),
             LayerContent::Adjustment(a) => (ContentKey::Adjustment(a.clone()), None),
             LayerContent::Fill(f) => (ContentKey::Fill(f.clone()), None),
-            LayerContent::Screentone(st) => (ContentKey::Screentone, Some(Tiles::of(&st.surface))),
+            LayerContent::Screentone(st) => {
+                (ContentKey::Screentone(screentone_spec_hash(&st.spec), [st.origin.0.to_bits(), st.origin.1.to_bits()]), Some(Tiles::of(&st.surface)))
+            }
             LayerContent::Kakeami(k) => (
                 ContentKey::Kakeami(
                     k.config.config_hash(),
@@ -625,6 +655,38 @@ pub(crate) fn region(s: &Session, p: &Value) -> Result<Option<Region>> {
 /// strand between two strokes' fills kept the old colour showing through). Mostly opaque pixels
 /// within a few levels of the colour; on a fill layer's mask, its revealed part when the fill
 /// reveals (a light colour).
+/// Straight RGBA8 appearance of `l` over `area`, for the fill's paint comparisons. Raster-like
+/// layers read through their surface; a Kakeami layer has no colour surface (`surface()` is None
+/// by design), so its appearance is the GRAY8 alpha cache tinted by the ink colour - the same
+/// coverage the compositor shows. `None` when the layer has no readable pixels (no surface, or
+/// a Kakeami without a rendered cache).
+fn layer_rgba8_image(l: &Layer, area: Rect) -> Option<Vec<[u8; 4]>> {
+    if let Some(surf) = l.surface() {
+        return Some(rgba8_image(surf, area));
+    }
+    let LayerContent::Kakeami(k) = &l.content else { return None };
+    // No cache yet: there is no cheap appearance (rendering one here would need the compositor,
+    // which the fill calls separately) - report "nothing readable" rather than a canvas of
+    // transparent black, so callers keep their no-op behaviour.
+    let cache = k.cache.as_ref()?;
+    // One pass over the cache as a whole image (row-band reads under the hood), never a
+    // per-pixel `pixel_at`/`sample_channel` query: on a 200 MP sheet that is hundreds of
+    // millions of lock+map lookups. The GRAY8 read gives coverage in channel 0; tint by the ink
+    // colour exactly as the compositor does (`alpha = color.a * coverage`).
+    let alpha = rgba8_image(cache, area);
+    let [cr, cg, cb, ca] = k.color;
+    let tint = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+    Some(
+        alpha
+            .iter()
+            .map(|px| {
+                let a = f32::from(px[0]) / 255.0 * ca.clamp(0.0, 1.0);
+                if a > 0.0 { [tint(cr), tint(cg), tint(cb), tint(a)] } else { [0, 0, 0, 0] }
+            })
+            .collect(),
+    )
+}
+
 fn same_paint(s: &Session, p: &Value, c: [f32; 4]) -> Option<Vec<bool>> {
     use crate::channel_cmds::Target as Edits;
     let d = s.active()?;
@@ -632,10 +694,8 @@ fn same_paint(s: &Session, p: &Value, c: [f32; 4]) -> Option<Vec<bool>> {
     let near = |a: u8, b: f32| (f32::from(a) - b * 255.0).abs() <= SAME_LEVELS;
     match crate::channel_cmds::target_of(p) {
         Edits::Pixels => {
-            let surf = l.surface()?;
-            Some(
-                rgba8_image(surf, d.doc.bounds()).iter().map(|px| px[3] >= SAME_ALPHA && near(px[0], c[0]) && near(px[1], c[1]) && near(px[2], c[2])).collect(),
-            )
+            let img = layer_rgba8_image(l, d.doc.bounds())?;
+            Some(img.iter().map(|px| px[3] >= SAME_ALPHA && near(px[0], c[0]) && near(px[1], c[1]) && near(px[2], c[2])).collect())
         }
         Edits::Mask if c[0].max(c[1]).max(c[2]) >= 0.5 => {
             let m = l.pixel_mask(crate::commands::is_second_mask_target(p)).filter(|m| m.enabled)?;
@@ -664,8 +724,8 @@ fn layer_block(s: &Session, p: &Value, r: Reference) -> Result<Option<Vec<u8>>> 
     let Some(l) = d.active_layer.and_then(|id| d.doc.layer(id)) else { return Ok(None) };
     match crate::channel_cmds::target_of(p) {
         Edits::Pixels => {
-            let Some(surf) = l.surface() else { return Ok(None) };
-            Ok(Some(rgba8_image(surf, d.doc.bounds()).iter().map(|px| px[3]).collect()))
+            let Some(img) = layer_rgba8_image(l, d.doc.bounds()) else { return Ok(None) };
+            Ok(Some(img.iter().map(|px| px[3]).collect()))
         }
         Edits::Mask if matches!(l.content, LayerContent::Fill(_)) => {
             let Some(m) = l.pixel_mask(crate::commands::is_second_mask_target(p)).filter(|m| m.enabled) else { return Ok(None) };
@@ -805,6 +865,10 @@ fn run_fill(s: &mut Session, p: &Value) -> Result<Value> {
     // A colour picked as CMYK fills a CMYK document with the picked inks (#4196).
     let inks = s.tools.picked_cmyk([c[0], c[1], c[2]]).filter(|_| c[3] >= 1.0 && paint == FillMode::Blend(BlendMode::Normal));
     s.edit("Fill Tool", |doc, active| {
+        // The selection clips the paint as-is: its fractional coverage is the feather/AA the user
+        // asked for, and its storage (default pixel, bit depth) is the document's own. (An
+        // enclosing brush already read the selection's edge as a line when computing the region;
+        // re-binarizing the clip would destroy that feather and any non-GRAY8 selection.)
         let sel = doc.selection.clone();
         let (surf, lock) = crate::channel_cmds::target_surface(doc, *active, p)?;
         photocraft_algo::paint::bucket_fill_region_inks(surf, &region, opacity, sel.as_ref(), lock, |_, _| c, inks, paint);

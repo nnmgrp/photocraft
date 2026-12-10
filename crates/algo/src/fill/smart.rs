@@ -17,6 +17,7 @@
 //! The fill then gets the click's finishing steps (the pockets and slivers beside it, grey
 //! valleys, Area Scaling, the ink inside it covered).
 
+use super::stroke_bounds;
 use super::{
     BLOCK_ALPHA, DOT_SIDE, FillOptions, INNER_INK, MAX_GAP, MAX_SCALE, MAX_THIN, POCKET, Target, VALLEY_REACH, VALLEY_SIDE, areas, blocked_strength,
     components, cover_inner_ink, cover_seams, darkness, difference, dims, dot_reach, fill_pockets, finite, follow_valleys, margin, mark_box, neighbours,
@@ -105,33 +106,57 @@ pub fn smart_region_beside(
     // The rules measure against the brush as it mostly was (`[` / `]` may change it mid-stroke).
     let radii: Vec<f32> = points.iter().map(|p| finite(p.2, super::MAX_RADIUS).max(0.5)).collect();
     let radius = if radii.is_empty() { 0.5 } else { radii.iter().sum::<f32>() / radii.len() as f32 };
-    let mut painted = stroke_mask_sized(points, area);
-    if painted.len() != w * h {
+    // Bound the working mask by the stroke's own box FIRST (no canvas-sized plane is allocated):
+    // on a 200 MP sheet the old full-area `bool` plane alone cost ~200 MB, and a second one with
+    // `loops`. The mask is built over that box plus the margin the rest of the algorithm adds
+    // (`pad`, below); every later step that used full-area coordinates either crops to `pad`
+    // around the same box or, for `enclosed`, worked inside the mark box already.
+    let Some(stroke_box) = stroke_bounds(points, area) else { return None };
+    let (sx0, sy0) = ((stroke_box.x0 - area.x0) as usize, (stroke_box.y0 - area.y0) as usize);
+    let (sx1, sy1) = ((stroke_box.x1 - area.x0) as usize, (stroke_box.y1 - area.y0) as usize);
+    let (sw, sh) = (sx1 - sx0, sy1 - sy0);
+    let mut painted = stroke_mask_sized(points, stroke_box);
+    if painted.len() != sw * sh {
         return None;
     }
+    let (mut x0, mut y0, mut x1, mut y1) = (sx0, sy0, sx1.saturating_sub(1), sy1.saturating_sub(1));
     let mut inside = false;
     if loops {
-        // Closed from its end back to its start when it ends near there.
+        // Closed from its end back to its start when it ends near there. The closing dab stays
+        // inside the stroke box (its endpoints are stroke points), so build it over the same box.
         if let (Some(a), Some(b)) = (points.first(), points.last())
             && (a.0 - b.0).hypot(a.1 - b.1) <= (LOOP_CLOSE * radius).max(LOOP_CLOSE_MIN)
         {
-            for (m, c) in painted.iter_mut().zip(stroke_mask_sized(&[*b, *a], area)) {
+            for (m, c) in painted.iter_mut().zip(stroke_mask_sized(&[*b, *a], stroke_box)) {
                 *m |= c;
             }
         }
-        inside = enclosed(&mut painted, w, h);
+        inside = enclosed(&mut painted, sw, sh);
+        // `enclosed` only ever sets pixels inside the mark box, so the box used below is still
+        // the stroke's own - recompute it over the (possibly filled-in) mask.
+        if let Some((bx0, by0, bx1, by1)) = mark_box(&painted, sw) {
+            x0 = sx0 + bx0;
+            y0 = sy0 + by0;
+            x1 = sx0 + bx1;
+            y1 = sy0 + by1;
+        }
     }
     let painted = painted.as_slice();
     let margin = margin(o.tolerance);
     // As Enclose and Fill: line art on its own white paper has no transparent areas, and then the
-    // white is the paper.
-    let target = if target == Target::Transparent && !img.iter().zip(painted).any(|(p, i)| *i && difference(*p, [0; 4]) <= margin) {
+    // white is the paper. The check only ever looks at *painted* pixels, which all lie in the
+    // stroke box, so scanning the box answers it identically.
+    let target = if target == Target::Transparent
+        && !(sy0..sy1).any(|y| {
+            img.get(y * w + sx0..y * w + sx1)
+                .zip(painted.get((y - sy0) * sw..(y - sy0 + 1) * sw))
+                .is_some_and(|(row_img, row_p)| row_img.iter().zip(row_p).any(|(p, i)| *i && difference(*p, [0; 4]) <= margin))
+        }) {
         Target::WhiteAndTransparent
     } else {
         target
     };
     let block = block.filter(|b| b.len() == img.len());
-    let (x0, y0, x1, y1) = mark_box(painted, w)?;
     let gap = finite(o.close_gap, MAX_GAP);
     let tries = if auto_gap { auto_gaps(gap, radius) } else { Vec::new() };
     // The box has room for the widest gap tried.
@@ -151,7 +176,12 @@ pub fn smart_region_beside(
     let (cw, ch) = (cx1 - cx0, cy1 - cy0);
     let rows = |v: &[bool]| -> Vec<bool> { (cy0..cy1).flat_map(|y| v.get(y * w + cx0..y * w + cx1).unwrap_or(&[]).iter().copied()).collect() };
     let img: Vec<[u8; 4]> = (cy0..cy1).flat_map(|y| img.get(y * w + cx0..y * w + cx1).unwrap_or(&[]).iter().copied()).collect();
-    let painted = rows(painted);
+    // The painted mask lives over the stroke box (`sw` x `sh` at `(sx0, sy0)`), not the canvas:
+    // crop it into the working box by offset instead of reading canvas rows. Explicit bounds -
+    // a wrapping offset would read the previous row's right edge for pixels left of the box.
+    let painted: Vec<bool> = (cy0..cy1)
+        .flat_map(|y| (cx0..cx1).map(move |x| if y >= sy0 && y < sy1 && x >= sx0 && x < sx1 { painted[(y - sy0) * sw + (x - sx0)] } else { false }))
+        .collect();
     let centre = centre_line(points, area, (cx0, cy0, cw, ch));
     let block: Option<Vec<u8>> = block.map(|b| (cy0..cy1).flat_map(|y| b.get(y * w + cx0..y * w + cx1).unwrap_or(&[]).iter().copied()).collect());
     let same: Option<Vec<bool>> = same.filter(|v| v.len() == w * h).map(rows);
@@ -165,27 +195,31 @@ pub fn smart_region_beside(
     let cut = cut_edge(&fill, &free, cw, ch);
     if !tries.is_empty() && cut as f32 > AUTO_GAP_CUT_MIN * radius {
         let inside = |f: &[bool]| f.iter().zip(&painted).filter(|(f, p)| **f && **p).count();
-        // The wider gaps side by side (each a whole Smart Fill): the narrowest that fits is kept.
-        let wider = crate::par::map(tries.len(), true, |k| {
-            let g = tries.get(k).copied().unwrap_or(gap);
-            let (f, fr) = run(&FillOptions { close_gap: g, ..*o })?;
+        // One whole Smart Fill alive at a time, losers dropped immediately: the tries run
+        // narrowest-first and the first that fits is kept (the same result as the old parallel
+        // map, which kept up to seven fills - and seven sets of dense planes - alive at once;
+        // on a 200 MP sheet that peak was multiple whole-canvas buffers per try).
+        for &g in &tries {
+            let Some((f, fr)) = run(&FillOptions { close_gap: g, ..*o }) else { continue };
             let into = inside(&f);
             let out = f.iter().filter(|v| **v).count().saturating_sub(into);
             // Closed off to its lines (the cut mostly gone) and still what the stroke covered,
             // not an area the wider gap shut off well past it.
-            ((cut_edge(&f, &fr, cw, ch) as f32) <= AUTO_GAP_KEEP * cut as f32 && (out as f32) <= AUTO_GAP_OUTSIDE * into as f32).then_some((f, fr))
-        });
-        if let Some((f, fr)) = wider.into_iter().flatten().next() {
-            (fill, free) = (f, fr);
+            if (cut_edge(&f, &fr, cw, ch) as f32) <= AUTO_GAP_KEEP * cut as f32 && (out as f32) <= AUTO_GAP_OUTSIDE * into as f32 {
+                fill = f;
+                free = fr;
+                break;
+            }
         }
     }
     to_region(&fill, cw, ch, carea, o.anti_alias, Some(&free))
 }
 
 /// The Close Gap widths Auto Close Gap tries after `gap`, widest last (`AUTO_GAP_STEPS` px wider;
-/// each try is a whole Smart Fill, run side by side), no wider than the brush (a gap the brush
-/// spans is one the stroke shows it means to close). User report: auto caught too few gaps, so
-/// Close Gap had to be raised by hand; it went only 6 px wider and no wider than the radius.
+/// each try is a whole Smart Fill, run one at a time so the peak stays at one fill), no wider
+/// than the brush (a gap the brush spans is one the stroke shows it means to close). User report:
+/// auto caught too few gaps, so Close Gap had to be raised by hand; it went only 6 px wider and
+/// no wider than the radius.
 fn auto_gaps(gap: f32, radius: f32) -> Vec<f32> {
     let top = (gap + AUTO_GAP_MAX).min((2.0 * radius).max(gap)).min(MAX_GAP);
     AUTO_GAP_STEPS.iter().map(|d| (gap.max(0.0) + d).floor()).filter(|g| *g <= top).collect()

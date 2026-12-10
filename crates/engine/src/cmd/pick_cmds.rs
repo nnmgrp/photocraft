@@ -97,8 +97,16 @@ fn coverage(l: &photocraft_doc::Layer, x: i32, y: i32, type_bounds: bool) -> f32
     let alpha = match &l.content {
         // Fill layers cover the canvas (their mask limits them).
         LayerContent::Fill(_) => 1.0,
-        // Sheet and shading tones cover their area; their masks limit them.
-        LayerContent::Screentone(_) | LayerContent::Kakeami(_) => 1.0,
+        // Sheet tones cover their area; their masks limit them.
+        LayerContent::Screentone(_) => 1.0,
+        // Kakeami is a pattern of ink, not a sheet: hit it only where the tone itself has ink.
+        // `pixel_at` reads the GRAY8 alpha cache when one exists; with no cache (not yet rendered,
+        // or skipped on a huge frame) it is unknowable cheaply, so stay conservative and hit the
+        // layer anywhere inside its frame - Auto-Select must never lose a layer it cannot probe.
+        LayerContent::Kakeami(k) => match l.pixel_at(x, y) {
+            Some(px) => px[3],
+            None => k.fill_frame.as_ref().is_none_or(|f| f.contains(x, y)) as u8 as f32,
+        },
         // The text's pixel bounds (in document space, so they follow the layer's transform).
         LayerContent::Text(t) if type_bounds && t.cache.as_ref().is_some_and(|c| c.content_bounds().contains(x, y)) => 1.0,
         _ => match l.surface() {

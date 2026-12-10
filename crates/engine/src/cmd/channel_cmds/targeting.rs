@@ -81,6 +81,12 @@ pub(crate) fn target_surface<'a>(doc: &'a mut Document, layer: Option<LayerId>, 
 }
 
 /// Read the explicitly targeted layer pixels, layer mask, saved channel or Quick Mask.
+///
+/// A Kakeami layer has no colour surface to return: its stored pixels are a single-channel GRAY8
+/// alpha cache, and handing that plane to callers that read it as colour would invert their
+/// picture (grey-as-RGBA). Per-point appearance reads go through [`Layer::pixel_at`] instead,
+/// which tints the cache by the ink colour; the eyedropper's composite path already renders the
+/// tone through the compositor.
 pub fn read_target_surface<'a>(doc: &'a Document, layer: Option<LayerId>, p: &Value) -> Result<&'a Surface> {
     match target_of(p) {
         Target::Alpha(i) => {

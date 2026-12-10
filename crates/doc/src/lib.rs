@@ -905,6 +905,38 @@ impl Layer {
             _ => None,
         }
     }
+    /// The straight-alpha RGBA *ink coverage* this layer contributes at one document point, without
+    /// allocating a canvas-sized buffer. Returns `None` for layers with no readable pixels at all.
+    ///
+    /// WHY a point query exists alongside [`surface`](Self::surface): a procedural Kakeami layer has
+    /// no colour surface, only a lazy single-channel GRAY8 alpha cache (`0` = transparent,
+    /// `255` = ink) plus its ink `color`. Returning that GRAY8 cache from `surface()` would mistake
+    /// an alpha plane for an RGBA picture, so it stays `None` there; hit-tests, the eyedropper's
+    /// per-layer reads and the fill's `same_paint`/`layer_block` need the tone's *appearance* though
+    /// (ink colour where the tone has ink, transparent where it has none). This helper answers that
+    /// for one pixel, cheaply, from the cache + colour: the GRAY8 sample is the ink coverage scaled
+    /// by the ink colour's own alpha (exactly as the compositor tints cached Kakeami).
+    ///
+    /// When the GRAY8 cache is absent (not yet rendered, skipped on huge frames) there is no cheap
+    /// per-pixel answer, so this returns `None` and callers fall back to their conservative behaviour
+    /// (Auto-Select still hits the layer; a full-canvas render through the compositor still shows
+    /// the tone). Raster-like layers (Raster/Text/Shape/Smart/Screentone) answer from `surface()`.
+    pub fn pixel_at(&self, x: i32, y: i32) -> Option<[f32; 4]> {
+        match &self.content {
+            LayerContent::Kakeami(k) => {
+                let cache = k.cache.as_ref()?;
+                let coverage = cache.sample_channel(x, y, 0).clamp(0.0, 1.0);
+                let a = k.color[3].clamp(0.0, 1.0) * coverage;
+                Some([k.color[0], k.color[1], k.color[2], a])
+            }
+            _ => {
+                let s = self.surface()?;
+                let mut px = [[0.0f32; 4]; 1];
+                s.read_rgba_into(Rect::from_xywh(x, y, 1, 1), &mut px);
+                px.first().copied()
+            }
+        }
+    }
     /// Whether the layer is a live screentone (its pixels are rendered from `spec`).
     pub fn is_screentone(&self) -> bool {
         matches!(self.content, LayerContent::Screentone(_))
@@ -1242,6 +1274,14 @@ impl Document {
         for (_, _, layer) in self.walk() {
             if let Some(surface) = layer.surface() {
                 visit(surface);
+            }
+            // A Kakeami layer's only stored pixels are its GRAY8 alpha cache (`surface()` is None
+            // for it by design): include the cache so history snapshots and the scratch spill cover
+            // exactly the tiles the document holds, like every other layer cache.
+            if let LayerContent::Kakeami(k) = &layer.content
+                && let Some(cache) = &k.cache
+            {
+                visit(cache);
             }
             if let Some(mask) = &layer.mask {
                 visit(&mask.surface);

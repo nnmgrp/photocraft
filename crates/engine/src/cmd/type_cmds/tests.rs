@@ -29,6 +29,21 @@ fn named_face_metadata_replaces_old_postscript_identity() {
     assert_eq!(style.postscript_name.as_deref(), Some("ExplicitFace"));
 }
 
+/// A weight change with no `font`/`fontStyle` key still names the installed face (the old
+/// PostScript identity is re-resolved, not dropped), and a TypeR preset that copied its family
+/// into the PostScript field gets the real face name instead of the family.
+#[test]
+fn a_weight_or_family_named_face_resolves_without_a_font_key() {
+    let mut style = CharStyle { font_family: "Inter".into(), postscript_name: Some("Inter-Regular".into()), ..Default::default() };
+    apply_char_props(&mut style, &json!({"weight": 600}));
+    assert_eq!(style.postscript_name.as_deref(), Some("Inter-SemiBold"), "weight alone re-resolves the installed face");
+    let mut preset = CharStyle { font_family: "Inter".into(), ..Default::default() };
+    apply_char_props(&mut preset, &json!({"font": "Inter", "postscriptName": "Inter"}));
+    assert_eq!(preset.postscript_name.as_deref(), Some("Inter-Regular"), "a family name is not a PostScript name");
+    apply_char_props(&mut preset, &json!({"postscriptName": ""}));
+    assert_eq!(preset.postscript_name.as_deref(), Some("Inter-Regular"), "an empty name resolves the installed face");
+}
+
 /// #3556: a font named by family stores the installed face's PostScript name, so PSD export
 /// names a real font instead of inventing "<Family>-Regular" that Photoshop calls missing.
 #[test]

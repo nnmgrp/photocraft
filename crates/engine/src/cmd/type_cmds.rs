@@ -255,7 +255,8 @@ pub fn apply_char_props(s: &mut CharStyle, p: &Value) -> bool {
 fn apply_font_props(s: &mut CharStyle, p: &Value) -> bool {
     let mut any = false;
     let mut hit = |b: bool| any |= b;
-    let font_key = ["font", "family", "fontStyle", "weight", "italic"].iter().any(|k| p.get(k).is_some());
+    let mut face_changed = false;
+    let font_key = ["font", "family", "fontStyle", "weight", "italic", "postscriptName"].iter().any(|k| p.get(k).is_some());
     if let Some(v) = p.get("font").or_else(|| p.get("family")).and_then(Value::as_str) {
         s.font_family = v.to_string();
         s.postscript_name = None;
@@ -296,6 +297,7 @@ fn apply_font_props(s: &mut CharStyle, p: &Value) -> bool {
         if s.weight != weight {
             s.postscript_name = None;
             s.font_style.clear();
+            face_changed = true;
         }
         s.variations.retain(|f| f.axis != "wght");
         s.weight = weight;
@@ -305,17 +307,26 @@ fn apply_font_props(s: &mut CharStyle, p: &Value) -> bool {
         if s.italic != v {
             s.postscript_name = None;
             s.font_style.clear();
+            face_changed = true;
         }
         s.italic = v;
         hit(true);
     }
     if let Some(v) = p.get("postscriptName").and_then(Value::as_str) {
-        s.postscript_name = Some(v.to_string());
+        let name = v.trim();
+        // An empty field, or the family name a preset copied into it, is no PostScript identity:
+        // the installed face below names the run instead.
+        if name.is_empty() || name == s.font_family {
+            s.postscript_name = None;
+        } else {
+            s.postscript_name = Some(name.to_string());
+        }
         hit(true);
     }
-    // A font named by family (or a style that matched no face) has no PostScript name yet: fill in
-    // the installed face's real name, so the PSD does not invent "<Family>-Regular" (#3556).
-    if font_key && s.postscript_name.is_none() {
+    // A font named by family (or a style change that named no face) has no PostScript name yet:
+    // fill in the installed face's real name, so the PSD does not invent "<Family>-Regular"
+    // (#3556) or keep a family name Photoshop reports as a missing font.
+    if (font_key || face_changed) && s.postscript_name.is_none() {
         s.postscript_name = installed_postscript(&s.font_family, s.weight, s.italic);
     }
     any

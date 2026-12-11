@@ -116,7 +116,12 @@ fn preset_from_tool(tool: &tpl::ToolPreset, folder: Option<&str>) -> Option<(Tex
     let caps = tpl_text_any(character, &["fontCaps"]).unwrap_or_default();
     let kerning = tpl_text_any(character, &["AtKr", "autoKern"]).unwrap_or_default();
     let font_family = font_family.or_else(|| font_postscript.clone()).unwrap_or_default();
-    let font_postscript = font_postscript.unwrap_or_else(|| font_family.clone());
+    // A TPL without a PostScript name leaves it empty: the family is not a PostScript name, and
+    // the type command resolves the installed face from the family, weight and italic.
+    let font_postscript = match font_postscript {
+        Some(name) => name,
+        None => String::new(),
+    };
     let lower_style = font_style.to_ascii_lowercase();
     let bold = tpl_bool_any(character, &["syntheticBold"]).unwrap_or(false) || lower_style.contains("bold");
     let italic = tpl_bool_any(character, &["syntheticItalic"]).unwrap_or(false) || lower_style.contains("italic") || lower_style.contains("oblique");
@@ -315,6 +320,9 @@ mod tests {
         let report = import_tool_presets_tpl(&mut state, &tpl_file(section), "Float").unwrap();
         assert_eq!(report, TplImportReport { imported: 1, skipped: 1, vertical_imported: 0 });
         assert_eq!(state.presets.last().unwrap().text_color, [128, 0, 255, 255]);
+        let float = state.presets.last().unwrap();
+        assert_eq!(float.font_family, "Float Colour");
+        assert!(float.font_postscript.is_empty(), "a missing PostScript name stays empty, not the family");
 
         let mut brush_section = Vec::new();
         brush_section.extend_from_slice(&1u32.to_be_bytes());

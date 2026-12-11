@@ -435,8 +435,9 @@ impl Ex<'_> {
             blocks.push(TaggedBlock::sheet_color(blocks::label_index(l.label)));
         }
         blocks.push(TaggedBlock::fill_opacity(q255(l.fill_opacity)));
-        // Effects: the original lfx2 while the effects are unchanged (or
-        // could not be decoded at all); otherwise regenerated.
+        // Effects: the preserved block while the effects are unchanged, otherwise regenerated.
+        // A file that keeps its effects only in `lmfx` must not gain a second, generated `lfx2`:
+        // Photoshop applies both blocks, drawing every stroke twice.
         let fx = &l.effects;
         for effect in &fx.items {
             use photocraft_doc::effects::Effect;
@@ -463,6 +464,9 @@ impl Ex<'_> {
         }
         let lfx2 = match effects_unchanged(l) {
             Some(true) | None if fx.psd_raw.is_some() => fx.psd_raw.as_ref().map(|r| r.to_vec()),
+            // The effects live only in a preserved raw `lmfx` (the file had no
+            // `lfx2`/`lfxs`): that block is written unchanged, so no second one.
+            Some(true) => None,
             _ => (!fx.items.is_empty()).then(|| crate::effects_map::write_lfx2(fx.enabled, &fx.items)),
         };
         if let Some(d) = lfx2 {
@@ -507,8 +511,9 @@ impl Ex<'_> {
     /// the layer's current parameters; otherwise it is regenerated.
     fn content_blocks(&mut self, l: &Layer) -> Vec<TaggedBlock> {
         let mut raw: Vec<([u8; 4], Vec<u8>)> = l.psd_blocks.iter().filter(|(k, _)| !REGENERATED.contains(&k)).map(|(k, d)| (*k, d.to_vec())).collect();
-        // A stale multi-effects block would override the regenerated lfx2.
-        if effects_unchanged(l) == Some(false) {
+        // A stale multi-effects block would override, or duplicate, the effects written from the
+        // model. Keep it only while it is preserved verbatim (then no generated lfx2 is written).
+        if effects_unchanged(l) != Some(true) {
             raw.retain(|(k, _)| k != b"lmfx");
         }
         // Regenerate the private preview from its typed, source-bound value. Never retain a

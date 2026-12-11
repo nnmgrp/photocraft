@@ -929,3 +929,41 @@ fn a_solid_fill_is_stored_as_its_rendering_pixel_by_pixel() {
         }
     }
 }
+
+/// A file that keeps a layer's effects only in `lmfx` (no `lfx2`/`lfxs`) round-trips without a
+/// generated `lfx2` beside the preserved block: Photoshop reads both blocks and would apply the
+/// stroke twice.
+#[test]
+fn a_preserved_lmfx_is_not_duplicated_by_a_generated_lfx2() {
+    use photocraft_color::{BlendMode, Color};
+    use photocraft_doc::effects::{Effect, FxCommon, FxPaint, StrokeFx, StrokePosition};
+    let mut doc = document(16, 16);
+    let mut l = Layer::raster("blob", doc.pixel_format());
+    l.surface_mut().unwrap().fill_rect(photocraft_geom::Rect::new(0, 0, 8, 8), &[1.0, 0.0, 0.0, 1.0]);
+    l.effects.items = vec![Effect::Stroke(StrokeFx {
+        common: FxCommon::new(BlendMode::Normal, 1.0),
+        size: 2.0,
+        position: StrokePosition::Outside,
+        paint: FxPaint::Color(Color::rgb(1.0, 0.0, 0.0)),
+        overprint: false,
+    })];
+    doc.layers.push(l);
+    // The generated effects block, renamed to the key a Photoshop file keeps them under.
+    let mut bytes = document_to_psd(&doc).unwrap().to_bytes().unwrap();
+    let mut renamed = 0usize;
+    for i in 0..bytes.len().saturating_sub(3) {
+        if &bytes[i..i + 4] == b"lfx2" {
+            bytes[i..i + 4].copy_from_slice(b"lmfx");
+            renamed += 1;
+        }
+    }
+    assert_eq!(renamed, 1, "the exported layer has one effects block");
+    let back = crate::import("lmfx.psd", &bytes).unwrap().document;
+    assert_eq!(back.layers[0].effects.items.len(), 1, "the stroke imports from lmfx");
+    let out = document_to_psd(&back).unwrap();
+    let written = PsdFile::from_bytes(&out.to_bytes().unwrap()).unwrap();
+    let record = written.layers().iter().find(|r| r.name() == "blob").expect("the layer");
+    assert!(record.block(b"lmfx").is_some(), "the preserved lmfx is written");
+    assert!(record.block(b"lfx2").is_none(), "no generated lfx2 beside the preserved lmfx");
+    assert!(record.block(b"lfxs").is_none(), "nor a group effects block");
+}

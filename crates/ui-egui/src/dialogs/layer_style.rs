@@ -71,6 +71,12 @@ const MULTI: &[&str] = &["stroke", "dropShadow", "innerShadow", "colorOverlay", 
 /// Field holding the user defaults (Make Default) that new instances start from.
 const USER_DEFAULTS: &str = "userDefaults";
 
+/// Field holding the last used parameters of each effect kind (Stroke, DropShadow, …), saved
+/// on OK and used to start the next new instance ahead of the user defaults. Unlike
+/// `USER_DEFAULTS`, this is a session/UI memory that OK updates automatically: it must never
+/// overwrite an explicit Make Default.
+const LAST_USED: &str = "lastUsed";
+
 fn multi(kind: &str) -> bool {
     MULTI.contains(&kind)
 }
@@ -469,11 +475,16 @@ fn next_id(f: &Map<String, Value>) -> String {
 
 /// Adds an instance of `kind`, right after the last one of its kind (the list,
 /// and so the rendered stack, keeps the layer's effect order), and selects it.
+///
+/// Start params priority (fix М4/N5): the kind's last used params (saved by OK) → the user
+/// default (Make Default) → the factory defaults. OK must not touch `USER_DEFAULTS`, so the
+/// last used memory lives in a separate field.
 fn add_instance(f: &mut Map<String, Value>, kind: &str) {
     let light = f.get("pendingGlobalLight").or_else(|| f.get("globalLight")).and_then(Value::as_f64).unwrap_or(120.0) as f32;
     let id = next_id(f);
     let user = f.get(USER_DEFAULTS).and_then(|d| d.get(kind));
-    let new = json!({"id": id, "kind": kind, "on": true, "params": fresh_params(kind, light, user)});
+    let last = f.get(LAST_USED).and_then(|d| d.get(kind));
+    let new = json!({"id": id, "kind": kind, "on": true, "params": fresh_params(kind, light, last.or(user))});
     if let Some(a) = f.get_mut("effects").and_then(Value::as_array_mut) {
         let pos = a.iter().rposition(|e| e.get("kind").and_then(Value::as_str) == Some(kind)).map_or(a.len(), |i| i + 1);
         a.insert(pos, new);
@@ -618,8 +629,22 @@ pub fn initial_fields(layer: &Layer, select: Option<&str>, light: f32) -> Map<St
 
 /// The dialog's fields, with the user defaults (`kind` → params) new instances start from.
 pub fn initial_fields_with(layer: &Layer, select: Option<&str>, light: f32, user_defaults: Map<String, Value>) -> Map<String, Value> {
+    initial_fields_with_lu(layer, select, light, user_defaults, Map::new())
+}
+
+/// The dialog's fields. `user_defaults` (Make Default) and `last_used` (the OK-remembered
+/// params) both seed new instances; `last_used` wins, but OK never overwrites `user_defaults`
+/// (М4/N5).
+pub fn initial_fields_with_lu(
+    layer: &Layer,
+    select: Option<&str>,
+    light: f32,
+    user_defaults: Map<String, Value>,
+    last_used: Map<String, Value>,
+) -> Map<String, Value> {
     let mut f = Map::new();
     f.insert(USER_DEFAULTS.into(), Value::Object(user_defaults));
+    f.insert(LAST_USED.into(), Value::Object(last_used));
     f.insert("layer".into(), json!(layer.id.0));
     f.insert("globalLight".into(), json!(light));
     f.insert("preview".into(), json!(true));
@@ -676,7 +701,11 @@ pub fn open(app: &mut PhotocraftApp, select: Option<&str>) -> Option<u64> {
     let light = st.doc.global_light.angle;
     let mode = st.doc.mode;
     let user = app.session.presets.layer_defaults.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-    let mut f = initial_fields_with(&layer, select, light, user);
+    // The per-kind last used params saved by an earlier OK (М4/N5): they start new instances
+    // ahead of the user defaults, but never overwrite them. Seeded before `initial_fields_with`,
+    // which creates an instance when `select` names a kind the layer doesn't have yet.
+    let last_used = app.session.prefs().dialogs.get(LAST_USED_PREF).cloned().and_then(|v| v.as_object().cloned()).unwrap_or_default();
+    let mut f = initial_fields_with_lu(&layer, select, light, user, last_used);
     // Channels and Blend If list the document's own colour channels.
     set_blending_fields(&mut f, &layer, mode);
     f.insert("__document".into(), json!(st.doc.id));
@@ -707,9 +736,22 @@ pub fn pattern_list(app: &PhotocraftApp) -> Value {
     Value::Array(out)
 }
 
-/// Apply the dialog: replace the layer's effects with the dialog's instances.
+/// The prefs `dialogs` key holding the per-kind last used params across sessions.
+const LAST_USED_PREF: &str = "layerStyle.lastUsed";
+
+/// Apply the dialog: replace the layer's effects with the dialog's instances. On success also
+/// stores the enabled instances' params as the per-kind "last used" memory (a separate branch
+/// of `prefs.dialogs` — never `presets.layer_defaults`), so the next dialog session starts new
+/// instances from them without clobbering an explicit Make Default (М4/N5).
 pub fn confirm(app: &mut PhotocraftApp, f: &Map<String, Value>) -> Result<Value, String> {
-    apply(f, |id, p| app.run(id, p))
+    let last_used = apply(f, |id, p| app.run(id, p))?;
+    app.session.prefs.edit(|prefs| {
+        let obj = prefs.dialogs.entry(LAST_USED_PREF.into()).or_insert_with(|| json!({}));
+        if obj.is_object() {
+            *obj = Value::Object(last_used);
+        }
+    });
+    Ok(Value::Null)
 }
 
 /// Every parameter group is edited as an object. Validate before preview or confirmation so
@@ -789,7 +831,10 @@ fn find_light_angle(f: &Map<String, Value>, initial_light_angle: Option<f64>) ->
 /// Runs the dialog's commands through `run`: blending options, then the whole
 /// effect list in one `layer.layerStyle.replace` (instances keep their order;
 /// their snapshots carry what the dialog doesn't model).
-fn apply(f: &Map<String, Value>, mut run: impl FnMut(&str, Value) -> Result<Value, String>) -> Result<Value, String> {
+///
+/// Returns the per-kind "last used" params of the enabled instances, so the caller can store
+/// them on OK (the dialog fields are borrowed immutably here).
+fn apply(f: &Map<String, Value>, mut run: impl FnMut(&str, Value) -> Result<Value, String>) -> Result<Map<String, Value>, String> {
     validate_params(f)?;
     let layer = f.get("layer").cloned().unwrap_or(Value::Null);
     let initial_light_angle = f.get("globalLight").and_then(Value::as_f64);
@@ -810,13 +855,25 @@ fn apply(f: &Map<String, Value>, mut run: impl FnMut(&str, Value) -> Result<Valu
         entries.push(effect_entry(e, kind, params, initial_light_angle));
     }
     run("layer.layerStyle.replace", json!({"layer": layer, "effects": entries}))?;
+    // OK also records the enabled instances' params as the "last used" memory for each kind,
+    // so the next new instance starts from them without touching the user defaults (М4/N5).
+    let mut last_used = Map::new();
+    for e in effects_of(f) {
+        if e.get("on").and_then(Value::as_bool) != Some(true) {
+            continue;
+        }
+        let Some(kind) = e.get("kind").and_then(Value::as_str) else { continue };
+        if let Some(params) = e.get("params") {
+            last_used.insert(kind.to_owned(), params.clone());
+        }
+    }
     // An effect lit by the global light follows the document's light angle, so the Angle slider
     // drives that shared angle rather than the per-effect angle the compositor ignores.
     let light_angle = find_light_angle(f, initial_light_angle);
     if let Some(angle) = f.get("pendingGlobalLight").and_then(Value::as_f64).or(light_angle) {
         run("layer.layerStyle.globalLight", json!({"angle": angle}))?;
     }
-    Ok(Value::Null)
+    Ok(last_used)
 }
 
 /// Hash of the fields that change the rendered style (not the selected page).
@@ -1780,12 +1837,22 @@ fn page(app: &mut PhotocraftApp, ui: &mut egui::Ui, f: &mut Map<String, Value>, 
                 && let Some(e) = entry_mut(f, selected)
             {
                 e["params"] = v["params"].clone();
+                // Reset restores the default and forgets the last used memory (М4/N5), so the
+                // next new instance starts from the default, not the value just reset away.
+                if let Some(last) = f.get_mut(LAST_USED).and_then(Value::as_object_mut) {
+                    last.remove(&sel_kind);
+                }
             }
             if crate::widgets::secondary_button(ui, tl!("Make Default"), 110.0).clicked()
                 && app.run("layer.layerStyle.makeDefault", json!({"kind": sel_kind, "params": disp})).is_ok()
                 && let Some(d) = f.get_mut(USER_DEFAULTS).and_then(Value::as_object_mut)
             {
                 d.insert(sel_kind.to_string(), disp.clone());
+                // An explicit Make Default also becomes the last used memory for this kind, so
+                // a later OK without edits keeps it (and OK never overwrites the user default).
+                if let Some(last) = f.get_mut(LAST_USED).and_then(Value::as_object_mut) {
+                    last.insert(sel_kind.clone(), disp.clone());
+                }
             }
         });
     });

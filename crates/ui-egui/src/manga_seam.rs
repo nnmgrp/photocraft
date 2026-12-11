@@ -74,6 +74,7 @@ mod native {
     use photocraft_manga_ui::layer_search::{self, SearchActivation, SearchDoc};
     use photocraft_manga_ui::manga_rooms::{self, MangaRoom, MangaRoomLayout, MangaRoomPanels};
     use photocraft_manga_ui::nakama_dock::{self, NakamaAction, NakamaActiveTool, NakamaDockConfig, NakamaDockMode, NakamaView};
+    use photocraft_manga_ui::quick_styles::MangaQuickStylesConfig;
     use photocraft_manga_ui::snow_clean;
     use photocraft_manga_ui::snow_fx_scrub::{self, FxDragTarget, FxHudState};
     use photocraft_manga_ui::snow_typesetter_ui::{FontSampleSpec, TypesetterAction, TypesetterHost};
@@ -82,7 +83,7 @@ mod native {
     use photocraft_raster::Surface;
     use photocraft_vector::balloon::LiveBalloonGeom;
     use photocraft_vector::sai_curve::SaiCurveType;
-    use serde_json::{Value, json};
+    use serde_json::{Map, Value, json};
 
     use crate::PhotocraftApp;
     use crate::canvas::{ToolEvent, ViewXform, canvas_display, display_image};
@@ -2945,6 +2946,44 @@ mod native {
                 app.manga.ui.nakama_dock.floating_rel_pos = [0.5, 0.85];
                 app.manga.ui.nakama_dock.locker_rel_pos = [0.04, 0.25];
             }
+            NakamaAction::QuickStyle { chip, add } => {
+                apply_quick_style(app, &chip, add);
+            }
+            NakamaAction::ClearQuickStyle => {
+                let mut fields = Map::new();
+                fields.insert("layer".into(), active_layer_id(app).map(|id| json!(id.0)).unwrap_or(Value::Null));
+                fields.insert("effects".into(), json!([]));
+                match app.run("layer.layerStyle.replace", Value::Object(fields)) {
+                    Ok(_) => app.ui.status = tl!("Layer style cleared").to_string(),
+                    Err(e) => app.ui.status = e,
+                }
+            }
+            NakamaAction::SaveQuickStyle(name) => {
+                save_quick_style(app, &name);
+            }
+            NakamaAction::RenameQuickStyle { from, to } => {
+                let mut styles = load_quick_styles(app);
+                let to = if to.is_empty() { from.clone() } else { to };
+                if styles.rename_user_chip(&from, to) {
+                    save_quick_styles(app, &styles);
+                }
+            }
+            NakamaAction::DeleteQuickStyle(name) => {
+                let mut styles = load_quick_styles(app);
+                if styles.remove_user_chip(&name) {
+                    save_quick_styles(app, &styles);
+                }
+            }
+            NakamaAction::SetQuickStrokeWidth(w) => {
+                let mut styles = load_quick_styles(app);
+                for chip in &mut styles.chips {
+                    if chip.builtin {
+                        *chip = chip.with_width(w);
+                    }
+                }
+                save_quick_styles(app, &styles);
+                app.ui.status = format!("{}: {w:.0} px", tl!("Stroke width"));
+            }
             NakamaAction::ConfigChanged => {}
         }
     }
@@ -2952,6 +2991,102 @@ mod native {
     fn apply_nakama_actions(app: &mut PhotocraftApp, actions: Vec<NakamaAction>) {
         for action in actions {
             apply_nakama_action(app, action);
+        }
+    }
+
+    /// The active layer id, or null when none. Layers with a document but no active layer are
+    /// reported to the status bar by the callers.
+    fn active_layer_id(app: &PhotocraftApp) -> Option<photocraft_doc::LayerId> {
+        app.session.active().and_then(|st| st.active_layer)
+    }
+
+    /// The global quick styles branch from the preferences (never workspace-scoped).
+    fn load_quick_styles(app: &PhotocraftApp) -> MangaQuickStylesConfig {
+        let raw = app.session.prefs().manga_quick_styles.clone();
+        serde_json::from_value::<MangaQuickStylesConfig>(raw).unwrap_or_default().sanitized()
+    }
+
+    fn save_quick_styles(app: &mut PhotocraftApp, styles: &MangaQuickStylesConfig) {
+        let value = serde_json::to_value(styles).unwrap_or_default();
+        app.session.edit_prefs(|prefs| prefs.manga_quick_styles = value);
+    }
+
+    /// Whether the active layer can take a layer style right now: a document and an active
+    /// layer exist and the layer isn't the locked Background (the engine refuses to give the
+    /// Background a style, converting it first; the quick chips should tell the user instead).
+    fn quick_style_allowed(app: &PhotocraftApp) -> bool {
+        let Some(st) = app.session.active() else { return false };
+        let Some(id) = st.active_layer else { return false };
+        let Some(layer) = st.doc.layer(id) else { return false };
+        !st.doc.is_background(id) && !layer.has_background_traits()
+    }
+
+    /// The popover's stroke width: the built-in chips' width, defaulting to 6 px.
+    fn quick_stroke_width(app: &PhotocraftApp) -> f32 {
+        let styles = load_quick_styles(app);
+        styles.chips.iter().find(|c| c.builtin).map(|c| c.width_px).unwrap_or(6.0)
+    }
+
+    fn apply_quick_style(app: &mut PhotocraftApp, chip_name: &str, add: bool) {
+        if !quick_style_allowed(app) {
+            app.ui.status = tl!("Select an unlocked layer to apply a style").to_string();
+            return;
+        }
+        let Some(chip) = load_quick_styles(app).chips.into_iter().find(|c| c.name == chip_name) else {
+            app.ui.status = tl!("The quick style is gone").to_string();
+            return;
+        };
+        let mut replace = chip.replace;
+        if add
+            && let Some(effects) = replace.get_mut("effects").and_then(Value::as_array_mut)
+            && let Some(first) = effects.first_mut()
+            && first.get("kind").and_then(Value::as_str) == Some("stroke")
+            && let Some(params) = first.get_mut("params").and_then(Value::as_object_mut)
+        {
+            // Alt: add the stroke to whatever the layer already has, without wiping it.
+            params.insert("add".into(), json!(true));
+        }
+        let Some(id) = active_layer_id(app) else {
+            app.ui.status = tl!("Select an unlocked layer to apply a style").to_string();
+            return;
+        };
+        // A background turned into a plain layer keeps its pixels; the engine does this for us.
+        let mut fields = Map::new();
+        fields.insert("layer".into(), json!(id.0));
+        fields.insert("effects".into(), replace.get("effects").cloned().unwrap_or_else(|| json!([])));
+        match app.run("layer.layerStyle.replace", Value::Object(fields)) {
+            Ok(_) => app.ui.status = tl!("Applied {style}").to_string().replace("{style}", chip_name),
+            Err(e) => app.ui.status = e,
+        }
+    }
+
+    /// Saves the active layer's current effect stack as a user chip (the `+` button).
+    /// Entries carry full `fx` snapshots so a saved stack round-trips exactly.
+    fn save_quick_style(app: &mut PhotocraftApp, name: &str) {
+        if !quick_style_allowed(app) {
+            app.ui.status = tl!("Select an unlocked layer to save a style").to_string();
+            return;
+        }
+        let Some(st) = app.session.active() else { return };
+        let Some(id) = st.active_layer else { return };
+        let Some(layer) = st.doc.layer(id) else { return };
+        let effects: Vec<Value> = layer
+            .effects
+            .items
+            .iter()
+            .filter_map(|e| {
+                let kind = photocraft_engine::layer_style::kind_of(e);
+                let fx = serde_json::to_value(e).ok()?;
+                Some(json!({"kind": kind, "fx": fx, "params": {}}))
+            })
+            .collect();
+        let replace = json!({"effects": effects});
+        let mut styles = load_quick_styles(app);
+        if styles.add_user_chip(name.to_owned(), replace) {
+            save_quick_styles(app, &styles);
+            app.ui.status = format!("{}: {name}", tl!("Quick style saved"));
+        } else {
+            app.ui.status = format!("{}: {name}", tl!("A quick style with this name already exists"));
         }
     }
 
@@ -3001,6 +3136,9 @@ mod native {
             },
             workspaces: nakama_workspace_chips(app),
             preset_active: nakama_preset_active(app),
+            quick_styles: load_quick_styles(app),
+            quick_style_allowed: quick_style_allowed(app),
+            quick_stroke_width: quick_stroke_width(app),
         };
         let previous_mode = dock.mode;
         let mut config = std::mem::take(&mut app.manga.ui.nakama_dock);
@@ -3031,6 +3169,9 @@ mod native {
         app.manga.ui.screentone_ui = tone;
         if let Some(capsule_out) = out.capsule {
             apply_capsule_output(app, ctx, capsule_out);
+        }
+        if let Some(status) = out.status {
+            app.ui.status = status;
         }
         apply_nakama_actions(app, out.actions);
         if out.config_changed || out.drag_stopped {

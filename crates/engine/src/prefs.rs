@@ -1489,6 +1489,11 @@ pub struct Preferences {
     pub layer_mask_overlay: LayerMaskOverlay,
     /// Runtime seam toggles (`seam.*` in config / `PHOTOCRAFT_SEAM_MANGA` env override).
     pub seam: SeamFlags,
+    /// Manga Nakama Dock › Quick Styles: the two built-in stroke chips and the user's saved
+    /// style stacks. JSON owned by the shell (`crates/manga-ui/src/quick_styles.rs`), kept in
+    /// its own branch so switching workspaces or manga rooms never forgets it. Null in older
+    /// files, which the shell seeds with the built-in strokes.
+    pub manga_quick_styles: Value,
 }
 
 impl Preferences {

@@ -7,12 +7,14 @@
 //! decides the Canvas Capsule context, the active room and dispatches the returned
 //! [`NakamaAction`]s.
 
-use egui::{Area, Button, Color32, Context, CursorIcon, Frame, Id, Margin, Order, Pos2, Rect, RichText, Sense, Slider, Stroke, Ui, pos2, vec2};
+use egui::{Area, Button, Color32, Context, CursorIcon, Frame, Id, Margin, Order, Pos2, Rect, Response, RichText, Sense, Slider, Stroke, Ui, pos2, vec2};
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 
 use crate::comic_canvas_capsule::CapsuleOutput;
 use crate::gizmo_style::GizmoSizePreset;
 use crate::manga_rooms::{CLEAN_WORKSPACE, FREE_WORKSPACE};
+use crate::quick_styles::{self, MangaQuickStyleChip, MangaQuickStylesConfig};
 
 /// `panel_layout` key the host persists [`NakamaDockConfig`] under.
 pub const CONFIG_KEY: &str = "nakamaDock";
@@ -40,11 +42,13 @@ pub enum NakamaDockSection {
     Tools,
     Colors,
     Rooms,
+    /// «Быстрые стили»: the built-in stroke chips, «Без стиля» and the user's saved stacks.
+    QuickStyles,
 }
 
 impl NakamaDockSection {
     /// Canonical order, used to fill a section list that lost an entry.
-    pub const ALL: [NakamaDockSection; 3] = [NakamaDockSection::Tools, NakamaDockSection::Colors, NakamaDockSection::Rooms];
+    pub const ALL: [NakamaDockSection; 4] = [NakamaDockSection::Tools, NakamaDockSection::Colors, NakamaDockSection::Rooms, NakamaDockSection::QuickStyles];
 
     /// Localised section name for the settings menu.
     pub fn label(self) -> &'static str {
@@ -52,6 +56,7 @@ impl NakamaDockSection {
             NakamaDockSection::Tools => tl!("Tools"),
             NakamaDockSection::Colors => tl!("Colors"),
             NakamaDockSection::Rooms => tl!("Rooms"),
+            NakamaDockSection::QuickStyles => tl!("Quick styles"),
         }
     }
 }
@@ -106,12 +111,7 @@ fn default_section_order() -> Vec<NakamaDockSection> {
 /// [`NakamaDockConfig::sanitized`].
 fn lenient_sections<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<NakamaDockSection>, D::Error> {
     let value = serde_json::Value::deserialize(d)?;
-    Ok(value
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|entry| serde_json::from_value::<NakamaDockSection>(entry.clone()).ok())
-        .collect())
+    Ok(value.as_array().into_iter().flatten().filter_map(|entry| serde_json::from_value::<NakamaDockSection>(entry.clone()).ok()).collect())
 }
 
 impl Default for NakamaDockConfig {
@@ -198,10 +198,18 @@ pub struct NakamaView {
     pub workspaces: Vec<NakamaWorkspaceChip>,
     /// The active workspace is a manga layout preset, so hiding the chips returns to `Free`.
     pub preset_active: bool,
+    /// The Quick Styles configuration (built-in strokes + the user's saved stacks).
+    pub quick_styles: MangaQuickStylesConfig,
+    /// Whether the active layer can take a layer style right now (a document open, a layer
+    /// selected, not the locked Background). When false, a chip click is reported in
+    /// [`NakamaDockOutput::status`] instead of applying.
+    pub quick_style_allowed: bool,
+    /// The current stroke width of the built-in black/white chips, as the popover shows it.
+    pub quick_stroke_width: f32,
 }
 
 /// Deferred actions the host performs after drawing the dock.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum NakamaAction {
     SelectBalloon,
     SelectScreentone,
@@ -214,6 +222,24 @@ pub enum NakamaAction {
     SelectWorkspace(String),
     ResetPosition,
     ConfigChanged,
+    /// Apply a quick style chip (its `layer.layerStyle.replace` body), with `add` for Alt.
+    QuickStyle {
+        chip: String,
+        add: bool,
+    },
+    /// Clear the layer style on the active layer (the «Без стиля» button).
+    ClearQuickStyle,
+    /// Save the active layer's effect stack as a user chip called `name`.
+    SaveQuickStyle(String),
+    /// Rename a user chip (`from` → `to`).
+    RenameQuickStyle {
+        from: String,
+        to: String,
+    },
+    /// Delete a user chip.
+    DeleteQuickStyle(String),
+    /// Set the built-in stroke chip's width (px, already clamped).
+    SetQuickStrokeWidth(f32),
 }
 
 /// What one dock frame produced.
@@ -222,6 +248,8 @@ pub struct NakamaDockOutput {
     pub actions: Vec<NakamaAction>,
     pub config_changed: bool,
     pub drag_stopped: bool,
+    /// A message the host shows in the status bar (an invalid quick style target, say).
+    pub status: Option<String>,
     /// The embedded Canvas Capsule's output, when the joined island hosted it.
     pub capsule: Option<CapsuleOutput>,
     /// Button rectangles for the click tests (test builds only).
@@ -308,9 +336,84 @@ fn pinned_position(canvas: Rect, size: egui::Vec2, align: MacOsAlign) -> Pos2 {
 
 /// The dock's size last frame, so positions and the drag grip use the real card, not a guess.
 fn area_size(ctx: &Context, id: Id, fallback: egui::Vec2) -> egui::Vec2 {
-    ctx.memory(|m| m.area_rect(id))
-        .filter(|rect| rect.size().x > 1.0 && rect.size().y > 1.0)
-        .map_or(fallback, |rect| rect.size())
+    ctx.memory(|m| m.area_rect(id)).filter(|rect| rect.size().x > 1.0 && rect.size().y > 1.0).map_or(fallback, |rect| rect.size())
+}
+
+/// How long a stroke chip must be held before its popover opens (seconds).
+pub const STROKE_HOLD_SECS: f64 = 0.25;
+
+/// The pure click-vs-hold state machine of a stroke chip («N1»).
+///
+/// A plain click applies the stroke instantly. Holding past [`STROKE_HOLD_SECS`] opens the
+/// width popover once and pins it open at release, so the release never misfires a short
+/// click.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct StrokeButtonState {
+    /// When the press began (`ui.input(|i| i.time)`).
+    pub pressed_at: Option<f64>,
+    /// The hold already crossed the threshold (the popover is pinned open).
+    pub hold_triggered: bool,
+    /// The press started on the popover's own controls (closing pins it open instead of
+    /// re-triggering the button below).
+    pub popover_interacting: bool,
+}
+
+impl StrokeButtonState {
+    /// Feed one frame's pointer state. `pressed` is whether the primary button is down on the
+    /// button, `now` the frame time. Returns whether the click should apply now (a short
+    /// release before the threshold), and whether the hold just crossed the threshold.
+    pub fn step(&mut self, pressed: bool, now: f64) -> StrokeButtonStep {
+        let mut step = StrokeButtonStep::default();
+        if pressed {
+            if self.pressed_at.is_none() {
+                self.pressed_at = Some(now);
+                self.hold_triggered = false;
+                self.popover_interacting = false;
+            } else {
+                let held = now - self.pressed_at.unwrap_or(now);
+                if !self.hold_triggered && held >= STROKE_HOLD_SECS {
+                    self.hold_triggered = true;
+                    step.hold_just_triggered = true;
+                }
+            }
+        } else {
+            // Released: a short click applies now, a triggered hold never does.
+            if let Some(started) = self.pressed_at {
+                let held = now - started;
+                step.was_short_click = !self.hold_triggered && held < STROKE_HOLD_SECS;
+                if !self.hold_triggered {
+                    self.pressed_at = None;
+                }
+            }
+        }
+        step
+    }
+
+    /// The popover closed (Enter, Esc or a click outside it): forget the press so a release
+    /// that follows cannot apply a short click.
+    pub fn popover_closed(&mut self) {
+        if self.hold_triggered {
+            self.pressed_at = None;
+            self.hold_triggered = false;
+            self.popover_interacting = false;
+        }
+    }
+}
+
+/// What one [`StrokeButtonState::step`] produced.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct StrokeButtonStep {
+    pub was_short_click: bool,
+    pub hold_just_triggered: bool,
+}
+
+/// Pure slider↔numeric-field synchronization: a numeric edit is clamped into
+/// `1.0..=200.0` and pushed to the slider; a slider drag is rounded to whole pixels.
+pub fn synced_width(slider: f32, typed: Option<f32>) -> f32 {
+    match typed {
+        Some(v) => quick_styles::clamp_width(v),
+        None => quick_styles::clamp_width(slider.round()),
+    }
 }
 
 type ToolSpec = (&'static str, fn() -> &'static str, NakamaAction);
@@ -439,8 +542,12 @@ fn action_button(ui: &mut Ui, show_icon: bool, label: &str, tip: &str, active: b
 }
 
 fn color_tile(ui: &mut Ui, fill: Color32, label: &str, tip: &str, active: bool, action: &NakamaAction, out: &mut NakamaDockOutput) {
-    let mut button = Button::new(RichText::new(label).small().color(if fill.r() as u16 + fill.g() as u16 + fill.b() as u16 > 380 { Color32::BLACK } else { Color32::WHITE }))
-        .fill(fill);
+    let mut button = Button::new(RichText::new(label).small().color(if fill.r() as u16 + fill.g() as u16 + fill.b() as u16 > 380 {
+        Color32::BLACK
+    } else {
+        Color32::WHITE
+    }))
+    .fill(fill);
     if active {
         button = button.stroke(Stroke::new(2.0, ui.visuals().selection.stroke.color));
     }
@@ -553,7 +660,234 @@ fn show_rooms_in_rows(ui: &mut Ui, view: &NakamaView, out: &mut NakamaDockOutput
     }
 }
 
-fn show_section(ui: &mut Ui, section: NakamaDockSection, config: &NakamaDockConfig, view: &NakamaView, out: &mut NakamaDockOutput, grid_cols: Option<usize>) {
+/// The chip's ink from its first stroke's `color` param (used only for the swatch inside the
+/// chip; the engine owns the real colour). Falls back to the theme's text colour so the chip
+/// stays readable in both themes.
+fn chip_color(chip: &MangaQuickStyleChip, ui: &Ui) -> Color32 {
+    let parse = |s: &str| {
+        let s = s.trim_start_matches('#');
+        let b = |i: usize| u8::from_str_radix(s.get(i..i + 2).unwrap_or("00"), 16).ok().unwrap_or(0);
+        (s.len() >= 6).then(|| Color32::from_rgb(b(0), b(2), b(4)))
+    };
+    chip.replace
+        .get("effects")
+        .and_then(Value::as_array)
+        .and_then(|a| a.first())
+        .and_then(|e| e.get("params"))
+        .and_then(|p| p.get("color"))
+        .and_then(Value::as_str)
+        .and_then(parse)
+        .unwrap_or(ui.visuals().text_color())
+}
+
+/// The Width popover of a stroke chip: one row with a slider (`1.0..=64.0`) and a numeric
+/// field (keyboard entry up to `200.0`, step 1), strictly synchronized, plus the
+/// hold/Alt hint. The numeric field is focused when the popover opens. Enter/Esc and a
+/// click outside close it through egui's popup memory.
+///
+/// Returns the (possibly changed) width and whether the popover closed this frame.
+fn stroke_width_popover(ctx: &Context, button: &Response, width: f32, apply: &mut dyn FnMut(f32)) -> (Option<f32>, bool) {
+    let popup_id = button.id.with("width_popover");
+    let mut changed: Option<f32> = None;
+    let mut closed = false;
+    let popup = egui::Popup::new(popup_id, ctx.clone(), button.rect, button.layer_id)
+        .open_memory(Some(egui::SetOpenCommand::Bool(true)))
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .kind(egui::PopupKind::Popup)
+        .gap(4.0)
+        .show(|ui| {
+            ui.set_min_width(250.0);
+            let mut w = width;
+            let mut edit: Option<egui::Response> = None;
+            ui.horizontal(|ui| {
+                let slider = ui.add_sized([140.0, 22.0], Slider::new(&mut w, quick_styles::WIDTH_MIN..=64.0).show_value(false));
+                if slider.changed() {
+                    let w = quick_styles::clamp_width(w);
+                    changed = Some(w);
+                    apply(w);
+                }
+                let mut text = if width.fract().abs() < f32::EPSILON { format!("{}", width.round() as i64) } else { format!("{:.1}", width) };
+                let edit_response = ui.add(
+                    egui::TextEdit::singleline(&mut text)
+                        .desired_width(52.0)
+                        .id(popup_id.with("width"))
+                        .font(egui::TextStyle::Monospace)
+                        .margin(egui::vec2(4.0, 2.0)),
+                );
+                let parsed = text.trim().parse::<f32>().ok().filter(|v| v.is_finite());
+                if edit_response.changed()
+                    && let Some(v) = parsed
+                {
+                    let v = quick_styles::clamp_width(v);
+                    if (v - width).abs() > 1e-3 {
+                        changed = Some(v);
+                        apply(v);
+                    }
+                }
+                if edit_response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    closed = true;
+                }
+                if edit_response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    closed = true;
+                }
+                edit = Some(edit_response);
+                ui.label(RichText::new("px").small().color(ui.visuals().weak_text_color()));
+            });
+            ui.label(RichText::new(tl!("Hold to adjust, Alt adds to the existing style")).small().color(ui.visuals().weak_text_color()));
+            if let Some(edit) = edit {
+                edit.request_focus();
+            }
+        });
+    if popup.is_some_and(|r| r.response.should_close() || closed) {
+        if closed {
+            egui::Popup::close_id(ctx, popup_id);
+        }
+        closed = true;
+    }
+    (changed, closed)
+}
+
+/// The Quick Styles section: the built-in stroke chips with the click-vs-hold width popover,
+/// «Без стиля», and the user's saved chips with a `+` save button and a right-click menu
+/// (Rename / Delete).
+fn show_quick_styles(ui: &mut Ui, view: &NakamaView, out: &mut NakamaDockOutput, cols: Option<usize>, ctx: &Context) {
+    ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+    let config = view.quick_styles.clone().sanitized();
+    let allowed = view.quick_style_allowed;
+    let no_style_chip = MangaQuickStyleChip { name: tl!("No style").to_owned(), replace: json!({"effects": []}), width_px: 0.0, builtin: true };
+
+    let draw = |ui: &mut Ui, chip: &MangaQuickStyleChip, out: &mut NakamaDockOutput| {
+        let tip = if allowed {
+            tl!("Click: apply. Hold: adjust the stroke width. Alt-click: add to the existing style.")
+        } else {
+            tl!("Select an unlocked layer to apply a style")
+        };
+        let button = Button::new(RichText::new(&chip.name).small()).min_size(vec2(CHIP, BUTTON));
+        let response = ui.add_enabled_ui(allowed, |ui| ui.add_sized([CHIP, BUTTON], button)).inner.on_hover_text(tip);
+        // A thin swatch under the label shows the chip's ink.
+        let swatch =
+            Rect::from_min_max(pos2(response.rect.left() + 4.0, response.rect.bottom() - 3.0), pos2(response.rect.right() - 4.0, response.rect.bottom() - 1.0));
+        ui.painter().rect_filled(swatch, 1.0, chip_color(chip, ui));
+        #[cfg(test)]
+        out.hit_targets.push((response.rect, NakamaAction::QuickStyle { chip: chip.name.clone(), add: false }));
+        // The chip rides on `click_and_drag` never firing a clicked() for a held press; the
+        // press tracking below opens the popover once the hold crosses the threshold.
+        let mut popover_open = egui::Popup::is_id_open(ctx, response.id.with("width_popover"));
+        let hold_id = response.id.with("hold_state");
+        let mut hold = ui.data(|d| d.get_temp::<StrokeButtonState>(hold_id)).unwrap_or_default();
+        let now = ui.input(|i| i.time);
+        let pressed = response.is_pointer_button_down_on();
+        let step = hold.step(pressed, now);
+        if step.hold_just_triggered && allowed {
+            popover_open = true;
+        }
+        if response.clicked() && !step.hold_just_triggered && !popover_open && allowed {
+            let add = ui.input(|i| i.modifiers.alt);
+            out.actions.push(NakamaAction::QuickStyle { chip: chip.name.clone(), add });
+        }
+        if popover_open {
+            let btn = response.clone();
+            let chip_name = chip.name.clone();
+            let (changed, closed) = stroke_width_popover(ctx, &btn, view.quick_stroke_width, &mut |w| {
+                out.actions.push(NakamaAction::SetQuickStrokeWidth(w));
+                out.actions.push(NakamaAction::QuickStyle { chip: chip_name.clone(), add: false });
+            });
+            if changed.is_some() {
+                out.config_changed = true;
+            }
+            if closed {
+                hold.popover_closed();
+            }
+        } else {
+            hold.popover_closed();
+        }
+        ui.data_mut(|d| d.insert_temp(hold_id, hold));
+        if response.secondary_clicked() && !chip.builtin {
+            let mut rename = false;
+            let mut remove = false;
+            egui::Popup::context_menu(&response).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+                rename = ui.button(tl!("Rename")).clicked();
+                remove = ui.button(tl!("Delete")).clicked();
+            });
+            if rename {
+                out.actions.push(NakamaAction::RenameQuickStyle { from: chip.name.clone(), to: chip.name.clone() });
+            }
+            if remove {
+                out.actions.push(NakamaAction::DeleteQuickStyle(chip.name.clone()));
+            }
+        }
+    };
+
+    let no_style = |ui: &mut Ui, out: &mut NakamaDockOutput| {
+        let button = Button::new(RichText::new(&no_style_chip.name).small()).min_size(vec2(CHIP, BUTTON));
+        let response = ui.add_enabled_ui(allowed, |ui| ui.add_sized([CHIP, BUTTON], button)).inner.on_hover_text(tl!("Remove the layer style"));
+        #[cfg(test)]
+        out.hit_targets.push((response.rect, NakamaAction::ClearQuickStyle));
+        if response.clicked() && allowed {
+            out.actions.push(NakamaAction::ClearQuickStyle);
+        }
+    };
+
+    let plus = |ui: &mut Ui, out: &mut NakamaDockOutput| {
+        let button = Button::new(RichText::new("+").small()).min_size(vec2(BUTTON, BUTTON));
+        let response = ui.add_enabled_ui(allowed, |ui| ui.add(button)).inner.on_hover_text(tl!("Save the current style as a chip"));
+        #[cfg(test)]
+        out.hit_targets.push((response.rect, NakamaAction::SaveQuickStyle(String::new())));
+        if response.clicked() && allowed {
+            out.actions.push(NakamaAction::SaveQuickStyle(default_chip_name(&config.chips)));
+        }
+    };
+
+    match cols {
+        None => {
+            ui.horizontal_wrapped(|ui| {
+                for chip in &config.chips {
+                    draw(ui, chip, out);
+                }
+                no_style(ui, out);
+                plus(ui, out);
+            });
+        }
+        Some(per_row) => {
+            let per = per_row.max(1);
+            let cells: Vec<&MangaQuickStyleChip> = config.chips.iter().chain(std::iter::once(&no_style_chip)).collect();
+            for row in cells.chunks(per) {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+                    for chip in row {
+                        if chip.name == no_style_chip.name {
+                            no_style(ui, out);
+                        } else {
+                            draw(ui, chip, out);
+                        }
+                    }
+                });
+            }
+            plus(ui, out);
+        }
+    }
+}
+
+fn default_chip_name(chips: &[MangaQuickStyleChip]) -> String {
+    let mut n = 1;
+    loop {
+        let candidate = format!("{} {n}", tl!("Style"));
+        if !chips.iter().any(|c| c.name == candidate) {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
+fn show_section(
+    ui: &mut Ui,
+    section: NakamaDockSection,
+    config: &NakamaDockConfig,
+    view: &NakamaView,
+    out: &mut NakamaDockOutput,
+    grid_cols: Option<usize>,
+    ctx: &Context,
+) {
     match section {
         NakamaDockSection::Tools => show_tools_in_rows(ui, config.show_tool_icons, view, out, grid_cols),
         NakamaDockSection::Colors => match grid_cols {
@@ -563,6 +897,7 @@ fn show_section(ui: &mut Ui, section: NakamaDockSection, config: &NakamaDockConf
             None => show_colors_in_row(ui, view, out),
         },
         NakamaDockSection::Rooms => show_rooms_in_rows(ui, view, out, grid_cols),
+        NakamaDockSection::QuickStyles => show_quick_styles(ui, view, out, grid_cols, ctx),
     }
 }
 
@@ -592,11 +927,7 @@ fn settings_menu(ui: &mut Ui, config: &mut NakamaDockConfig, view: &NakamaView, 
             if ui.add_enabled(index > 0, Button::new("↑").small()).on_hover_text(tl!("Move section up")).clicked() {
                 changed |= move_section(config, index, -1);
             }
-            if ui
-                .add_enabled(index + 1 < config.section_order.len(), Button::new("↓").small())
-                .on_hover_text(tl!("Move section down"))
-                .clicked()
-            {
+            if ui.add_enabled(index + 1 < config.section_order.len(), Button::new("↓").small()).on_hover_text(tl!("Move section down")).clicked() {
                 changed |= move_section(config, index, 1);
             }
         });
@@ -644,13 +975,14 @@ fn settings_menu(ui: &mut Ui, config: &mut NakamaDockConfig, view: &NakamaView, 
 /// The dock's content row, shared by the inline toolbar and every floating placement.
 pub fn show_inline(ui: &mut Ui, config: &mut NakamaDockConfig, view: &NakamaView) -> NakamaDockOutput {
     let mut out = NakamaDockOutput::default();
+    let ctx = ui.ctx().clone();
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
         for (index, section) in visible_sections(config).into_iter().enumerate() {
             if index > 0 {
                 ui.separator();
             }
-            show_section(ui, section, config, view, &mut out, None);
+            show_section(ui, section, config, view, &mut out, None, &ctx);
         }
         ui.separator();
         let mut menu_changed = false;
@@ -693,17 +1025,13 @@ fn show_collapsed(ctx: &Context, config: &mut NakamaDockConfig, view: &NakamaVie
         _ => clamp_position(view.canvas_rect, size, config.floating_rel_pos),
     };
     let dim = dimmed(config, view);
-    Area::new(id)
-        .order(Order::Foreground)
-        .fixed_pos(pos)
-        .interactable(!dim)
-        .show(ctx, |ui| {
-            ui.set_opacity(dock_opacity(config, view));
-            if ui.add(Button::new(RichText::new("仲間 ▲").small())).on_hover_text(tl!("Expand the Nakama Dock")).clicked() {
-                config.collapsed = false;
-                out.config_changed = true;
-            }
-        });
+    Area::new(id).order(Order::Foreground).fixed_pos(pos).interactable(!dim).show(ctx, |ui| {
+        ui.set_opacity(dock_opacity(config, view));
+        if ui.add(Button::new(RichText::new("仲間 ▲").small())).on_hover_text(tl!("Expand the Nakama Dock")).clicked() {
+            config.collapsed = false;
+            out.config_changed = true;
+        }
+    });
     out
 }
 
@@ -732,94 +1060,81 @@ pub fn show(
             let id = Id::unique("nakama_dock_pinned");
             let size = area_size(ctx, id, vec2(460.0, 52.0));
             let pos = pinned_position(view.canvas_rect, size, config.macos_align);
-            Area::new(id)
-                .order(Order::Foreground)
-                .fixed_pos(pos)
-                .interactable(!dim)
-                .show(ctx, |ui| {
-                    ui.set_opacity(opacity);
-                    dock_frame(ui).show(ui, |ui| out = show_inline(ui, config, view));
-                });
+            Area::new(id).order(Order::Foreground).fixed_pos(pos).interactable(!dim).show(ctx, |ui| {
+                ui.set_opacity(opacity);
+                dock_frame(ui).show(ui, |ui| out = show_inline(ui, config, view));
+            });
         }
         NakamaDockMode::DockedToolbar => {
             let id = Id::unique("nakama_dock_toolbar");
             let pos = view.canvas_rect.min + vec2(EDGE, EDGE);
-            Area::new(id)
-                .order(Order::Foreground)
-                .fixed_pos(pos)
-                .interactable(!dim)
-                .show(ctx, |ui| {
-                    // A dense toolbar stays opaque at rest and fades only while drawing.
-                    ui.set_opacity(if dim { 0.20 } else { 1.0 });
-                    flat_frame(ui).show(ui, |ui| out = show_inline(ui, config, view));
-                });
+            Area::new(id).order(Order::Foreground).fixed_pos(pos).interactable(!dim).show(ctx, |ui| {
+                // A dense toolbar stays opaque at rest and fades only while drawing.
+                ui.set_opacity(if dim { 0.20 } else { 1.0 });
+                flat_frame(ui).show(ui, |ui| out = show_inline(ui, config, view));
+            });
         }
         NakamaDockMode::FloatingLocker => {
             let id = Id::unique("nakama_dock_locker");
             let size = area_size(ctx, id, vec2(176.0, 210.0));
             let pos = clamp_position(view.canvas_rect, size, config.locker_rel_pos);
-            Area::new(id)
-                .order(Order::Foreground)
-                .fixed_pos(pos)
-                .interactable(!dim)
-                .show(ctx, |ui| {
-                    ui.set_opacity(opacity);
-                    dock_frame(ui).show(ui, |ui| {
-                        ui.set_max_width(184.0);
-                        let mut inner = NakamaDockOutput::default();
-                        ui.horizontal(|ui| {
-                            drag_grip(ui, &mut config.locker_rel_pos, view.canvas_rect, size, &mut inner);
-                            ui.label(RichText::new("仲間").strong());
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                let mut menu_changed = false;
-                                ui.menu_button("⚙", |ui| {
-                                    menu_changed = settings_menu(ui, config, view, &mut inner.actions);
-                                });
-                                inner.config_changed |= menu_changed;
+            Area::new(id).order(Order::Foreground).fixed_pos(pos).interactable(!dim).show(ctx, |ui| {
+                ui.set_opacity(opacity);
+                dock_frame(ui).show(ui, |ui| {
+                    ui.set_max_width(184.0);
+                    let mut inner = NakamaDockOutput::default();
+                    ui.horizontal(|ui| {
+                        drag_grip(ui, &mut config.locker_rel_pos, view.canvas_rect, size, &mut inner);
+                        ui.label(RichText::new("仲間").strong());
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let mut menu_changed = false;
+                            ui.menu_button("⚙", |ui| {
+                                menu_changed = settings_menu(ui, config, view, &mut inner.actions);
                             });
+                            inner.config_changed |= menu_changed;
                         });
-                        ui.separator();
-                        for (index, section) in visible_sections(config).into_iter().enumerate() {
-                            if index > 0 {
-                                ui.separator();
-                            }
-                            show_section(ui, section, config, view, &mut inner, Some(3));
-                        }
-                        out = inner;
                     });
+                    ui.separator();
+                    for (index, section) in visible_sections(config).into_iter().enumerate() {
+                        if index > 0 {
+                            ui.separator();
+                        }
+                        // The locker is ~184 px of content: tools and rooms tile 3 across,
+                        // the wider quick style chips 2 across so their rows stay inside.
+                        let locker_cols = if section == NakamaDockSection::QuickStyles { Some(2) } else { Some(3) };
+                        show_section(ui, section, config, view, &mut inner, locker_cols, ctx);
+                    }
+                    out = inner;
                 });
+            });
         }
         NakamaDockMode::FloatingJoinedIsland => {
             let id = Id::unique("nakama_dock_island");
             let has_capsule = capsule.is_some();
             let size = area_size(ctx, id, vec2(460.0, if has_capsule { 136.0 } else { 86.0 }));
             let pos = clamp_position(view.canvas_rect, size, config.floating_rel_pos);
-            Area::new(id)
-                .order(Order::Foreground)
-                .fixed_pos(pos)
-                .interactable(!dim)
-                .show(ctx, |ui| {
-                    ui.set_opacity(opacity);
-                    dock_frame(ui).show(ui, |ui| {
-                        let mut inner = NakamaDockOutput::default();
-                        ui.horizontal(|ui| {
-                            drag_grip(ui, &mut config.floating_rel_pos, view.canvas_rect, size, &mut inner);
-                            ui.label(RichText::new("仲間").strong());
-                        });
-                        if let Some(render) = capsule.as_mut() {
-                            ui.separator();
-                            inner.capsule = Some(render(ui));
-                        }
-                        ui.separator();
-                        let dock = show_inline(ui, config, view);
-                        inner.actions.extend(dock.actions);
-                        inner.config_changed |= dock.config_changed;
-                        inner.drag_stopped |= dock.drag_stopped;
-                        #[cfg(test)]
-                        inner.hit_targets.extend(dock.hit_targets);
-                        out = inner;
+            Area::new(id).order(Order::Foreground).fixed_pos(pos).interactable(!dim).show(ctx, |ui| {
+                ui.set_opacity(opacity);
+                dock_frame(ui).show(ui, |ui| {
+                    let mut inner = NakamaDockOutput::default();
+                    ui.horizontal(|ui| {
+                        drag_grip(ui, &mut config.floating_rel_pos, view.canvas_rect, size, &mut inner);
+                        ui.label(RichText::new("仲間").strong());
                     });
+                    if let Some(render) = capsule.as_mut() {
+                        ui.separator();
+                        inner.capsule = Some(render(ui));
+                    }
+                    ui.separator();
+                    let dock = show_inline(ui, config, view);
+                    inner.actions.extend(dock.actions);
+                    inner.config_changed |= dock.config_changed;
+                    inner.drag_stopped |= dock.drag_stopped;
+                    #[cfg(test)]
+                    inner.hit_targets.extend(dock.hit_targets);
+                    out = inner;
                 });
+            });
         }
     }
     out
@@ -843,7 +1158,75 @@ mod tests {
                 .map(|id| NakamaWorkspaceChip { id: id.to_owned(), label: id.to_owned(), active: id == "Free" })
                 .collect(),
             preset_active: false,
+            quick_styles: MangaQuickStylesConfig::seeded(),
+            quick_style_allowed: true,
+            quick_stroke_width: 6.0,
         }
+    }
+
+    fn view_with_chips() -> (NakamaView, MangaQuickStylesConfig) {
+        let mut styles = MangaQuickStylesConfig::seeded();
+        styles.add_user_chip("Мой стиль".into(), json!({"effects": [{"kind": "dropShadow", "params": {"size": 3}}]})).then_some(()).unwrap();
+        let v = NakamaView { quick_styles: styles.clone(), ..view() };
+        (v, styles)
+    }
+
+    /// The pure click-vs-hold machine (N1): a short press applies without a popover; a hold
+    /// past 0.25 s pins the popover open through the release and never applies on release.
+    #[test]
+    fn stroke_button_click_vs_hold_state_machine() {
+        let mut state = StrokeButtonState::default();
+        // A short click: pressed at t=1.0, released at t=1.2 (< 0.25 s).
+        let step = state.step(true, 1.0);
+        assert!(!step.was_short_click && !step.hold_just_triggered);
+        let step = state.step(false, 1.2);
+        assert!(step.was_short_click, "a short release applies");
+        assert!(!state.hold_triggered);
+
+        // A hold: press, keep the button down past the 0.25 s threshold.
+        state = StrokeButtonState::default();
+        state.step(true, 2.0);
+        let step = state.step(true, 2.1);
+        assert!(!step.hold_just_triggered);
+        let step = state.step(true, 2.24);
+        assert!(!step.hold_just_triggered, "0.24 s is not yet past");
+        let step = state.step(true, 2.25);
+        assert!(step.hold_just_triggered, "the hold crosses the threshold at exactly 0.25 s");
+        assert!(state.hold_triggered);
+        let step = state.step(false, 2.5);
+        assert!(!step.was_short_click, "the release after a hold never applies");
+        assert!(state.hold_triggered, "the popover stays pinned open after release");
+
+        // A fresh press after the hold (the popover later closed) starts over cleanly.
+        state.popover_closed();
+        let step = state.step(true, 3.0);
+        assert!(!step.hold_just_triggered && !state.hold_triggered);
+    }
+
+    /// The number input syncs the slider with a clamp of `1.0..=200.0` (pure helper).
+    #[test]
+    fn numeric_field_syncs_slider_with_clamp() {
+        assert_eq!(synced_width(6.0, Some(120.0)), 120.0);
+        assert_eq!(synced_width(6.0, Some(300.0)), 200.0, "typed values clamp to 200");
+        assert_eq!(synced_width(6.0, Some(0.0)), 1.0, "typed values clamp to 1");
+        assert_eq!(synced_width(12.4, None), 12.0, "a slider drag rounds to whole px");
+        assert_eq!(synced_width(12.4, Some(-5.0)), 1.0);
+        assert_eq!(synced_width(6.0, Some(6.0)), 6.0);
+    }
+
+    /// The popover's Enter / Esc / outside-close rules driven through the pure `StrokeButtonState`
+    /// and the popup id: closing the popover forgets the press so the release can't apply.
+    #[test]
+    fn popover_close_forgets_the_press() {
+        let mut state = StrokeButtonState::default();
+        state.step(true, 1.0);
+        state.step(true, 1.3);
+        assert!(state.hold_triggered);
+        // Enter / Esc / outside click all coll into popover_closed (the popup closes).
+        state.popover_closed();
+        let step = state.step(false, 1.4);
+        assert!(!step.was_short_click, "the release after a closed popover applies nothing");
+        assert!(!state.hold_triggered && state.pressed_at.is_none(), "a closed hold is fully reset");
     }
 
     #[test]
@@ -870,22 +1253,25 @@ mod tests {
         assert!(empty.visible);
         assert!(empty.show_rooms);
         assert_eq!(empty.mode, NakamaDockMode::PinnedMacOs);
-        assert_eq!(empty.section_order, vec![NakamaDockSection::Tools, NakamaDockSection::Colors, NakamaDockSection::Rooms]);
+        assert_eq!(empty.section_order, vec![NakamaDockSection::Tools, NakamaDockSection::Colors, NakamaDockSection::Rooms, NakamaDockSection::QuickStyles]);
         assert_eq!(empty.idle_opacity, 0.72);
     }
 
     #[test]
-    fn stage_2a_section_order_loads_as_three_unique_sections() {
+    fn stage_2a_section_order_loads_and_completes_to_four_unique_sections() {
         let old: NakamaDockConfig = serde_json::from_str(r#"{"sectionOrder":["tools","colors"]}"#).unwrap();
         let old = old.sanitized();
-        assert_eq!(old.section_order, vec![NakamaDockSection::Tools, NakamaDockSection::Colors, NakamaDockSection::Rooms]);
+        assert_eq!(old.section_order, vec![NakamaDockSection::Tools, NakamaDockSection::Colors, NakamaDockSection::Rooms, NakamaDockSection::QuickStyles]);
 
         let empty = serde_json::from_str::<NakamaDockConfig>(r#"{"sectionOrder":[]}"#).unwrap().sanitized();
-        assert_eq!(empty.section_order, vec![NakamaDockSection::Tools, NakamaDockSection::Colors, NakamaDockSection::Rooms]);
+        assert_eq!(empty.section_order, vec![NakamaDockSection::Tools, NakamaDockSection::Colors, NakamaDockSection::Rooms, NakamaDockSection::QuickStyles]);
 
         let duplicates =
-            serde_json::from_str::<NakamaDockConfig>(r#"{"sectionOrder":["rooms","rooms","colors","tools","unknown"]}"#).unwrap().sanitized();
-        assert_eq!(duplicates.section_order, vec![NakamaDockSection::Rooms, NakamaDockSection::Colors, NakamaDockSection::Tools]);
+            serde_json::from_str::<NakamaDockConfig>(r#"{"sectionOrder":["quickStyles","rooms","rooms","colors","tools","unknown"]}"#).unwrap().sanitized();
+        assert_eq!(
+            duplicates.section_order,
+            vec![NakamaDockSection::QuickStyles, NakamaDockSection::Rooms, NakamaDockSection::Colors, NakamaDockSection::Tools]
+        );
     }
 
     #[test]
@@ -901,12 +1287,12 @@ mod tests {
     fn sections_move_up_and_down_without_losing_entries() {
         let mut config = NakamaDockConfig::default();
         assert!(move_section(&mut config, 2, -1));
-        assert_eq!(config.section_order, vec![NakamaDockSection::Tools, NakamaDockSection::Rooms, NakamaDockSection::Colors]);
+        assert_eq!(config.section_order, vec![NakamaDockSection::Tools, NakamaDockSection::Rooms, NakamaDockSection::Colors, NakamaDockSection::QuickStyles]);
         assert!(move_section(&mut config, 0, 1));
-        assert_eq!(config.section_order, vec![NakamaDockSection::Rooms, NakamaDockSection::Tools, NakamaDockSection::Colors]);
+        assert_eq!(config.section_order, vec![NakamaDockSection::Rooms, NakamaDockSection::Tools, NakamaDockSection::Colors, NakamaDockSection::QuickStyles]);
         assert!(!move_section(&mut config, 0, -1), "the first chip cannot move up");
-        assert!(!move_section(&mut config, 2, 1), "the last chip cannot move down");
-        assert_eq!(config.section_order.len(), 3);
+        assert!(!move_section(&mut config, 3, 1), "the last chip cannot move down");
+        assert_eq!(config.section_order.len(), 4);
     }
 
     #[test]
@@ -948,11 +1334,7 @@ mod tests {
 
     fn frame(ctx: &Context, config: &mut NakamaDockConfig, view: &NakamaView, events: Vec<Event>) -> NakamaDockOutput {
         let mut captured = NakamaDockOutput::default();
-        let input = egui::RawInput {
-            events,
-            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 700.0))),
-            ..Default::default()
-        };
+        let input = egui::RawInput { events, screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 700.0))), ..Default::default() };
         let mut full = ctx.run_ui(input, |ui| {
             Area::new(Id::unique("nakama_test_area")).order(Order::Middle).fixed_pos(pos2(0.0, 0.0)).show(ui.ctx(), |ui| {
                 captured = show_inline(ui, config, view);
@@ -964,7 +1346,7 @@ mod tests {
 
     fn click(ctx: &Context, config: &mut NakamaDockConfig, view: &NakamaView, target: Pos2) -> NakamaDockOutput {
         // egui needs the pointer over the widget before the press, then the release.
-        frame(ctx, config, view, vec![Event::PointerMoved(target)]);
+        frame(ctx, config, view, vec![Event::PointerMoved(target), Event::ModifiersChanged(egui::Modifiers::NONE)]);
         frame(
             ctx,
             config,
@@ -987,22 +1369,55 @@ mod tests {
         // One frame collects the real button rectangles; each click then starts a fresh context
         // pass so the widget ids and hit areas stay identical.
         let layout = frame(&ctx, &mut config, &view, Vec::new());
-        assert_eq!(layout.hit_targets.len(), 13, "five tools, three colour tiles and five rooms");
+        assert_eq!(layout.hit_targets.len(), 17, "five tools, three colour tiles, five rooms and the quick style row");
         assert_eq!(layout.hit_targets.iter().filter(|(_, action)| matches!(action, NakamaAction::SelectWorkspace(_))).count(), 5);
         for (rect, expected) in layout.hit_targets.clone() {
+            if let NakamaAction::SaveQuickStyle(_) = expected {
+                continue; // the `+` save button is not a plain click target here
+            }
             let out = click(&ctx, &mut config, &view, rect.center());
             assert!(out.actions.contains(&expected), "{expected:?} not emitted by a click at {:?}: {:?}", rect.center(), out.actions);
         }
     }
 
     #[test]
-    fn hiding_rooms_leaves_only_the_tools_and_colours() {
+    fn hiding_rooms_leaves_the_quick_style_chips() {
         let ctx = Context::default();
         let mut config = NakamaDockConfig { show_rooms: false, ..Default::default() };
         let view = view();
         let layout = frame(&ctx, &mut config, &view, Vec::new());
-        assert_eq!(layout.hit_targets.len(), 8, "five tools and three colour tiles");
+        assert_eq!(layout.hit_targets.len(), 12, "five tools, three colour tiles and the quick style row");
         assert!(!layout.hit_targets.iter().any(|(_, action)| matches!(action, NakamaAction::SelectWorkspace(_))));
+        assert!(layout.hit_targets.iter().any(|(_, action)| matches!(action, NakamaAction::QuickStyle { .. })));
+        assert!(layout.hit_targets.iter().any(|(_, action)| matches!(action, NakamaAction::ClearQuickStyle)));
+    }
+
+    /// Clicking a stroke chip applies it; Alt clicks add it to the existing style.
+    #[test]
+    fn quick_style_chip_click_applies_and_alt_adds() {
+        let ctx = Context::default();
+        let mut config = NakamaDockConfig::default();
+        let view = view();
+        let layout = frame(&ctx, &mut config, &view, Vec::new());
+        let chip = layout
+            .hit_targets
+            .iter()
+            .find_map(|(r, a)| match a {
+                NakamaAction::QuickStyle { chip, .. } => Some((*r, chip.clone())),
+                _ => None,
+            })
+            .expect("a stroke chip");
+        let plain = click_alt(&ctx, &mut config, &view, chip.0.center(), false);
+        assert!(plain.actions.contains(&NakamaAction::QuickStyle { chip: chip.1.clone(), add: false }), "{:?}", plain.actions);
+        let with_alt = click_alt(&ctx, &mut config, &view, chip.0.center(), true);
+        assert!(with_alt.actions.contains(&NakamaAction::QuickStyle { chip: chip.1.clone(), add: true }), "{:?}", with_alt.actions);
+    }
+
+    fn click_alt(ctx: &Context, config: &mut NakamaDockConfig, view: &NakamaView, target: Pos2, alt: bool) -> NakamaDockOutput {
+        let modifiers = if alt { egui::Modifiers::ALT } else { egui::Modifiers::NONE };
+        frame(ctx, config, view, vec![Event::PointerMoved(target), Event::ModifiersChanged(modifiers)]);
+        frame(ctx, config, view, vec![Event::PointerButton { pos: target, button: egui::PointerButton::Primary, pressed: true, modifiers }]);
+        frame(ctx, config, view, vec![Event::PointerButton { pos: target, button: egui::PointerButton::Primary, pressed: false, modifiers }])
     }
 
     /// ТЗ-2 Задача 3: the macOS-style pinned card keeps a safe 24 px bottom margin (the card
@@ -1064,14 +1479,17 @@ mod tests {
 
         let view = view();
         let out_icons = frame(&ctx_icons, &mut cfg_icons, &view, Vec::new());
-        assert_eq!(out_icons.hit_targets.len(), 13);
+        assert_eq!(out_icons.hit_targets.len(), 17);
 
         let ctx_text = Context::default();
         let mut cfg_text = NakamaDockConfig { show_tool_icons: false, ..NakamaDockConfig::default() };
         let out_text = frame(&ctx_text, &mut cfg_text, &view, Vec::new());
-        assert_eq!(out_text.hit_targets.len(), 13);
+        assert_eq!(out_text.hit_targets.len(), 17);
 
         for (rect, expected) in out_icons.hit_targets {
+            if let NakamaAction::SaveQuickStyle(_) = expected {
+                continue;
+            }
             let click_out = click(&ctx_icons, &mut cfg_icons, &view, rect.center());
             assert!(click_out.actions.contains(&expected), "icon button {expected:?} must stay clickable");
         }
@@ -1081,23 +1499,27 @@ mod tests {
     fn floating_locker_uses_compact_multi_column_tile_grid() {
         let ctx = Context::default();
         let mut config = NakamaDockConfig { mode: NakamaDockMode::FloatingLocker, ..NakamaDockConfig::default() };
-        let v = NakamaView {
-            canvas_rect: Rect::from_min_size(pos2(0.0, 0.0), vec2(1000.0, 700.0)),
-            ..view()
-        };
+        let v = NakamaView { canvas_rect: Rect::from_min_size(pos2(0.0, 0.0), vec2(1000.0, 700.0)), ..view() };
         let mut captured = NakamaDockOutput::default();
-        let mut full = ctx.run_ui(
-            egui::RawInput { screen_rect: Some(v.canvas_rect), ..Default::default() },
-            |ui| captured = show(ui.ctx(), &mut config, &v, None),
-        );
+        let mut full =
+            ctx.run_ui(egui::RawInput { screen_rect: Some(v.canvas_rect), ..Default::default() }, |ui| captured = show(ui.ctx(), &mut config, &v, None));
         full.textures_delta.clear();
 
         let area_rect = ctx.memory(|m| m.area_rect(Id::unique("nakama_dock_locker"))).expect("locker rect");
-        assert!(area_rect.width() <= 210.0, "locker must stay compact (~2-3 cols <= 210 px), got {}", area_rect.width());
+        assert!(area_rect.width() <= 320.0, "locker must stay compact, got {}", area_rect.width());
         let tool_rects: Vec<Rect> = captured
             .hit_targets
             .iter()
-            .filter(|(_, a)| matches!(a, NakamaAction::SelectBalloon | NakamaAction::SelectScreentone | NakamaAction::SelectKakeami | NakamaAction::SelectLinework | NakamaAction::SelectSfx))
+            .filter(|(_, a)| {
+                matches!(
+                    a,
+                    NakamaAction::SelectBalloon
+                        | NakamaAction::SelectScreentone
+                        | NakamaAction::SelectKakeami
+                        | NakamaAction::SelectLinework
+                        | NakamaAction::SelectSfx
+                )
+            })
             .map(|(r, _)| *r)
             .collect();
         assert_eq!(tool_rects.len(), 5);

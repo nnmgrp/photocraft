@@ -685,3 +685,93 @@ fn unchanged_dense_imported_stops_roundtrip_without_edit_limit_regression() {
     edited[1] = json!([0.01, "#ffffff"]);
     assert!(s.execute("layer.layerStyle.replace", json!({"effects":[{"kind":"gradientOverlay","fx":fx,"params":{"stops":edited}}]})).is_err());
 }
+
+/// N2: `layer.layerStyle.stroke` applies to every layer content kind the engine ships —
+/// Raster, Text, Shape/Pen and Group — and `layer.layerStyle.replace` with an empty list
+/// clears them all. The engine stores effects on every `Layer`; there is no kind filter.
+#[test]
+fn stroke_applies_to_raster_text_shape_and_group_layers() {
+    let mut s = Session::new();
+    s.execute("file.new", json!({"width": 64, "height": 64})).unwrap();
+    s.execute("layer.new.layer", json!({"name": "Pixel"})).unwrap();
+    let raster = s.active().unwrap().active_layer.unwrap();
+    s.execute("layer.new.group", json!({"name": "Group"})).unwrap();
+    let group = s.active().unwrap().active_layer.unwrap();
+
+    // A Text layer via the text command, and a Shape (Pen) layer via shape.create.
+    let text = s.execute("type.create", json!({"font": "sans", "size": 12, "text": "M", "color": "#000000"})).unwrap()["layer"]
+        .as_u64()
+        .map(photocraft_doc::LayerId)
+        .unwrap();
+    s.execute("select.all", json!({})).unwrap();
+    s.execute("shape.create", json!({"kind": "rect", "rect": [4, 4, 20, 20], "fill": "#ff0000"})).unwrap();
+    let shape = s.active().unwrap().active_layer.unwrap();
+
+    for (i, (id, kind)) in [(raster, "raster"), (text, "text"), (shape, "shape"), (group, "group")].into_iter().enumerate() {
+        s.execute("layer.select", json!({"layer": id.0})).unwrap();
+        let r = s.execute("layer.layerStyle.stroke", json!({"size": 2.0 + i as f32, "position": "outside", "color": "#000000"}));
+        assert!(r.is_ok(), "{kind}: stroke must apply: {r:?}");
+        let d = s.active().unwrap();
+        let l = d.doc.layer(id).unwrap();
+        let strokes: Vec<_> = l
+            .effects
+            .items
+            .iter()
+            .filter_map(|e| match e {
+                Effect::Stroke(st) => Some(st.size),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(strokes.len(), 1, "{kind}: one stroke on the layer");
+        assert!((strokes[0] - (2.0 + i as f32)).abs() < 1e-3, "{kind}: stroke size applied");
+    }
+}
+
+/// N2: `replace` with an empty list clears the style on every kind, and an empty/locked layer
+/// still takes the style (the engine refuses nothing here; the UI reports invalid targets).
+#[test]
+fn replace_empty_clears_and_locked_layers_still_take_styles() {
+    let mut s = Session::new();
+    s.execute("file.new", json!({"width": 64, "height": 64})).unwrap();
+    s.execute("layer.new.layer", json!({"name": "Pixel"})).unwrap();
+    let id = s.active().unwrap().active_layer.unwrap();
+    s.execute("layer.layerStyle.stroke", json!({"size": 4})).unwrap();
+    assert_eq!(s.active().unwrap().doc.layer(id).unwrap().effects.items.len(), 1);
+    s.execute("layer.layerStyle.replace", json!({"effects": []})).unwrap();
+    assert!(s.active().unwrap().doc.layer(id).unwrap().effects.items.is_empty(), "an empty replace clears the style");
+
+    // Locking pixels does not stop a style: effects live on the layer, not the pixels.
+    s.execute("layer.setProps", json!({"locks": {"pixels": true}})).unwrap();
+    let r = s.execute("layer.layerStyle.stroke", json!({"size": 3}));
+    assert!(r.is_ok(), "a pixel-locked layer still takes a style: {r:?}");
+    assert_eq!(s.active().unwrap().doc.layer(id).unwrap().effects.items.len(), 1);
+
+    // A group takes a style too, and the Background becomes a plain layer for it (the engine
+    // converts it first, like any other edit the Background can't take).
+    s.execute("layer.new.group", json!({"name": "G"})).unwrap();
+    let g = s.active().unwrap().active_layer.unwrap();
+    s.execute("layer.layerStyle.replace", json!({"layer": g.0, "effects": [{"kind": "stroke", "params": {"size": 5}}]})).unwrap();
+    assert_eq!(s.active().unwrap().doc.layer(g).unwrap().effects.items.len(), 1);
+}
+
+/// N2: Alt (`add: true`) pushes a second stroke instead of replacing the first, and the
+/// quick style layer applies the exact width through the `size` param.
+#[test]
+fn stroke_add_true_pushes_instead_of_replacing() {
+    let mut s = Session::new();
+    s.execute("file.new", json!({"width": 64, "height": 64})).unwrap();
+    s.execute("layer.new.layer", json!({})).unwrap();
+    let id = s.active().unwrap().active_layer.unwrap();
+    s.execute("layer.layerStyle.stroke", json!({"size": 3, "color": "#000000"})).unwrap();
+    s.execute("layer.layerStyle.stroke", json!({"size": 7, "color": "#ffffff", "add": true})).unwrap();
+    let strokes = effects(&s);
+    assert_eq!(strokes.len(), 2, "add: true keeps both strokes");
+    match (&strokes[0], &strokes[1]) {
+        (Effect::Stroke(a), Effect::Stroke(b)) => {
+            assert_eq!(a.size, 3.0);
+            assert_eq!(b.size, 7.0);
+            assert_eq!(b.paint, FxPaint::Color(photocraft_color::Color::WHITE));
+        }
+        other => panic!("expected two strokes: {other:?}"),
+    }
+}

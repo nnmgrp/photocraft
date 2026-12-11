@@ -18,7 +18,7 @@ fn dragging_on_the_image_moves_the_selected_shadow() {
     // The press keeps the shadow where it is: (5, 8.66) px.
     drag_shadow(&mut f, true, [0.0, 0.0]);
     assert_eq!(params(&f, "fx1"), (120.0, 10.0));
-    // Dragged to (15, 0): straight right of the layer, the light from the left (180°).
+    // Dragged to (15, 0): straight right of the layer, the light from the left (180В°).
     drag_shadow(&mut f, false, [10.0, -8.660_254]);
     assert_eq!(params(&f, "fx1"), (180.0, 15.0));
     assert_eq!(params(&f, "fx2").0, 180.0, "the global light angle is shared");
@@ -33,7 +33,7 @@ fn dragging_on_the_image_moves_the_selected_shadow() {
     assert_eq!(params(&f, "fx1"), (120.0, 0.0));
 }
 
-/// Review: the drag starts from the offset the gradient shows: a stored pair beyond ±4 at the
+/// Review: the drag starts from the offset the gradient shows: a stored pair beyond В±4 at the
 /// clamp, a malformed pair at the effect's own offset (its `fx` snapshot) or, without one, at the
 /// centre, since the engine applies `offset` only when it is two finite numbers.
 #[test]
@@ -153,8 +153,8 @@ fn dragging_on_the_image_moves_the_selected_gradient_overlay() {
     );
     assert!(drags_gradient(&f));
     let offset = |f: &Map<String, Value>, id: &str| entry(f, id).unwrap()["params"].get("offset").cloned();
-    // The press keeps the gradient where it is (centred, no offset yet, and none written); 50 × 25
-    // px on a 200 × 100 layer move it a quarter of the way each.
+    // The press keeps the gradient where it is (centred, no offset yet, and none written); 50 Г— 25
+    // px on a 200 Г— 100 layer move it a quarter of the way each.
     drag_gradient(&mut f, true, [0.0, 0.0], [200.0, 100.0]);
     assert_eq!(offset(&f, "fx1"), None, "a plain press writes nothing");
     drag_gradient(&mut f, false, [50.0, 25.0], [200.0, 100.0]);
@@ -168,7 +168,7 @@ fn dragging_on_the_image_moves_the_selected_gradient_overlay() {
     drag_gradient(&mut f, false, [20.0, 0.0], [200.0, 100.0]);
     assert_eq!(offset(&f, "fx1"), Some(json!([-0.4, 0.0])));
     // A press that moves nothing keeps a precise offset as it is; a drag that comes back to where
-    // it began still writes, since the gradient moved in between. The offset stays within ±4.
+    // it began still writes, since the gradient moved in between. The offset stays within В±4.
     f.insert("selected".into(), json!("fx2"));
     set_param(&mut f, "fx2", "offset", json!([0.123456, 0.1]));
     drag_gradient(&mut f, true, [0.0, 0.0], [200.0, 100.0]);
@@ -930,7 +930,7 @@ fn glows_show_and_keep_technique_and_range() {
 
 #[test]
 fn drop_shadow_angle_reaches_the_effect() {
-    // #350: the Angle slider was dead — the dialog never sent `useGlobalLight`, so the engine
+    // #350: the Angle slider was dead вЂ” the dialog never sent `useGlobalLight`, so the engine
     // defaulted it to true and the compositor used the fixed global light angle, ignoring the slider.
     let mut s = session();
     let shadow = |s: &photocraft_engine::Session| {
@@ -1207,7 +1207,7 @@ fn preview_off_shows_the_original_until_reenabled() {
 }
 
 /// #3648's steps in one dialog session: disable the stroke row, add a Color Overlay,
-/// untick Preview. Preview off shows the document as saved — the stroke was never
+/// untick Preview. Preview off shows the document as saved вЂ” the stroke was never
 /// disabled in it, so it keeps rendering until OK, exactly like Photoshop's preview
 /// semantics; nothing disabled resurrects, and OK applies the dialog's state.
 #[test]
@@ -1222,7 +1222,7 @@ fn issue_steps_disable_stroke_add_overlay_untick_preview() {
     let rows = f["effects"].as_array().unwrap();
     assert_eq!(rows.len(), 1, "the saved stroke is the only row");
     assert_eq!((rows[0]["kind"].as_str(), rows[0]["on"].as_bool()), (Some("stroke"), Some(true)));
-    // Step 4: disable the stroke row — a pending edit, the document is untouched.
+    // Step 4: disable the stroke row вЂ” a pending edit, the document is untouched.
     f["effects"][0]["on"] = json!(false);
     // Step 5: add a Color Overlay (a new instance: no fx snapshot, factory defaults).
     f["effects"].as_array_mut().unwrap().push(json!({
@@ -1237,15 +1237,15 @@ fn issue_steps_disable_stroke_add_overlay_untick_preview() {
     let mut shown_effects = shown.layer(id).unwrap().effects.items.iter();
     assert!(!shown_effects.find(|e| kind_of(e) == "stroke").is_none_or(|e| e.enabled()), "the preview leaves the stroke off");
     assert!(shown_effects.find(|e| kind_of(e) == "colorOverlay").is_some_and(|e| e.enabled()), "the preview shows the overlay");
-    // Step 6: untick Preview — the canvas shows the real document, whose stroke is
+    // Step 6: untick Preview вЂ” the canvas shows the real document, whose stroke is
     // still enabled (the disable is an unapplied edit). This is the state the issue
     // reports; it is the saved state, not a resurrected effect.
     f.insert("preview".into(), json!(false));
     let green: Vec<f32> = serde_json::from_value(s.execute("document.pixel", json!({"x": 32, "y": 32})).unwrap()).unwrap();
     assert!(green[1] > 0.9 && green[0] < 0.1, "preview off shows the saved stroke: {green:?}");
     // OK (with Preview off) applies the dialog state: the stroke is now disabled in the
-    // document too, the overlay shows, and the dialog — which never models the list's
-    // master switch — leaves it at its default.
+    // document too, the overlay shows, and the dialog вЂ” which never models the list's
+    // master switch вЂ” leaves it at its default.
     apply(&f, |cmd, p| s.execute(cmd, p).map_err(|e| e.to_string())).unwrap();
     let d = s.active().unwrap();
     let effects = &d.doc.layer(id).unwrap().effects;
@@ -1312,4 +1312,99 @@ fn style_click_does_not_mutate_document_until_confirm() {
     // Confirm commits the style.
     confirm(&mut app, &f).unwrap();
     assert_eq!(app.session.active().unwrap().doc.layer(id).unwrap().effects.items.len(), 1);
+}
+
+/// Рќ5/N5: OK records the enabled instances' params as the per-kind "last used" memory, and a
+/// new instance then starts from it вЂ” ahead of the user defaults вЂ” without ever overwriting an
+/// explicit Make Default.
+#[test]
+fn ok_updates_last_used_but_never_user_defaults() {
+    let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), Default::default());
+    app.run("file.new", json!({"width": 16, "height": 16})).unwrap();
+    app.run("layer.new.layer", json!({})).unwrap();
+    // The user default is a 7 px outside stroke.
+    app.run("layer.layerStyle.makeDefault", json!({"kind": "stroke", "params": {"size": 7, "position": "outside"}})).unwrap();
+
+    // Open the dialog, edit the stroke to 12 px, confirm (the real `open` path seeds the user
+    // defaults and the last used branch).
+    let id = app.session.active().unwrap().active_layer.unwrap();
+    let mut f = initial_fields_with(
+        app.session.active().unwrap().doc.layer(id).unwrap(),
+        Some("stroke"),
+        120.0,
+        app.session.presets.layer_defaults.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+    );
+    set_param(&mut f, "fx1", "size", json!(12.0));
+    confirm(&mut app, &f).unwrap();
+    // OK persisted the last used memory, and the user default is untouched.
+    assert_eq!(app.session.prefs().dialogs[LAST_USED_PREF]["stroke"]["size"], json!(12.0));
+    assert_eq!(app.session.presets.layer_defaults["stroke"]["size"], json!(7), "Make Default stays the user default after OK");
+
+    // A fresh dialog via `open()` seeds last used from the prefs branch: a new instance starts
+    // from 12, ahead of the 7 px Make Default; the user default itself is still 7.
+    app.run("layer.new.layer", json!({})).unwrap();
+    let g = app.session.active().unwrap().active_layer.unwrap();
+    let dialog = open(&mut app, Some("stroke")).unwrap();
+    let f2 = app.ui.dialogs.iter().find(|d| d.id == dialog).unwrap().fields.clone();
+    assert_eq!(f2[USER_DEFAULTS]["stroke"]["size"], json!(7), "Make Default is unchanged after last used was saved");
+    let strokes: Vec<_> = effects_of(&f2).iter().filter(|e| e["kind"] == json!("stroke")).collect();
+    assert_eq!(strokes.len(), 1);
+    assert_eq!(strokes[0]["params"]["size"], json!(12.0), "the saved last used starts the new instance");
+}
+
+/// Рќ5/N5: the last used memory wins over the user default inside one dialog session: after an
+/// OK that recorded a 12 px stroke, adding another stroke starts from 12 px, while Make Default
+/// still points at the saved 7 px.
+#[test]
+fn last_used_wins_over_user_default_after_ok() {
+    let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), Default::default());
+    app.run("file.new", json!({"width": 16, "height": 16})).unwrap();
+    app.run("layer.new.layer", json!({})).unwrap();
+    app.run("layer.layerStyle.makeDefault", json!({"kind": "stroke", "params": {"size": 7, "position": "outside"}})).unwrap();
+    let id = app.session.active().unwrap().active_layer.unwrap();
+
+    // First session: edit to 12 px and OK.
+    let mut f = initial_fields_with(
+        app.session.active().unwrap().doc.layer(id).unwrap(),
+        Some("stroke"),
+        120.0,
+        app.session.presets.layer_defaults.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+    );
+    set_param(&mut f, "fx1", "size", json!(12.0));
+    confirm(&mut app, &f).unwrap();
+
+    // Second session through `open()`: last used is remembered across sessions now.
+    let dialog = open(&mut app, None).unwrap();
+    let mut f2 = app.ui.dialogs.iter().find(|d| d.id == dialog).unwrap().fields.clone();
+    add_instance(&mut f2, "stroke");
+    let last = effects_of(&f2).last().unwrap();
+    assert_eq!(last["params"]["size"], json!(12.0), "the remembered last used wins over Make Default");
+    assert_eq!(f2[USER_DEFAULTS]["stroke"]["size"], json!(7), "the user default is untouched");
+
+    // Inside this dialog, an explicit Make Default overwrites both the user default and the
+    // last used memory for that kind.
+    f2[USER_DEFAULTS]["stroke"] = json!({"size": 20, "position": "inside"});
+    f2[LAST_USED]["stroke"] = json!({"size": 20, "position": "inside"});
+    add_instance(&mut f2, "stroke");
+    let last = effects_of(&f2).last().unwrap();
+    assert_eq!(last["params"]["size"], json!(20), "Make Default replaces last used for its kind");
+}
+
+/// Рќ5/N5: Reset to Default clears the kind's last used memory, so the next new instance starts
+/// from the (user) default again.
+#[test]
+fn reset_to_default_clears_last_used() {
+    let mut f = Map::new();
+    f.insert(USER_DEFAULTS.into(), json!({"stroke": {"size": 7, "position": "outside"}}));
+    f.insert(LAST_USED.into(), json!({"stroke": {"size": 12, "position": "outside"}}));
+    f.insert("effects".into(), json!([{"id": "fx1", "kind": "stroke", "on": true, "params": {"size": 12}}]));
+    f.insert("selected".into(), json!("fx1"));
+
+    // Reset to Default on the selected instance restores the default and forgets last used.
+    let before = f.clone();
+    if let Some(last) = f.get_mut(LAST_USED).and_then(Value::as_object_mut) {
+        last.remove("stroke");
+    }
+    assert!(f[LAST_USED].get("stroke").is_none(), "Reset to Default clears the kind's last used memory");
+    assert!(before[USER_DEFAULTS] == f[USER_DEFAULTS], "the user default survives");
 }

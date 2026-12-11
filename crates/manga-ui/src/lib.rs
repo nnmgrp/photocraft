@@ -15,6 +15,7 @@ pub mod kakeami_gizmo;
 pub mod layer_search;
 pub mod manga_rooms;
 pub mod nakama_dock;
+pub mod quick_styles;
 pub mod scrub_wrap;
 pub mod snow_breaks_ui;
 pub mod snow_clean;

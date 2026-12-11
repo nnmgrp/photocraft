@@ -22,7 +22,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::Read;
 
-use photocraft_paint::{BrushPreset, BrushSettings, Control, ResponseCurve, TipShape};
+use photocraft_paint::{BrushPreset, BrushSettings, Control, Dynamic, GrayTile, MaskMode, Pattern, ResponseCurve, TipShape};
 
 use crate::brush_tip::png_bytes_to_stamp;
 
@@ -129,6 +129,34 @@ fn read_varint(data: &[u8], mut offset: usize) -> Result<(u64, usize), String> {
     Err("varint too long".into())
 }
 
+fn decode_utf16le(bytes: &[u8]) -> Result<String, String> {
+    if !bytes.len().is_multiple_of(2) {
+        return Err("odd UTF-16LE text length".into());
+    }
+    let units: Vec<u16> = bytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+    String::from_utf16(&units).map_err(|_| "invalid UTF-16LE text in database".to_string())
+}
+
+/// A headerless C2F page space stores some databases as UTF-8 and others as
+/// UTF-16LE (`table` = `74 00 61 00 ...`). Sniff the encoding from the zero
+/// high bytes of ASCII code units; a UTF-8 table name has none.
+fn decode_text_utf8_or_utf16le(bytes: &[u8]) -> Result<String, String> {
+    if bytes.is_empty() {
+        return Ok(String::new());
+    }
+    let even = bytes.len().is_multiple_of(2);
+    let ascii_pairs = if even { bytes.chunks_exact(2).filter(|pair| pair[0] != 0 && pair[1] == 0).count() } else { 0 };
+    let utf16_like = even && ascii_pairs.saturating_mul(2) >= bytes.len() / 2;
+    if utf16_like && let Ok(text) = decode_utf16le(bytes) {
+        return Ok(text);
+    }
+    match String::from_utf8(bytes.to_vec()) {
+        Ok(text) => Ok(text),
+        Err(_) if even => decode_utf16le(bytes),
+        Err(_) => Err("invalid UTF-8 text in database".into()),
+    }
+}
+
 impl<'a> SqliteDb<'a> {
     fn open(data: &'a [u8]) -> Result<Self, String> {
         if data.len() < SQLITE_HEADER_LEN {
@@ -178,9 +206,11 @@ impl<'a> SqliteDb<'a> {
         self.data.get(start..start.saturating_add(self.page_size)).ok_or_else(|| format!("SQLite page {page_no} is truncated"))
     }
 
-    /// Decode a TEXT payload per the header encoding (1 UTF-8, 2 UTF-16le, 3 UTF-16be).
+    /// Decode a TEXT payload per the header encoding (1 UTF-8, 2 UTF-16le, 3 UTF-16be,
+    /// 0 = headerless C2F page space: UTF-8 or UTF-16le).
     fn decode_text(&self, bytes: &[u8]) -> Result<String, String> {
         match self.text_encoding {
+            0 => decode_text_utf8_or_utf16le(bytes),
             1 => String::from_utf8(bytes.to_vec()).map_err(|_| "invalid UTF-8 text in database".to_string()),
             2 | 3 => {
                 let units: Vec<u16> = bytes
@@ -667,6 +697,7 @@ pub fn read_sut(bytes: &[u8], group: &str) -> Result<CspImport, String> {
         }
         None => HashMap::new(),
     };
+    let material_index = materials.as_ref().map(MaterialIndex::build);
     // Root/group `Node` rows carry no variant of their own; when the table also
     // holds real brush nodes, those rows must not become empty presets.
     let node_has_variant = |row: &[Value]| ["NodeVariantID", "NodeInitVariantID"].iter().any(|column| nodes.int(row, &[column]).is_some_and(|v| v > 0));
@@ -700,11 +731,29 @@ pub fn read_sut(bytes: &[u8], group: &str) -> Result<CspImport, String> {
             apply_variant_json_settings(row, variants, &mut brush, &mut size_from_variant);
         }
         let variant_row_slice = variant_row.map(|v| &**v);
-        let tip_file_data: Option<Vec<u8>> =
-            linked_material_bytes(variants.as_ref(), variant_row_slice, materials.as_ref(), &material_by_id, single_working_node);
+        let material_at = |references: &[String]| -> Option<usize> { material_index.as_ref().and_then(|index| index.find(references)) };
+        let tip_refs = variant_material_refs(variants.as_ref(), variant_row_slice, "BrushPatternImageArray");
+        let texture_refs = variant_material_refs(variants.as_ref(), variant_row_slice, "TextureImage");
+        // `DualTextureImage` has no `DualBrush` target, so only the dual pattern
+        // array is resolved.
+        let dual_refs = variant_material_refs(variants.as_ref(), variant_row_slice, "DualPatternImageArray");
+        let tip_at = material_at(&tip_refs)
+            .or_else(|| linked_material_index(variants.as_ref(), variant_row_slice, materials.as_ref(), &material_by_id, single_working_node));
+        let tip_file_data = tip_at.and_then(|at| material_bytes_at(materials.as_ref(), at));
         let blob = tip_file_data.or_else(|| direct_png_blob(variants.as_ref(), variant_row_slice));
         if let Some(data) = &blob {
             apply_embedded_tip(data, &mut brush, size_from_variant, &mut warnings);
+        }
+        if let Some(at) = material_at(&texture_refs)
+            && let Some(data) = material_bytes_at(materials.as_ref(), at)
+        {
+            apply_texture_material(&data, &mut brush, &mut warnings);
+        }
+        if brush.dual_brush.enabled
+            && let Some(at) = material_at(&dual_refs)
+            && let Some(data) = material_bytes_at(materials.as_ref(), at)
+        {
+            apply_dual_material(&data, &mut brush, &mut warnings);
         }
         let preset_name = name.take().unwrap_or_else(|| format!("CSP Brush {}", index + 1));
         presets.push(BrushPreset { name: preset_name, brush, builtin: false, group: group.to_string(), folder: Vec::new(), captures: Default::default() });
@@ -728,11 +777,18 @@ fn variant_size_px(table: &Table, row: &[Value]) -> Option<f64> {
     table.float(row, &["Size", "Diameter", "TipSize"]).filter(|v| *v > 0.0).or_else(|| table.float(row, &["Radius"]).map(|v| v * 2.0).filter(|v| *v > 0.0))
 }
 
-/// One decoded pressure `Effector`: the floor the value may fall to at zero
-/// pressure (0..1) and its response curve, when the blob stores a non-linear one.
-struct PressureEffector {
-    minimum: f32,
-    curve: Option<ResponseCurve>,
+const EFFECTOR_PRESSURE: u32 = 0x10;
+const EFFECTOR_TILT: u32 = 0x20;
+const EFFECTOR_VELOCITY: u32 = 0x40;
+const EFFECTOR_RANDOM: u32 = 0x80;
+
+/// One decoded CSP `*Effector` blob: the switched-on source mask, the per-source
+/// minimum percentages and the pressure/velocity response curves.
+struct Effector {
+    enabled: u32,
+    minimums: [i32; 5],
+    pressure_curve: Option<ResponseCurve>,
+    velocity_curve: Option<ResponseCurve>,
 }
 
 fn effector_word(blob: &[u8], at: usize) -> Option<i32> {
@@ -770,63 +826,165 @@ fn effector_curve(blob: &[u8], at: usize, len: usize) -> Option<Option<Vec<[f32;
     Some(Some(points))
 }
 
-/// Decode the pressure part of a CSP `*Effector` blob (44-byte header: available
-/// and enabled source masks, per-source minimum percentages, then the pressure
-/// and velocity curve records). `None` for anything that is not exactly that
-/// structure, or when pen pressure is not a switched-on source.
-fn effector_pressure(blob: &[u8]) -> Option<PressureEffector> {
-    if effector_word(blob, 0)? != 44 {
+fn response_curve(points: Option<Vec<[f32; 2]>>) -> Option<ResponseCurve> {
+    points.and_then(|pts| {
+        let identity = pts.iter().all(|[x, y]| (*x - *y).abs() <= 1e-6);
+        (!identity).then(|| ResponseCurve::new(&pts))
+    })
+}
+
+fn effector_fraction(value: i32) -> f32 {
+    (value.clamp(0, 100) as f32) / 100.0
+}
+
+/// Decode a CSP `*Effector` blob. The 44-byte header of older writers and the
+/// 48-byte header of current ones share the field positions: available and
+/// enabled source masks, five minimum percentages (pressure, tilt, velocity,
+/// wheel, random), the pressure and velocity curve lengths, then the curves.
+fn decode_effector(blob: &[u8]) -> Option<Effector> {
+    let header = usize::try_from(effector_word(blob, 0)?).ok()?;
+    if header != 44 && header != 48 {
         return None;
     }
-    let words: Vec<i32> = (1..11).map(|i| effector_word(blob, i * 4)).collect::<Option<Vec<_>>>()?;
-    let (available, enabled) = (words[0] as u32, words[1] as u32);
+    let available = effector_word(blob, 4)? as u32;
+    let enabled = effector_word(blob, 8)? as u32;
     if enabled & !available != 0 {
         return None;
     }
-    if words[2..7].iter().any(|minimum| !(-100..=100).contains(minimum)) {
+    let mut minimums = [0i32; 5];
+    for (index, slot) in minimums.iter_mut().enumerate() {
+        let value = effector_word(blob, (3 + index) * 4)?;
+        if !(-100..=100).contains(&value) {
+            return None;
+        }
+        *slot = value;
+    }
+    let pressure_len = usize::try_from(effector_word(blob, 8 * 4)?).ok()?;
+    let velocity_len = usize::try_from(effector_word(blob, 9 * 4)?).ok()?;
+    if header.checked_add(pressure_len)?.checked_add(velocity_len)? != blob.len() {
         return None;
     }
-    let pressure_len = usize::try_from(words[7]).ok()?;
-    let velocity_len = usize::try_from(words[8]).ok()?;
-    if 44usize.checked_add(pressure_len)?.checked_add(velocity_len)? != blob.len() {
-        return None;
-    }
-    const PRESSURE_BIT: u32 = 0x10;
-    if enabled & PRESSURE_BIT == 0 {
-        return None;
-    }
-    let points = effector_curve(blob, 44, pressure_len)?;
-    // The velocity graph must at least be a well-formed record when present.
-    let _ = effector_curve(blob, 44 + pressure_len, velocity_len)?;
-    let curve = points.and_then(|pts| {
-        let identity = pts.iter().all(|[x, y]| (*x - *y).abs() <= 1e-6);
-        (!identity).then(|| ResponseCurve::new(&pts))
-    });
-    Some(PressureEffector { minimum: (words[2].clamp(0, 100) as f32) / 100.0, curve })
+    let pressure = effector_curve(blob, header, pressure_len)?;
+    let velocity = effector_curve(blob, header.checked_add(pressure_len)?, velocity_len)?;
+    Some(Effector { enabled, minimums, pressure_curve: response_curve(pressure), velocity_curve: response_curve(velocity) })
 }
 
-fn apply_effector(table: &Table, row: &[Value], column: &str, target: &mut photocraft_paint::Dynamic) -> bool {
+impl Effector {
+    /// Apply the first switched-on source in priority order. Pressure and tilt
+    /// keep their own floors; velocity maps to stroke direction, and random
+    /// becomes a jitter with the stored minimum as its floor.
+    fn apply(&self, target: &mut Dynamic) -> bool {
+        if self.enabled & EFFECTOR_PRESSURE != 0 {
+            target.control = Control::PenPressure;
+            target.minimum = effector_fraction(self.minimums[0]);
+            if let Some(curve) = &self.pressure_curve {
+                target.curve = *curve;
+            }
+            true
+        } else if self.enabled & EFFECTOR_TILT != 0 {
+            target.control = Control::PenTilt;
+            target.minimum = effector_fraction(self.minimums[1]);
+            true
+        } else if self.enabled & EFFECTOR_VELOCITY != 0 {
+            target.control = Control::Direction;
+            target.minimum = effector_fraction(self.minimums[2]);
+            if let Some(curve) = &self.velocity_curve {
+                target.curve = *curve;
+            }
+            true
+        } else if self.enabled & EFFECTOR_RANDOM != 0 {
+            let minimum = effector_fraction(self.minimums[4]);
+            target.control = Control::Off;
+            target.minimum = minimum;
+            target.jitter = (1.0 - minimum).clamp(0.0, 1.0);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+fn apply_effector(table: &Table, row: &[Value], column: &str, target: &mut Dynamic) -> bool {
     let Some(blob) = table.value(row, &[column]).and_then(Value::as_blob) else { return false };
-    let Some(effector) = effector_pressure(blob) else { return false };
-    target.control = Control::PenPressure;
-    target.minimum = effector.minimum;
-    if let Some(curve) = effector.curve {
-        target.curve = curve;
-    }
-    true
+    let Some(effector) = decode_effector(blob) else { return false };
+    effector.apply(target)
 }
 
+fn percent_fraction(value: f64) -> f32 {
+    (value / 100.0).clamp(0.0, 1.0) as f32
+}
+
+fn signed_fraction(value: f64) -> f32 {
+    (value / 100.0).clamp(-1.0, 1.0) as f32
+}
+
+/// CSP texture and dual-brush composite mode codes → the nearest mask mode.
+/// Unknown codes fall back to Multiply rather than failing the import.
+fn csp_mask_mode(value: i64) -> MaskMode {
+    match value {
+        1 => MaskMode::Overlay,
+        2 => MaskMode::Subtract,
+        3 => MaskMode::ColorBurn,
+        4 => MaskMode::ColorDodge,
+        5 => MaskMode::Darken,
+        6 => MaskMode::LinearBurn,
+        7 => MaskMode::HardMix,
+        8 => MaskMode::LinearHeight,
+        9 => MaskMode::Height,
+        _ => MaskMode::Multiply,
+    }
+}
+
+fn dual_size_px(table: &Table, row: &[Value]) -> Option<f64> {
+    let value = table.float(row, &["DualSize"]).filter(|v| *v > 0.0)?;
+    Some(if table.int(row, &["DualSizeUnit"]) == Some(BRUSH_SIZE_UNIT_MM) { value / 25.4 * CSP_DPI } else { value })
+}
+
+/// `BrushRotationEffector` is a plain code, not a blob. The low bits are the
+/// base mode (0/1/3 = keep the stored angle); 0x10 is tilt, 0x20/0x40 are
+/// stroke direction, and 0x80 is random. 131 (0x83), 147 (0x93) and 195 (0xC3)
+/// are the observed real combinations.
+fn apply_rotation_effector(table: &Table, row: &[Value], brush: &mut BrushSettings) {
+    let Some(code) = table.int(row, &["BrushRotationEffector"]) else { return };
+    let scale = table.float(row, &["BrushRotationRandomScale"]);
+    if code & 0x10 != 0 {
+        brush.shape_dynamics.angle.control = Control::PenTilt;
+        brush.shape_dynamics.enabled = true;
+    } else if code & (0x20 | 0x40) != 0 {
+        brush.shape_dynamics.angle.control = Control::Direction;
+        brush.shape_dynamics.enabled = true;
+    } else if code & 0x80 != 0 {
+        brush.shape_dynamics.angle.control = Control::Off;
+        brush.shape_dynamics.angle.jitter = match scale {
+            Some(value) => percent_fraction(value),
+            None => 1.0,
+        };
+        brush.shape_dynamics.enabled = true;
+    }
+}
+
+// A linear sequence of independent field mappings; splitting it would obscure
+// the one-to-one CSP → `BrushSettings` correspondence.
+#[allow(clippy::cognitive_complexity)]
 fn apply_variant_settings(table: &Table, row: &[Value], brush: &mut BrushSettings, size_from_variant: &mut bool) {
     if let Some(v) = variant_size_px(table, row) {
         brush.size = (v as f32).clamp(1.0, photocraft_paint::MAX_BRUSH_SIZE);
         *size_from_variant = true;
     }
-    // `BrushInterval` is a percent of the tip size; the generic spacing columns
-    // keep the tolerant fraction/percent reading used for other sources.
-    if let Some(v) = table.float(row, &["BrushInterval"]).filter(|v| *v > 0.0) {
-        brush.spacing = ((v.clamp(0.0, 100.0) / 100.0) as f32).clamp(0.001, 10.0);
-    } else if let Some(v) = table.float(row, &["Spacing", "BrushSpacing", "Interval"]).and_then(normalized_spacing) {
-        brush.spacing = v;
+    // `BrushAutoIntervalType`: 0 = Fixed (`BrushInterval` percent), 1 = Wide,
+    // 2 = Normal, 3 = Narrow. A non-zero type must not turn a stray
+    // `BrushInterval = 0.1` into a 0.001 spacing.
+    match table.int(row, &["BrushAutoIntervalType"]) {
+        Some(1) => brush.spacing = 0.25,
+        Some(2) => brush.spacing = 0.10,
+        Some(3) => brush.spacing = 0.05,
+        _ => {
+            if let Some(v) = table.float(row, &["BrushInterval"]).filter(|v| *v > 0.0) {
+                brush.spacing = ((v.clamp(0.0, 100.0) / 100.0) as f32).clamp(0.001, 10.0);
+            } else if let Some(v) = table.float(row, &["Spacing", "BrushSpacing", "Interval"]).and_then(normalized_spacing) {
+                brush.spacing = v;
+            }
+        }
     }
     // `BrushOpacity` is stored as 0..=255; a plain `Opacity` column is the
     // tolerant fraction/percent form used by older variants.
@@ -851,10 +1009,11 @@ fn apply_variant_settings(table: &Table, row: &[Value], brush: &mut BrushSetting
     }
     let pressure_size = table
         .bool_value(row, &["PressureSize", "SizePressure", "UsePressureSize", "EnablePressureSize", "PressureToSize", "SizeWithPressure"])
-        .unwrap_or(false);
-    let pressure_opacity =
-        table.bool_value(row, &["PressureOpacity", "OpacityPressure", "UsePressureOpacity", "EnablePressureOpacity", "PressureToOpacity"]).unwrap_or(false);
-    let pressure_flow = table.bool_value(row, &["PressureFlow", "FlowPressure"]).unwrap_or(false);
+        .is_some_and(|value| value);
+    let pressure_opacity = table
+        .bool_value(row, &["PressureOpacity", "OpacityPressure", "UsePressureOpacity", "EnablePressureOpacity", "PressureToOpacity"])
+        .is_some_and(|value| value);
+    let pressure_flow = table.bool_value(row, &["PressureFlow", "FlowPressure"]).is_some_and(|value| value);
     if pressure_size {
         brush.pressure_size = true;
         brush.shape_dynamics.enabled = true;
@@ -869,8 +1028,8 @@ fn apply_variant_settings(table: &Table, row: &[Value], brush: &mut BrushSetting
         brush.transfer.enabled = true;
         brush.transfer.flow.control = Control::PenPressure;
     }
-    // The `*Effector` blobs carry the real pressure dynamics for size, opacity
-    // and thickness; a decoded pressure source overrides the plain booleans.
+    // The `*Effector` blobs carry the real source dynamics for size, opacity,
+    // thickness and flow; a decoded source overrides the plain booleans.
     if apply_effector(table, row, "BrushSizeEffector", &mut brush.shape_dynamics.size) {
         brush.pressure_size = true;
         brush.shape_dynamics.enabled = true;
@@ -882,6 +1041,123 @@ fn apply_variant_settings(table: &Table, row: &[Value], brush: &mut BrushSetting
     if apply_effector(table, row, "BrushThicknessEffector", &mut brush.shape_dynamics.roundness) {
         brush.shape_dynamics.enabled = true;
     }
+    if apply_effector(table, row, "BrushFlowEffector", &mut brush.transfer.flow) {
+        brush.transfer.enabled = true;
+    }
+    // Texture scalars. The image itself is resolved later from `TextureImage`.
+    // `TextureRotate` and `TextureStressDensity` have no field in `Texture`.
+    if let Some(v) = table.float(row, &["TextureScale2"]).filter(|v| v.is_finite() && *v > 0.0) {
+        brush.texture.scale = (v / 100.0).clamp(0.01, 10.0) as f32;
+    }
+    if let Some(v) = table.float(row, &["TextureDensity"]) {
+        brush.texture.depth = percent_fraction(v);
+    }
+    if let Some(v) = table.float(row, &["TextureBrightness"]) {
+        brush.texture.brightness = signed_fraction(v);
+    }
+    if let Some(v) = table.float(row, &["TextureContrast"]) {
+        brush.texture.contrast = signed_fraction(v);
+    }
+    if let Some(v) = table.int(row, &["TextureCompositeMode"]) {
+        brush.texture.mode = csp_mask_mode(v);
+    }
+    if let Some(v) = table.bool_value(row, &["TextureReverseDensity"]) {
+        brush.texture.invert = v;
+    }
+    if let Some(v) = table.bool_value(row, &["TextureForPlot"]) {
+        brush.texture.each_tip = v;
+    }
+    let _ = apply_effector(table, row, "TextureDensityEffector", &mut brush.texture.depth_jitter);
+
+    // Spray / Scattering.
+    if let Some(v) = table.bool_value(row, &["BrushUseSpray"]) {
+        brush.scattering.enabled = v;
+    }
+    if let Some(v) = table.float(row, &["BrushSpraySize"]).filter(|v| v.is_finite() && *v >= 0.0) {
+        let sync = table.bool_value(row, &["BrushSpraySizeSyncBrushSize"]).is_some_and(|value| value);
+        let scatter = if sync { v / 100.0 } else { v / f64::from(brush.size.max(1.0)) };
+        brush.scattering.scatter.jitter = (scatter as f32).clamp(0.0, photocraft_paint::MAX_SCATTER);
+    }
+    if let Some(v) = table.float(row, &["BrushSprayDensity"]) {
+        brush.scattering.count = (v.round().clamp(1.0, 16.0) as u32).max(1);
+    }
+    // `BrushSprayBias` is a directional bias with no `Scattering` field.
+    let _ = apply_effector(table, row, "BrushSpraySizeEffector", &mut brush.scattering.scatter);
+    let _ = apply_effector(table, row, "BrushSprayDensityEffector", &mut brush.scattering.count_jitter);
+
+    // Dual Brush.
+    if let Some(v) = table.bool_value(row, &["UseDualBrush"]) {
+        brush.dual_brush.enabled = v;
+    }
+    if let Some(v) = dual_size_px(table, row) {
+        brush.dual_brush.size = (v as f32).clamp(1.0, photocraft_paint::MAX_BRUSH_SIZE);
+    }
+    if let Some(v) = table.float(row, &["DualInterval"]).filter(|v| v.is_finite() && *v >= 0.0) {
+        brush.dual_brush.spacing = ((v / 100.0) as f32).clamp(0.01, 10.0);
+    }
+    if let Some(v) = table.float(row, &["DualThickness"]) {
+        brush.dual_brush.roundness = ((v / 100.0) as f32).clamp(0.01, 1.0);
+    }
+    if let Some(v) = table.int(row, &["DualBrushCompositeMode"]) {
+        brush.dual_brush.mode = csp_mask_mode(v);
+    }
+    if let Some(true) = table.bool_value(row, &["DualUseSpray"])
+        && let Some(size) = table.float(row, &["DualSpraySize"])
+    {
+        brush.dual_brush.scatter = ((size / 100.0) as f32).clamp(0.0, photocraft_paint::MAX_SCATTER);
+    }
+    if let Some(v) = table.float(row, &["DualSprayDensity"]) {
+        brush.dual_brush.count = (v.round().clamp(1.0, 16.0) as u32).max(1);
+    }
+    // `DualFlow` and `SyncDualBrushSize` are preset-editor state with no
+    // separate `DualBrush` field; the absolute `DualSize` above is the size
+    // `resize_with_dual_brush` then preserves at runtime.
+
+    // Color Dynamics.
+    let mut color_enabled = false;
+    if let Some(v) = table.bool_value(row, &["BrushChangePatternColor"]) {
+        brush.color_dynamics.per_tip = v;
+        color_enabled |= v;
+    }
+    if let Some(v) = table.float(row, &["BrushHueChange"]) {
+        brush.color_dynamics.hue_jitter = percent_fraction(v);
+        color_enabled |= v != 0.0;
+    }
+    if let Some(v) = table.float(row, &["BrushSaturationChange"]) {
+        brush.color_dynamics.saturation_jitter = percent_fraction(v);
+        color_enabled |= v != 0.0;
+    }
+    if let Some(v) = table.float(row, &["BrushValueChange"]) {
+        brush.color_dynamics.brightness_jitter = percent_fraction(v);
+        color_enabled |= v != 0.0;
+    }
+    if let Some(v) = table.float(row, &["BrushSubColor"]) {
+        brush.color_dynamics.fg_bg.jitter = percent_fraction(v);
+        color_enabled |= v != 0.0;
+    }
+    brush.color_dynamics.enabled = color_enabled;
+
+    // Wet / Mixer. `BrushWaterColor` is the water amount; a switched-on
+    // `BrushUseWaterColor*` without a stored amount still means full water.
+    let use_water =
+        table.bool_value(row, &["BrushUseWaterColor"]).is_some_and(|value| value) || table.bool_value(row, &["BrushUseWaterColor2"]).is_some_and(|value| value);
+    if use_water {
+        brush.mixer.wet = match table.float(row, &["BrushWaterColor"]) {
+            Some(value) if value > 0.0 => percent_fraction(value),
+            _ => 1.0,
+        };
+    }
+    if let Some(v) = table.float(row, &["BrushMixColor"]) {
+        brush.mixer.mix = percent_fraction(v);
+    }
+    if let Some(v) = table.float(row, &["BrushMixAlpha"]) {
+        brush.transfer.mix.jitter = percent_fraction(v);
+    }
+    if let Some(v) = table.bool_value(row, &["BrushUseWaterEdge"]) {
+        brush.wet_edges = v;
+    }
+
+    apply_rotation_effector(table, row, brush);
 }
 
 /// Some variants keep their settings as a JSON text/BLOB column. Parse it best-effort;
@@ -935,25 +1211,140 @@ fn material_file_bytes(table: &Table, row: &[Value]) -> Option<Vec<u8>> {
         .filter(|b| !b.is_empty())
 }
 
+const MAX_MATERIAL_REFS: usize = 64;
+const MAX_MATERIAL_REF_BYTES: usize = 4096;
+
+/// Decode the BLOB arrays CSP stores in `BrushPatternImageArray`,
+/// `TextureImage`, `DualPatternImageArray` and `DualTextureImage`:
+/// `u32be header_len (8)`, `u32be count`, then `count` records of
+/// `u32be entry_size`, `u32be ref_len_bytes`, a UTF-16LE reference path
+/// (`.:<folder>:<uuid>:data:material*.layer`) and writer-private trailer bytes.
+fn parse_material_refs(blob: &[u8]) -> Vec<String> {
+    let Some(header_len) = be_u32(blob, 0).map(|value| value as usize) else { return Vec::new() };
+    let Some(count) = be_u32(blob, 4) else { return Vec::new() };
+    if header_len < 8 || header_len > blob.len() {
+        return Vec::new();
+    }
+    let count = match usize::try_from(count) {
+        Ok(value) => value.min(MAX_MATERIAL_REFS),
+        Err(_) => MAX_MATERIAL_REFS,
+    };
+    let mut references = Vec::new();
+    let mut at = header_len;
+    for _ in 0..count {
+        let Some(entry_size) = be_u32(blob, at).map(|value| value as usize) else { break };
+        let Some(ref_len) = be_u32(blob, at + 4).map(|value| value as usize) else { break };
+        if ref_len == 0 || ref_len > MAX_MATERIAL_REF_BYTES || ref_len % 2 != 0 {
+            break;
+        }
+        let Some(ref_start) = at.checked_add(8) else { break };
+        let Some(ref_end) = ref_start.checked_add(ref_len) else { break };
+        let Some(raw) = blob.get(ref_start..ref_end) else { break };
+        if let Ok(text) = decode_utf16le(raw) {
+            let text = text.trim_matches('\0').trim();
+            if !text.is_empty() {
+                references.push(text.to_string());
+            }
+        }
+        let step = if entry_size >= 8usize.saturating_add(ref_len) && at.checked_add(entry_size).is_some_and(|end| end <= blob.len()) {
+            entry_size
+        } else {
+            8usize.saturating_add(ref_len)
+        };
+        let Some(next) = at.checked_add(step) else { break };
+        at = next;
+    }
+    references
+}
+
+/// The UUID-ish segment immediately before `data` in a material reference:
+/// `.:Paint004:<uuid>:data:material.layer` or `.:60:52:<uuid>:data:material_0.layer`.
+fn ref_uuid(reference: &str) -> Option<String> {
+    let parts: Vec<&str> = reference.trim().split(':').collect();
+    let data_at = parts.iter().position(|part| part.eq_ignore_ascii_case("data"))?;
+    let uuid = parts.get(data_at.checked_sub(1)?)?.trim();
+    (!uuid.is_empty()).then(|| uuid.to_ascii_lowercase())
+}
+
+fn ref_file_name(reference: &str) -> Option<String> {
+    let name = reference.trim().rsplit(':').next()?.trim();
+    (!name.is_empty()).then(|| name.to_ascii_lowercase())
+}
+
+/// `MaterialFile` rows indexed by `OriginalPath`, UUID and file name. The UUID
+/// is what distinguishes a tip from a texture that share `material_0.layer`.
+struct MaterialIndex {
+    by_path: HashMap<String, usize>,
+    by_uuid: HashMap<String, usize>,
+    by_name: HashMap<String, Vec<usize>>,
+}
+
+impl MaterialIndex {
+    fn build(table: &Table) -> Self {
+        let mut index = Self { by_path: HashMap::new(), by_uuid: HashMap::new(), by_name: HashMap::new() };
+        for (at, row) in table.rows.iter().enumerate() {
+            let Some(path) = table.text(row, &["OriginalPath", "Path", "MaterialPath", "FileName"]) else { continue };
+            index.by_path.entry(path.to_ascii_lowercase()).or_insert(at);
+            if let Some(uuid) = ref_uuid(&path) {
+                index.by_uuid.entry(uuid).or_insert(at);
+            }
+            if let Some(name) = ref_file_name(&path) {
+                index.by_name.entry(name).or_default().push(at);
+            }
+        }
+        index
+    }
+
+    fn find(&self, references: &[String]) -> Option<usize> {
+        for reference in references {
+            let normalized = reference.trim().to_ascii_lowercase();
+            if let Some(&at) = self.by_path.get(&normalized) {
+                return Some(at);
+            }
+            if let Some(uuid) = ref_uuid(reference)
+                && let Some(&at) = self.by_uuid.get(&uuid)
+            {
+                return Some(at);
+            }
+            if let Some(name) = ref_file_name(reference)
+                && let Some(rows) = self.by_name.get(&name)
+                && rows.len() == 1
+                && let Some(&at) = rows.first()
+            {
+                return Some(at);
+            }
+        }
+        None
+    }
+}
+
+fn variant_material_refs(variants: Option<&Table>, row: Option<&[Value]>, column: &str) -> Vec<String> {
+    let (Some(table), Some(row)) = (variants, row) else { return Vec::new() };
+    let Some(value) = table.value(row, &[column]) else { return Vec::new() };
+    match value {
+        Value::Blob(blob) => parse_material_refs(blob),
+        _ => Vec::new(),
+    }
+}
+
 /// The `MaterialFile` row linked to a variant: by an id column on either side, or — when the
 /// material is the only candidate and the preset is the only working node — by elimination
 /// (even when that node resolves to no variant row).
-fn linked_material_bytes(
+fn linked_material_index(
     variants: Option<&Table>,
     variant_row: Option<&[Value]>,
     materials: Option<&Table>,
     material_by_id: &HashMap<i64, usize>,
     single_working_node: bool,
-) -> Option<Vec<u8>> {
+) -> Option<usize> {
     let materials = materials?;
     if let (Some(variants), Some(variant_row)) = (variants, variant_row) {
         // Variant → material id columns.
         let link_candidates = ["MaterialFileID", "MaterialID", "FileID", "TipMaterialID", "BrushMaterialID", "ImageID", "MaterialFileId"];
         if let Some(id) = variants.int(variant_row, &link_candidates)
             && let Some(at) = material_by_id.get(&id).copied()
-            && let Some(row) = materials.rows.get(at)
         {
-            return material_file_bytes(materials, row);
+            return Some(at);
         }
         // Any variant id-ish column whose name mentions material/file and matches a material row.
         for (at, column) in variants.schema.columns.iter().enumerate() {
@@ -962,33 +1353,31 @@ fn linked_material_bytes(
                 continue;
             }
             let Some(id) = variant_row.get(at).and_then(Value::as_int) else { continue };
-            if let Some(row_at) = material_by_id.get(&id).copied()
-                && let Some(row) = materials.rows.get(row_at)
-                && let Some(bytes) = material_file_bytes(materials, row)
-            {
-                return Some(bytes);
+            if let Some(row_at) = material_by_id.get(&id).copied() {
+                return Some(row_at);
             }
         }
         // Material → variant id columns (reverse link).
         let variant_id = variants.int(variant_row, &["VariantID", "ID", "NodeVariantID"]);
         if let Some(variant_id) = variant_id {
-            for row in &materials.rows {
+            for (at, row) in materials.rows.iter().enumerate() {
                 let linked = materials.int(row, &["VariantID", "NodeVariantID", "InitVariantID"]);
-                if linked == Some(variant_id)
-                    && let Some(bytes) = material_file_bytes(materials, row)
-                {
-                    return Some(bytes);
+                if linked == Some(variant_id) {
+                    return Some(at);
                 }
             }
         }
     }
-    if single_working_node
-        && materials.rows.len() == 1
-        && let Some(row) = materials.rows.first()
-    {
-        return material_file_bytes(materials, row);
+    if single_working_node && materials.rows.len() == 1 {
+        return Some(0);
     }
     None
+}
+
+fn material_bytes_at(materials: Option<&Table>, at: usize) -> Option<Vec<u8>> {
+    let table = materials?;
+    let row = table.rows.get(at)?;
+    material_file_bytes(table, row)
 }
 
 /// Column names that hold a preview/thumbnail rather than the brush tip itself.
@@ -1230,18 +1619,27 @@ fn apply_tar_tip(entries: &[TarEntry<'_>], brush: &mut BrushSettings, size_from_
         .and_then(|e| embedded_png_slice(e.data).or(Some(e.data)))
         .and_then(png_to_raw_plane);
     let mut saw_c2f = false;
-    for entry in entries.iter().filter(|e| !tar_name_is_preview(&e.name)) {
-        if is_c2f_blob(entry.data) || entry.name.to_ascii_lowercase().ends_with(".layer") {
-            saw_c2f = true;
-            if let Some(plane) = decode_c2f_tip(entry.data, oracle.as_ref()) {
-                apply_raw_plane(&plane.plane, plane.inverted, brush, size_from_variant, warnings);
-                return;
-            }
+    // `catalog.zip` and `info.zip` are small C2F containers too; the real brush
+    // tip is the `data/*.layer` member. Try every explicit layer first, then
+    // other C2F members, and only then a PNG.
+    let mut c2f_candidates: Vec<&TarEntry<'_>> =
+        entries.iter().filter(|entry| !tar_name_is_preview(&entry.name) && entry.name.to_ascii_lowercase().ends_with(".layer")).collect();
+    c2f_candidates.extend(
+        entries.iter().filter(|entry| !tar_name_is_preview(&entry.name) && !entry.name.to_ascii_lowercase().ends_with(".layer") && is_c2f_blob(entry.data)),
+    );
+    for entry in c2f_candidates {
+        saw_c2f = true;
+        if let Some(plane) = decode_c2f_tip(entry.data, oracle.as_ref()) {
+            apply_raw_plane(&plane.plane, plane.inverted, brush, size_from_variant, warnings);
+            return;
         }
     }
     for entry in entries.iter().filter(|e| !tar_name_is_preview(&e.name)) {
         if entry.name.to_ascii_lowercase().ends_with(".png") && is_png_blob(entry.data) {
-            let png = embedded_png_slice(entry.data).unwrap_or(entry.data);
+            let png = match embedded_png_slice(entry.data) {
+                Some(png) => png,
+                None => entry.data,
+            };
             if apply_png_tip(png, brush, size_from_variant, warnings) {
                 return;
             }
@@ -1282,6 +1680,87 @@ fn apply_embedded_tip(data: &[u8], brush: &mut BrushSettings, size_from_variant:
     warnings.insert("a MaterialFile tip image is not a supported PNG, C2F or TAR archive; a round tip stands in".into());
 }
 
+/// Convert a decoded C2F plane to a grayscale texture tile, downsampling to
+/// [`crate::abr_map::MAX_PATTERN_EDGE`] before the u16 allocation.
+fn raw_plane_pattern(plane: &RawPlane, inverted: bool) -> GrayTile {
+    let values: Vec<f32> = plane
+        .data
+        .iter()
+        .map(|&value| {
+            let coverage = if inverted { 255 - value } else { value };
+            f32::from(coverage) / 255.0
+        })
+        .collect();
+    let (width, height, values, _) = crate::brush_tip::fit_plane(plane.width, plane.height, values, crate::abr_map::MAX_PATTERN_EDGE);
+    GrayTile { width, height, data: values.iter().map(|value| (value.clamp(0.0, 1.0) * 65535.0 + 0.5) as u16).collect() }
+}
+
+fn fit_gray_tile(tile: GrayTile, max: u32) -> GrayTile {
+    if tile.width <= max && tile.height <= max {
+        return tile;
+    }
+    let values: Vec<f32> = tile.data.iter().map(|&value| f32::from(value) / 65535.0).collect();
+    let (width, height, values, _) = crate::brush_tip::fit_plane(tile.width, tile.height, values, max);
+    GrayTile { width, height, data: values.iter().map(|value| (value.clamp(0.0, 1.0) * 65535.0 + 0.5) as u16).collect() }
+}
+
+/// Decode a `TextureImage` material as a tiled grayscale pattern. The archive
+/// member may be a C2F layer or a plain PNG; previews are never used.
+fn material_pattern_tile(data: &[u8]) -> Option<GrayTile> {
+    if is_png_blob(data) {
+        let png = embedded_png_slice(data)?;
+        let stamp = png_bytes_to_stamp(png).ok()?;
+        return Some(fit_gray_tile(stamp.tile, crate::abr_map::MAX_PATTERN_EDGE));
+    }
+    if is_c2f_blob(data) {
+        let decoded = decode_c2f_tip(data, None)?;
+        return Some(raw_plane_pattern(&decoded.plane, decoded.inverted));
+    }
+    let entries = parse_tar(data)?;
+    let mut c2f_candidates: Vec<&TarEntry<'_>> =
+        entries.iter().filter(|entry| !tar_name_is_preview(&entry.name) && entry.name.to_ascii_lowercase().ends_with(".layer")).collect();
+    c2f_candidates.extend(
+        entries.iter().filter(|entry| !tar_name_is_preview(&entry.name) && !entry.name.to_ascii_lowercase().ends_with(".layer") && is_c2f_blob(entry.data)),
+    );
+    for entry in c2f_candidates {
+        if let Some(decoded) = decode_c2f_tip(entry.data, None) {
+            return Some(raw_plane_pattern(&decoded.plane, decoded.inverted));
+        }
+    }
+    for entry in entries.iter().filter(|entry| !tar_name_is_preview(&entry.name)) {
+        if entry.name.to_ascii_lowercase().ends_with(".png") && is_png_blob(entry.data) {
+            let png = match embedded_png_slice(entry.data) {
+                Some(png) => png,
+                None => entry.data,
+            };
+            if let Ok(stamp) = png_bytes_to_stamp(png) {
+                return Some(fit_gray_tile(stamp.tile, crate::abr_map::MAX_PATTERN_EDGE));
+            }
+        }
+    }
+    None
+}
+
+fn apply_texture_material(data: &[u8], brush: &mut BrushSettings, warnings: &mut BTreeSet<String>) {
+    match material_pattern_tile(data) {
+        Some(tile) => {
+            brush.texture.pattern = Pattern::Tile(tile);
+            brush.texture.enabled = true;
+        }
+        None => {
+            warnings.insert("a Clip Studio Paint texture image could not be decoded; a procedural paper texture stands in".into());
+        }
+    }
+}
+
+fn apply_dual_material(data: &[u8], brush: &mut BrushSettings, warnings: &mut BTreeSet<String>) {
+    let mut decoded_settings = BrushSettings::default();
+    apply_embedded_tip(data, &mut decoded_settings, true, warnings);
+    if let TipShape::Sampled(tile) = decoded_settings.tip {
+        brush.dual_brush.tip = TipShape::Sampled(tile);
+    }
+}
+
 // ------------------------------------------------------------------ C2F reader
 //
 // A `.layer` member is a C2F container whose body is a page space of
@@ -1301,6 +1780,9 @@ const MAX_C2F_INFLATED: u64 = 1 << 26;
 const MAX_C2F_INFLATE_TOTAL: u64 = 64 * 1024 * 1024;
 /// Total assembled-plane byte budget across the whole `.layer`/C2F decode.
 const MAX_C2F_PLANE_TOTAL: usize = 64 * 1024 * 1024;
+/// Expanded tile-buffer budget. A 1-bit tile occupies eight times its stored
+/// bytes once expanded to an 8-bit cover plane, so it is charged that way.
+const MAX_C2F_TILE_TOTAL: usize = 64 * 1024 * 1024;
 /// Upper bound on the number of planes assembled for a whole `.layer`.
 const MAX_C2F_PLANES: usize = 16;
 /// Upper bound on plane-assembly attempts across a whole `.layer`.
@@ -1353,14 +1835,7 @@ impl<'a> HeaderlessDb<'a> {
     }
 
     fn local_payload_len(&self, payload_len: usize) -> usize {
-        let usable = self.page_size;
-        let x = usable.saturating_sub(35);
-        if payload_len <= x {
-            return payload_len;
-        }
-        let m = ((usable.saturating_sub(12)) * 32 / 255).saturating_sub(23);
-        let k = m + ((payload_len.saturating_sub(m)) % (usable.saturating_sub(4).max(1)));
-        if k <= x { k } else { m }
+        headerless_local_payload_len(self.page_size, payload_len)
     }
 
     /// `(payload length, payload data start)` of a leaf cell, without copying.
@@ -1393,7 +1868,7 @@ impl<'a> HeaderlessDb<'a> {
     }
 
     fn record_values(&self, payload: &[u8]) -> Option<Vec<Value>> {
-        let db = SqliteDb { data: &[], page_size: self.page_size, usable_size: self.page_size, page_count: 0, text_encoding: 1 };
+        let db = SqliteDb { data: &[], page_size: self.page_size, usable_size: self.page_size, page_count: 0, text_encoding: 0 };
         db.decode_record(payload).ok()
     }
 
@@ -1524,14 +1999,95 @@ struct C2fTile {
     px: Vec<u8>,
 }
 
-fn c2f_tile(segment: &[u8], tw: u32, th: u32, plane: usize) -> Option<C2fTile> {
+/// One plane grid of a C2F `BlockData` blob. Tile lookup is a `HashMap` so a
+/// block with many tiles is assembled in linear time, not `O(n²)`.
+#[derive(Default)]
+struct C2fGrid {
+    tiles: Vec<(u32, C2fTile)>,
+    positions: HashMap<u32, usize>,
+}
+
+#[derive(Default)]
+struct C2fGrids {
+    grids: Vec<C2fGrid>,
+    by_plane: HashMap<usize, usize>,
+}
+
+impl C2fGrids {
+    fn insert(&mut self, plane: usize, index: u32, tile: C2fTile) {
+        let at = match self.by_plane.get(&plane).copied() {
+            Some(at) => at,
+            None => {
+                let at = self.grids.len();
+                self.grids.push(C2fGrid::default());
+                self.by_plane.insert(plane, at);
+                at
+            }
+        };
+        let Some(grid) = self.grids.get_mut(at) else { return };
+        match grid.positions.get(&index).copied() {
+            Some(pos) => {
+                if let Some(slot) = grid.tiles.get_mut(pos) {
+                    *slot = (index, tile);
+                }
+            }
+            None => {
+                let pos = grid.tiles.len();
+                grid.tiles.push((index, tile));
+                grid.positions.insert(index, pos);
+            }
+        }
+    }
+
+    fn into_planes(self) -> Vec<Vec<(u32, C2fTile)>> {
+        self.grids
+            .into_iter()
+            .map(|mut grid| {
+                grid.tiles.sort_by_key(|(index, _)| *index);
+                grid.tiles
+            })
+            .collect()
+    }
+}
+
+/// The plane byte size of one block. `Attribute` normally names it, but newer
+/// CSP writers leave that parameter at 0 and only the chunk header states the
+/// uncompressed size; derive the size from the declared tile geometry instead
+/// of guessing.
+fn c2f_plane_bytes(hint: usize, uncompressed: usize, area: usize) -> Option<usize> {
+    if uncompressed == 0 || area == 0 {
+        return None;
+    }
+    let geometry = |plane: usize| plane == area || (area.is_multiple_of(8) && plane == area / 8);
+    if hint > 0 && hint <= uncompressed && uncompressed.is_multiple_of(hint) && geometry(hint) {
+        return Some(hint);
+    }
+    if uncompressed.is_multiple_of(area) {
+        return Some(area);
+    }
+    if area.is_multiple_of(8) && uncompressed.is_multiple_of(area / 8) {
+        return Some(area / 8);
+    }
+    None
+}
+
+/// Decode one tile. `remaining_tile_bytes` is charged the expanded buffer size:
+/// a 1-bit tile is expanded eight times into an 8-bit cover plane, and that
+/// amplification must count against the whole-layer memory budget.
+fn c2f_tile(segment: &[u8], tw: u32, th: u32, plane: usize, remaining_tile_bytes: &mut usize) -> Option<C2fTile> {
     let area = u64::from(tw) * u64::from(th);
     if area == 0 {
         return None;
     }
     let bits = plane as u64 * 8 / area;
     if bits == 8 && plane as u64 == area {
-        return Some(C2fTile { width: tw, height: th, px: segment.get(..plane)?.to_vec() });
+        let needed = usize::try_from(area).ok()?;
+        if needed > *remaining_tile_bytes {
+            return None;
+        }
+        let px = segment.get(..plane)?.to_vec();
+        *remaining_tile_bytes = remaining_tile_bytes.saturating_sub(needed);
+        return Some(C2fTile { width: tw, height: th, px });
     }
     if bits == 1 && th > 0 && plane.is_multiple_of(th as usize) {
         let (tw_usize, th_usize) = (tw as usize, th as usize);
@@ -1539,7 +2095,11 @@ fn c2f_tile(segment: &[u8], tw: u32, th: u32, plane: usize) -> Option<C2fTile> {
         if stride.checked_mul(8).is_none_or(|bits| bits < tw_usize) {
             return None;
         }
-        let mut px = vec![0u8; tw_usize.checked_mul(th_usize)?];
+        let needed = tw_usize.checked_mul(th_usize)?;
+        if needed > *remaining_tile_bytes {
+            return None;
+        }
+        let mut px = vec![0u8; needed];
         for y in 0..th_usize {
             let row = segment.get(y * stride..y * stride + stride)?;
             for x in 0..tw_usize {
@@ -1547,12 +2107,13 @@ fn c2f_tile(segment: &[u8], tw: u32, th: u32, plane: usize) -> Option<C2fTile> {
                 px[y * tw_usize + x] = bit * 255;
             }
         }
+        *remaining_tile_bytes = remaining_tile_bytes.saturating_sub(needed);
         return Some(C2fTile { width: tw, height: th, px });
     }
     None
 }
 
-fn collect_c2f_tiles(body: &[u8], plane: usize, grids: &mut Vec<(usize, Vec<(u32, C2fTile)>)>, inflate_budget: &mut u64) {
+fn collect_c2f_tiles(body: &[u8], plane_hint: usize, grids: &mut C2fGrids, inflate_budget: &mut u64, tile_budget: &mut usize) {
     if body.len() < 32 || body[28] != 0x78 || (u32::from(body[28]) * 256 + u32::from(body[29])) % 31 != 0 {
         return;
     }
@@ -1569,29 +2130,26 @@ fn collect_c2f_tiles(body: &[u8], plane: usize, grids: &mut Vec<(usize, Vec<(u32
     if u64::from(uncompressed) > *inflate_budget || u64::from(uncompressed) > MAX_C2F_INFLATED {
         return;
     }
-    let end = 28usize.saturating_add(clen as usize).min(body.len());
-    let Some(raw) = inflate_bounded(body.get(28..end).unwrap_or(&[]), inflate_budget) else { return };
-    if raw.len() < plane || plane == 0 {
+    let Some(clen) = usize::try_from(clen).ok() else { return };
+    let Some(end) = 28usize.checked_add(clen) else { return };
+    let Some(compressed) = body.get(28..end) else { return };
+    let Some(raw) = inflate_bounded(compressed, inflate_budget) else { return };
+    let uncompressed = match usize::try_from(uncompressed) {
+        Ok(value) => value,
+        Err(_) => return,
+    };
+    let Some(area) = (tw as usize).checked_mul(th as usize) else { return };
+    let Some(plane) = c2f_plane_bytes(plane_hint, uncompressed, area) else { return };
+    if plane == 0 || raw.len() < plane {
         return;
     }
-    let count = (uncompressed as usize / plane).clamp(1, 4);
+    let count = (uncompressed / plane).clamp(1, 4);
     for plane_index in 0..count {
         let Some(start) = plane_index.checked_mul(plane) else { break };
         let Some(end) = start.checked_add(plane) else { break };
         let Some(segment) = raw.get(start..end) else { break };
-        let Some(tile) = c2f_tile(segment, tw, th, plane) else { continue };
-        let at = match grids.iter().position(|(p, _)| *p == plane_index) {
-            Some(at) => at,
-            None => {
-                grids.push((plane_index, Vec::new()));
-                grids.len() - 1
-            }
-        };
-        let slot = &mut grids[at].1;
-        match slot.iter_mut().find(|(i, _)| *i == index) {
-            Some(existing) => existing.1 = tile,
-            None => slot.push((index, tile)),
-        }
+        let Some(tile) = c2f_tile(segment, tw, th, plane, tile_budget) else { continue };
+        grids.insert(plane_index, index, tile);
     }
 }
 
@@ -1660,11 +2218,12 @@ fn planes_from_block_data(
     params: (u32, u32, u32, u32, usize),
     block_data: &[u8],
     inflate_budget: &mut u64,
+    tile_budget: &mut usize,
     remaining_plane_bytes: &mut usize,
     remaining_attempts: &mut usize,
 ) -> Vec<RawPlane> {
     let (width, height, cols, rows, plane_bytes) = params;
-    let mut grids: Vec<(usize, Vec<(u32, C2fTile)>)> = Vec::new();
+    let mut grids = C2fGrids::default();
     let mut offset = 0usize;
     while offset + 8 <= block_data.len() {
         let Some(size) = be_u32(block_data, offset).map(|v| v as usize) else { break };
@@ -1678,16 +2237,16 @@ fn planes_from_block_data(
             break;
         }
         if name_end <= offset + size {
-            collect_c2f_tiles(&block_data[name_end..offset + size], plane_bytes, &mut grids, inflate_budget);
+            collect_c2f_tiles(&block_data[name_end..offset + size], plane_bytes, &mut grids, inflate_budget, tile_budget);
         }
         offset += size;
     }
     let mut planes = Vec::new();
-    for (_, tiles) in &grids {
+    for tiles in grids.into_planes() {
         if *remaining_attempts == 0 || *remaining_plane_bytes == 0 {
             break;
         }
-        if let Some(plane) = assemble_c2f_plane(tiles, width, height, cols, rows, remaining_plane_bytes, remaining_attempts) {
+        if let Some(plane) = assemble_c2f_plane(&tiles, width, height, cols, rows, remaining_plane_bytes, remaining_attempts) {
             planes.push(plane);
         }
     }
@@ -1741,6 +2300,7 @@ fn planes_for_grid(
     page_size: usize,
     payload_budget: &mut u64,
     inflate_budget: &mut u64,
+    tile_budget: &mut usize,
     remaining_plane_bytes: &mut usize,
     remaining_attempts: &mut usize,
 ) -> Option<Vec<RawPlane>> {
@@ -1761,14 +2321,174 @@ fn planes_for_grid(
             let blobs: Vec<&[u8]> = row.iter().filter_map(Value::as_blob).collect();
             let Some(params) = blobs.iter().find_map(|blob| attribute_params(blob)) else { continue };
             for blob in &blobs {
-                planes.extend(planes_from_block_data(params, blob, inflate_budget, remaining_plane_bytes, remaining_attempts));
-                if planes.len() >= MAX_C2F_PLANES || *payload_budget == 0 || *inflate_budget == 0 || *remaining_plane_bytes == 0 || *remaining_attempts == 0 {
+                planes.extend(planes_from_block_data(params, blob, inflate_budget, tile_budget, remaining_plane_bytes, remaining_attempts));
+                if planes.len() >= MAX_C2F_PLANES
+                    || *payload_budget == 0
+                    || *inflate_budget == 0
+                    || *tile_budget == 0
+                    || *remaining_plane_bytes == 0
+                    || *remaining_attempts == 0
+                {
                     break 'roots;
                 }
             }
         }
     }
     (!planes.is_empty()).then_some(planes)
+}
+
+/// Bounds for the signature-based page-space locator.
+const MAX_C2F_GRID_SIGNATURES: usize = 16;
+const MAX_C2F_GRID_CANDIDATES: usize = 8;
+const C2F_GRID_PAGE_SIZES: [usize; 8] = [1024, 2048, 4096, 8192, 16384, 32768, 65536, 512];
+
+fn find_subslice(haystack: &[u8], needle: &[u8], from: usize) -> Option<usize> {
+    if needle.is_empty() || from >= haystack.len() {
+        return None;
+    }
+    haystack.get(from..)?.windows(needle.len()).position(|window| window == needle).map(|at| at + from)
+}
+
+fn last_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() {
+        return None;
+    }
+    let mut at = 0usize;
+    let mut last = None;
+    while let Some(found) = find_subslice(haystack, needle, at) {
+        last = Some(found);
+        at = found.saturating_add(1);
+    }
+    last
+}
+
+/// The part of a `.layer` that may hold the SQLite page space: signatures in
+/// the trailing `Scenario` / `TAIL` appendices must not invent a grid.
+fn c2f_scan_end(data: &[u8]) -> usize {
+    let mut end = data.len();
+    if let Some(tail) = last_subslice(data, b"TAIL") {
+        end = end.min(tail);
+    }
+    if let Some(scenario) = find_subslice(data, b"Scenario", 4096) {
+        end = end.min(scenario);
+    }
+    end.max(1)
+}
+
+fn headerless_local_payload_len(page_size: usize, payload_len: usize) -> usize {
+    let x = page_size.saturating_sub(35);
+    if payload_len <= x {
+        return payload_len;
+    }
+    let m = page_size.saturating_sub(12).saturating_mul(32) / 255;
+    let m = m.saturating_sub(23);
+    let k = m.saturating_add(payload_len.saturating_sub(m) % page_size.saturating_sub(4).max(1));
+    if k <= x { k } else { m }
+}
+
+/// Whether `page_start` is a plausible leaf B-tree page whose local cell payload
+/// covers the `CREATE TABLE` signature at `signature`.
+fn page_contains_signature(data: &[u8], page_start: usize, page_size: usize, signature: usize, signature_len: usize) -> bool {
+    let Some(page_end) = page_start.checked_add(page_size) else { return false };
+    let Some(page) = data.get(page_start..page_end) else { return false };
+    let kind = match page.first() {
+        Some(&kind) => kind,
+        None => return false,
+    };
+    let header = match kind {
+        0x0d => 8usize,
+        _ => return false,
+    };
+    let Some(cell_count) = be_u16(page, 3) else { return false };
+    let cell_count = usize::from(cell_count);
+    if cell_count > (page_size.saturating_sub(header)) / 2 {
+        return false;
+    }
+    let Some(content) = be_u16(page, 5) else { return false };
+    let content = usize::from(content);
+    if content != 0 && !(header..=page_size).contains(&content) {
+        return false;
+    }
+    for i in 0..cell_count.min(256) {
+        let Some(ptr_at) = header.checked_add(i.saturating_mul(2)) else { continue };
+        let Some(cell_offset) = be_u16(page, ptr_at).map(usize::from) else { continue };
+        if cell_offset < header || cell_offset >= page_size {
+            continue;
+        }
+        let Some(cell) = page.get(cell_offset..) else { continue };
+        let Ok((payload_len, after_len)) = read_varint(cell, 0) else { continue };
+        let Ok((_, after_rowid)) = read_varint(cell, after_len) else { continue };
+        let Ok(payload_len) = usize::try_from(payload_len) else { continue };
+        let Some(payload_start) = cell_offset.checked_add(after_rowid) else { continue };
+        let local = headerless_local_payload_len(page_size, payload_len);
+        let Some(payload_end) = payload_start.checked_add(local) else { continue };
+        let Some(signature_end) = signature.checked_add(signature_len) else { continue };
+        if signature >= page_start.saturating_add(payload_start) && signature_end <= page_start.saturating_add(payload_end) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Find `(base, page_size)` candidates from the real `sqlite_master` page instead
+/// of brute-forcing every base below 4096. A `CREATE TABLE` signature is located
+/// in UTF-8 and UTF-16LE, then the leaf page around it yields the page space base
+/// (`page_start % page_size`) and the page size. Candidates are validated by the
+/// caller through the normal B-tree/root walk.
+fn locate_page_space(data: &[u8]) -> Vec<(usize, usize)> {
+    let scan_end = c2f_scan_end(data);
+    let scan = match data.get(..scan_end) {
+        Some(scan) => scan,
+        None => data,
+    };
+    let mut utf16 = Vec::with_capacity(24);
+    for unit in "CREATE TABLE".encode_utf16() {
+        utf16.extend_from_slice(&unit.to_le_bytes());
+    }
+    let needles: [&[u8]; 2] = [b"CREATE TABLE", &utf16];
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    for needle in needles {
+        let mut from = 0usize;
+        let mut found = 0usize;
+        while found < MAX_C2F_GRID_SIGNATURES {
+            let Some(signature) = find_subslice(scan, needle, from) else { break };
+            found += 1;
+            from = signature.saturating_add(needle.len().max(1));
+            for page_size in C2F_GRID_PAGE_SIZES {
+                if page_size > data.len() {
+                    continue;
+                }
+                let window = page_size.min(4096);
+                let lo = signature.saturating_sub(window.saturating_sub(1));
+                for page_start in (lo..=signature).rev() {
+                    if !page_contains_signature(data, page_start, page_size, signature, needle.len()) {
+                        continue;
+                    }
+                    let base = page_start % page_size;
+                    if base.checked_add(page_size).is_none_or(|end| end > data.len()) {
+                        continue;
+                    }
+                    let candidate = (base, page_size);
+                    if !out.contains(&candidate) {
+                        out.push(candidate);
+                    }
+                    break;
+                }
+                if out.len() >= MAX_C2F_GRID_CANDIDATES {
+                    break;
+                }
+            }
+            if out.len() >= MAX_C2F_GRID_CANDIDATES {
+                break;
+            }
+        }
+    }
+    // A signature can be consistent with several page sizes (a 4 KiB page also
+    // looks like four 1 KiB pages). Rank the candidates by how much of the page
+    // space forms plausible B-trees, so the real grid is tried first.
+    let mut scored: Vec<(usize, (usize, usize))> = out.into_iter().map(|candidate| (grid_score(data, candidate.0, candidate.1), candidate)).collect();
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.1.cmp(&a.1.1)));
+    scored.into_iter().map(|(_, candidate)| candidate).collect()
 }
 
 fn grid_score(data: &[u8], base: usize, page_size: usize) -> usize {
@@ -1794,21 +2514,34 @@ fn grid_score(data: &[u8], base: usize, page_size: usize) -> usize {
 fn c2f_planes(data: &[u8]) -> Option<Vec<RawPlane>> {
     // One set of ceilings for the whole `.layer`: the fast grid and every
     // fallback candidate share these, so a hostile file cannot spend a fresh
-    // 64 MiB payload/inflate/plane budget per candidate.
+    // 64 MiB payload/inflate/tile/plane budget per candidate.
     let mut payload_budget = MAX_HEADERLESS_TOTAL_BYTES;
     let mut inflate_budget = MAX_C2F_INFLATE_TOTAL;
+    let mut tile_budget = MAX_C2F_TILE_TOTAL;
     let mut remaining_plane_bytes = MAX_C2F_PLANE_TOTAL;
     let mut remaining_attempts = MAX_C2F_ASSEMBLE_ATTEMPTS;
+    let mut tried: HashSet<(usize, usize)> = HashSet::new();
     let mut run_grid = |base: usize, page_size: usize| {
-        planes_for_grid(data, base, page_size, &mut payload_budget, &mut inflate_budget, &mut remaining_plane_bytes, &mut remaining_attempts)
+        planes_for_grid(data, base, page_size, &mut payload_budget, &mut inflate_budget, &mut tile_budget, &mut remaining_plane_bytes, &mut remaining_attempts)
     };
     if let Some(planes) = run_grid(C2F_FAST_BASE, C2F_FAST_PAGE) {
         return Some(planes);
     }
-    // Score the scan on a bounded prefix: the alignment repeats across the
-    // whole page space, so a few hundred KiB decide it. The number of scored
-    // (base, page_size) combinations is capped, and only the best few
-    // candidates get a full decode attempt below.
+    tried.insert((C2F_FAST_BASE, C2F_FAST_PAGE));
+    // The signature-derived grids come first: they skip the blind 0..4096 base
+    // sweep and are the only way to find a page space whose schema page lives
+    // past the old scan window.
+    for (base, page_size) in locate_page_space(data) {
+        if !tried.insert((base, page_size)) {
+            continue;
+        }
+        if let Some(planes) = run_grid(base, page_size) {
+            return Some(planes);
+        }
+    }
+    // Last resort: score a bounded prefix and try the best few grids. This
+    // keeps older/unknown writers (whose schema text does not match a known
+    // signature) working. The number of scored combinations is capped.
     let window = &data[..data.len().min(MAX_FALLBACK_SCORE_BYTES + 4096)];
     let mut candidates: Vec<(usize, usize, usize)> = Vec::new();
     let mut score_calls = 0usize;
@@ -1830,6 +2563,9 @@ fn c2f_planes(data: &[u8]) -> Option<Vec<RawPlane>> {
     }
     candidates.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
     for (_, base, page_size) in candidates.into_iter().take(8) {
+        if !tried.insert((base, page_size)) {
+            continue;
+        }
         if let Some(planes) = run_grid(base, page_size) {
             return Some(planes);
         }
@@ -1894,7 +2630,18 @@ fn decode_c2f_tip(data: &[u8], oracle: Option<&RawPlane>) -> Option<DecodedPlane
         }
         let (diff, inverted, index) = best?;
         if diff > C2F_MAX_DIFF {
-            return None;
+            // The shipped thumbnail may have a different aspect ratio from the
+            // actual plane (a 240x240 preview of a 23x2511 strip). It still
+            // grades polarity, but its shape must not veto a decoded plane.
+            let ratio = {
+                let plane = planes.get(index)?;
+                let oracle_ratio = oracle.width.max(1) as f32 / oracle.height.max(1) as f32;
+                let plane_ratio = plane.width.max(1) as f32 / plane.height.max(1) as f32;
+                (oracle_ratio / plane_ratio).max(plane_ratio / oracle_ratio)
+            };
+            if ratio <= 2.0 {
+                return None;
+            }
         }
         // Move the chosen plane out instead of cloning its pixel buffer.
         if index >= planes.len() {

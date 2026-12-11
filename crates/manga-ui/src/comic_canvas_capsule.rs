@@ -24,7 +24,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::comic_screentone_panel::{
-    ScreentoneTargetInfo, ScreentoneUi, apply_lpi, apply_mode, apply_spacing_x, freeze_layer_command, lpi_from_spacing, set_link_xy, sync_spec_command,
+    ScreentoneTargetInfo, ScreentoneUi, apply_lpi, apply_mode, apply_spacing_x, apply_spacing_y, freeze_layer_command, lpi_from_spacing, set_link_xy,
+    sync_spec_command,
 };
 use crate::theme::Tokens;
 use crate::{BridgeDocId, OutCommand};
@@ -452,6 +453,20 @@ fn draw_screentone(ui: &mut Ui, screentone: &mut ScreentoneUi, view: &CapsuleVie
         apply_spacing_x(&mut screentone.spec, screentone.link_spacing_xy, spacing_x);
         changed = true;
     }
+    // A compact `Y:` field right between `Spacing X` and `X=Y` when the axes are unlinked, so
+    // the vertical step can be edited from the capsule without turning the lock on.
+    if !screentone.link_spacing_xy {
+        let spacing_y_label = ui.label(format!("{}:", tl!("Spacing Y")));
+        let mut spacing_y = screentone.spec.spacing_y;
+        if ui
+            .add(DragValue::new(&mut spacing_y).speed(0.25).range(1.0..=2000.0).clamp_existing_to_range(false).suffix("px"))
+            .labelled_by(spacing_y_label.id)
+            .changed()
+        {
+            apply_spacing_y(&mut screentone.spec, screentone.link_spacing_xy, spacing_y);
+            changed = true;
+        }
+    }
     ui.horizontal(|ui| {
         let mut linked = screentone.link_spacing_xy;
         if ui.checkbox(&mut linked, "🔗 X=Y").on_hover_text(tl!("Link X=Y")).changed() {
@@ -488,6 +503,14 @@ fn draw_screentone(ui: &mut Ui, screentone: &mut ScreentoneUi, view: &CapsuleVie
         push_sync(screentone, view, out);
     }
     ui.separator();
+    let gizmo_visible = !screentone.gizmo_hidden;
+    if ui
+        .selectable_label(gizmo_visible, tl!("Gizmo"))
+        .on_hover_text(tl!("Show or hide the on-canvas screentone gizmo (the Grid | Grad wheel); Esc hides it"))
+        .clicked()
+    {
+        screentone.gizmo_hidden = !screentone.gizmo_hidden;
+    }
     if ui.button(tl!("Sync")).on_hover_text(tl!("Restyle the active tone layer with these settings")).clicked() {
         push_sync(screentone, view, out);
     }

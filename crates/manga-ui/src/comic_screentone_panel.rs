@@ -83,6 +83,11 @@ pub struct ScreentoneUi {
     /// with no gradient is effectively `Grid`.
     #[serde(skip)]
     pub gizmo_mode: ScreentoneGizmoMode,
+    /// Mirror of `ScreentoneGizmoState::hidden` for the capsule/panel toggle button: the host
+    /// copies it onto the gizmo after the panel/capsule draws. `true` = the on-canvas gizmo is
+    /// hidden (`Esc`, `Ctrl+H`/Extras off, or this very toggle).
+    #[serde(skip)]
+    pub gizmo_hidden: bool,
 }
 
 /// Which set of on-canvas handles is interactive right now.
@@ -121,6 +126,7 @@ impl Default for ScreentoneUi {
             doc_dpi: 600.0,
             synced_layer_id: None,
             gizmo_mode: ScreentoneGizmoMode::default(),
+            gizmo_hidden: false,
         }
     }
 }
@@ -131,15 +137,18 @@ impl ScreentoneUi {
         if self.doc_dpi.is_finite() && self.doc_dpi > 0.0 { self.doc_dpi } else { 600.0 }
     }
 
-    /// Resets the `X=Y` lock from a newly selected screentone layer once per layer, so a manual
+    /// Refreshes the `X=Y` lock from a newly selected screentone layer once per layer, so a manual
     /// click on the lock survives every frame on the same layer.
+    ///
+    /// `None` (e.g. the capsule calling with no active tone) leaves the remembered layer alone:
+    /// resetting it would make the next `Some(same layer)` look like a new layer and re-link the
+    /// axes from the spec, clobbering a manual `X=Y` unlock every frame both UIs run.
     pub fn sync_lock_to_layer(&mut self, target: Option<&ScreentoneTargetInfo>) {
-        let key = target.map(|target| (target.doc_id, target.layer_id));
-        if self.synced_layer_id != key {
-            self.synced_layer_id = key;
-            if let Some(target) = target {
-                self.link_spacing_xy = (target.spec.spacing_x - target.spec.spacing_y).abs() < 0.01;
-            }
+        let Some(target) = target else { return };
+        let key = (target.doc_id, target.layer_id);
+        if self.synced_layer_id != Some(key) {
+            self.synced_layer_id = Some(key);
+            self.link_spacing_xy = (target.spec.spacing_x - target.spec.spacing_y).abs() < 0.01;
         }
     }
 }
@@ -918,6 +927,17 @@ fn draw_action_buttons(ui: &mut egui::Ui, st: &mut ScreentoneUi, can_freeze: boo
         }
         ui.add(egui::TextEdit::singleline(&mut st.name).hint_text(tl!("Pattern Name")).desired_width(116.0));
     });
+    ui.add_space(2.0);
+    ui.horizontal_wrapped(|ui| {
+        let gizmo_visible = !st.gizmo_hidden;
+        if ui
+            .selectable_label(gizmo_visible, tl!("Gizmo"))
+            .on_hover_text(tl!("Show or hide the on-canvas screentone gizmo (the Grid | Grad wheel); Esc hides it"))
+            .clicked()
+        {
+            st.gizmo_hidden = !st.gizmo_hidden;
+        }
+    });
     ActionButtons { action, freeze_clicked }
 }
 
@@ -1504,6 +1524,51 @@ mod tests {
         let mut link = false;
         set_link_xy(&mut aligned, &mut link, true);
         assert_eq!((aligned.spacing_x, aligned.spacing_y), (9.0, 9.0));
+    }
+
+    #[test]
+    fn a_manual_unlink_survives_none_same_layer_round_trips() {
+        let mut st = ScreentoneUi::default();
+        st.spec.spacing_x = 8.0;
+        st.spec.spacing_y = 8.0;
+        st.link_spacing_xy = true;
+        let active = ScreentoneTargetInfo { doc_id: crate::BridgeDocId(7), layer_id: photocraft_doc::LayerId(3), spec: st.spec.clone() };
+        // The layer is established once; then the user clicks `X=Y` off.
+        st.sync_lock_to_layer(Some(&active));
+        st.link_spacing_xy = false;
+        // Every frame the panel and the capsule run `None -> Some(same layer)`; the locked-off
+        // state must survive instead of being re-derived from the equal spec.
+        for _ in 0..3 {
+            st.sync_lock_to_layer(None);
+            st.sync_lock_to_layer(Some(&active));
+            assert!(!st.link_spacing_xy, "a None round-trip on the same layer must not re-link");
+        }
+        // A genuinely different layer re-derives the lock from its own spec.
+        let different = ScreentoneTargetInfo {
+            doc_id: crate::BridgeDocId(7),
+            layer_id: photocraft_doc::LayerId(4),
+            spec: ScreentoneSpec { spacing_x: 10.0, spacing_y: 14.0, ..ScreentoneSpec::default() },
+        };
+        st.sync_lock_to_layer(Some(&different));
+        assert!(!st.link_spacing_xy, "a different unlinked layer keeps the lock off");
+        let equal = ScreentoneTargetInfo {
+            doc_id: crate::BridgeDocId(7),
+            layer_id: photocraft_doc::LayerId(5),
+            spec: ScreentoneSpec { spacing_x: 6.0, spacing_y: 6.0, ..ScreentoneSpec::default() },
+        };
+        st.sync_lock_to_layer(Some(&equal));
+        assert!(st.link_spacing_xy, "a different equal-spacing layer turns the lock on");
+    }
+
+    #[test]
+    fn unlinked_apply_spacing_edits_keep_the_axes_independent() {
+        let mut spec = ScreentoneSpec { spacing_x: 8.0, spacing_y: 8.0, ..ScreentoneSpec::default() };
+        apply_spacing_x(&mut spec, false, 40.0);
+        assert_eq!(spec.spacing_x, 40.0);
+        assert_eq!(spec.spacing_y, 8.0, "Y must not follow X while unlinked");
+        apply_spacing_y(&mut spec, false, 15.0);
+        assert_eq!(spec.spacing_x, 40.0, "X must not follow Y while unlinked");
+        assert_eq!(spec.spacing_y, 15.0);
     }
 
     #[test]

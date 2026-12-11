@@ -699,6 +699,9 @@ mod native {
         // tone layer once, never a manual click on the same layer.
         app.manga.ui.screentone_ui.doc_dpi = app.session.active().map_or(72.0, |st| st.doc.resolution_dpi.max(1.0));
         app.manga.ui.screentone_ui.sync_lock_to_layer(target.as_ref());
+        // The panel's Gizmo toggle starts from the gizmo's own hidden state, and writes back any
+        // click (Esc happens earlier in the frame, so the button must reflect it).
+        app.manga.ui.screentone_ui.gizmo_hidden = app.manga.ui.screentone_gizmo.hidden;
         let mut pat_opts: Vec<(String, String)> = Vec::new();
         for pat in &app.session.patterns.items {
             if !pat_opts.iter().any(|(id, _)| id == &pat.id) {
@@ -717,6 +720,7 @@ mod native {
         if out.detach_gizmo {
             app.manga.ui.screentone_gizmo.detach();
         }
+        app.manga.ui.screentone_gizmo.hidden = app.manga.ui.screentone_ui.gizmo_hidden;
         let doc_id = app.session.active().map(|st| BridgeDocId(st.doc.id.0));
         let last = dispatch_commands(app, out.commands);
         if out.expect_new_layer_bind
@@ -1342,7 +1346,7 @@ mod native {
     /// so the stale raster cache is replaced by the live gizmo overlay (0 CPU raster during drag).
     pub fn screentone_display_doc(app: &PhotocraftApp, idx: usize) -> Option<(Arc<Document>, u64)> {
         let seam = app.session.seam_flags();
-        if !seam.canvas_gizmos || app.session.active_index() != Some(idx) {
+        if !seam.canvas_gizmos || !app.ui.view.extras || app.session.active_index() != Some(idx) {
             return None;
         }
         let st = app.session.documents().get(idx)?;
@@ -1360,7 +1364,7 @@ mod native {
     /// Refreshes the screentone live drag preview texture when handles move.
     pub fn screentone_refresh_preview(app: &mut PhotocraftApp, ctx: &egui::Context, xf: &ViewXform, output: Option<u32>) {
         let seam = app.session.seam_flags();
-        if !seam.canvas_gizmos {
+        if !seam.canvas_gizmos || !app.ui.view.extras {
             return;
         }
         let Some(st) = app.session.active() else {
@@ -1431,7 +1435,7 @@ mod native {
         }
         let Some(xf) = ViewXform::active(app) else { return };
         let mxf = to_manga_xf(&xf);
-        let panel_showing = is_panel_active(app, "screentone") || app.active_tool() == Tool::Screentone;
+        let panel_showing = (is_panel_active(app, "screentone") || app.active_tool() == Tool::Screentone) && app.ui.view.extras;
         let Some(st) = app.session.active() else { return };
         let doc = st.doc.clone();
         let doc_id = BridgeDocId(doc.id.0);
@@ -1460,7 +1464,7 @@ mod native {
 
     fn pointer_screentone(app: &mut PhotocraftApp, ev: ToolEvent, mods: egui::Modifiers, xf: &ViewXform) -> bool {
         let mxf = to_manga_xf(xf);
-        let panel_showing = is_panel_active(app, "screentone") || app.active_tool() == Tool::Screentone;
+        let panel_showing = (is_panel_active(app, "screentone") || app.active_tool() == Tool::Screentone) && app.ui.view.extras;
         let Some(st) = app.session.active() else {
             return false;
         };
@@ -2038,7 +2042,7 @@ mod native {
         }
         let mxf = to_manga_xf(xf);
         if !is_kakeami_mode_active(app) {
-            let panel_showing = is_panel_active(app, "screentone") || app.active_tool() == Tool::Screentone;
+            let panel_showing = (is_panel_active(app, "screentone") || app.active_tool() == Tool::Screentone) && app.ui.view.extras;
             let sview = GizmoView {
                 panel_showing,
                 doc: &st.doc,
@@ -2078,7 +2082,7 @@ mod native {
         };
         let mxf = to_manga_xf(xf);
         if !is_kakeami_mode_active(app) {
-            let panel_showing = is_panel_active(app, "screentone") || app.active_tool() == Tool::Screentone;
+            let panel_showing = (is_panel_active(app, "screentone") || app.active_tool() == Tool::Screentone) && app.ui.view.extras;
             let sview = GizmoView {
                 panel_showing,
                 doc: &st.doc,
@@ -2885,6 +2889,9 @@ mod native {
                 if app.active_tool() == Tool::Screentone {
                     let _ = app.run("window.panel.activate", json!({ "panel": "screentone" }));
                 } else {
+                    // Explicitly picking the Screentone tool restores a gizmo the user had hidden
+                    // (Esc / the Gizmo toggle); switching tools never re-shows it by itself.
+                    app.manga.ui.screentone_gizmo.hidden = false;
                     app.ui.tool = Tool::Screentone;
                     app.ui.remember_group_tool(Tool::Screentone);
                 }
@@ -3001,6 +3008,7 @@ mod native {
         // The capsule edits its own tone copy; keep the `X=Y` lock in sync with the active
         // screentone layer even when the full Screentones panel is not open.
         app.manga.ui.screentone_ui.sync_lock_to_layer(frame.as_ref().and_then(|f| f.screentone_target.as_ref()));
+        app.manga.ui.screentone_ui.gizmo_hidden = app.manga.ui.screentone_gizmo.hidden;
         let mut tone = app.manga.ui.screentone_ui.clone();
         let out = match frame.as_ref().filter(|_| embed) {
             Some(frame) => {
@@ -3019,6 +3027,7 @@ mod native {
         app.manga.ui.nakama_dock = config;
         app.manga.nakama_dock_rendered &= app.manga.ui.nakama_dock.visible;
         app.manga.ui.canvas_capsule = capsule_state;
+        app.manga.ui.screentone_gizmo.hidden = tone.gizmo_hidden;
         app.manga.ui.screentone_ui = tone;
         if let Some(capsule_out) = out.capsule {
             apply_capsule_output(app, ctx, capsule_out);
@@ -3051,6 +3060,7 @@ mod native {
         let view = frame.view();
         let mut capsule = std::mem::take(&mut app.manga.ui.canvas_capsule);
         app.manga.ui.screentone_ui.sync_lock_to_layer(frame.screentone_target.as_ref());
+        app.manga.ui.screentone_ui.gizmo_hidden = app.manga.ui.screentone_gizmo.hidden;
         let mut tone = app.manga.ui.screentone_ui.clone();
         let dock = app.manga.ui.nakama_dock.clone();
         // A pinned macOS bar sits at the bottom edge; raise the capsule above it.
@@ -3060,6 +3070,7 @@ mod native {
             comic_canvas_capsule::show_with_clearance(ctx, &mut capsule, &mut tone, &view, &mut cb, clearance)
         };
         app.manga.ui.canvas_capsule = capsule;
+        app.manga.ui.screentone_gizmo.hidden = tone.gizmo_hidden;
         app.manga.ui.screentone_ui = tone;
         apply_capsule_output(app, ctx, out);
     }
@@ -6270,6 +6281,85 @@ mod native {
             let mut saved = json!({});
             snapshot_manga_workspace(&app, &mut saved);
             assert!(saved.get("mangaRooms").is_none(), "snapshots no longer carry a second room registry");
+        }
+
+        #[test]
+        fn screentone_gizmo_hides_on_idle_escape_and_restores_on_tool_pick() {
+            let mut app = new_balloon_app();
+            app.background_jobs = false;
+            app.last_canvas_rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
+            app.ui.tool = Tool::Screentone;
+            app.ui.tool_options.screentone_clip = true;
+            screentone_drag_finish(&mut app, [10.0, 10.0], [10.5, 10.5]);
+            let docs_active = app.session.active().unwrap();
+            let lid = docs_active.active_layer.unwrap();
+            assert!(docs_active.doc.layer(lid).is_some_and(Layer::is_screentone));
+            assert!(!app.manga.ui.screentone_gizmo.hidden, "a fresh sheet shows the gizmo");
+            assert!(photocraft_manga_ui::comic_screentone_gizmo::showing(&app.manga.ui.screentone_gizmo, true, &app.session.active().unwrap().doc, Some(lid),));
+
+            // Escape with a visible, idle gizmo hides it (and stays hidden for the frame).
+            let ctx = egui::Context::default();
+            let input = egui::RawInput {
+                events: vec![egui::Event::Key {
+                    key: egui::Key::Escape,
+                    physical_key: Some(egui::Key::Escape),
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            };
+            let mut full = ctx.run_ui(input, |_| screentone_escape(&mut app, &ctx));
+            full.textures_delta.clear();
+            assert!(app.manga.ui.screentone_gizmo.hidden, "an idle Escape hides the gizmo through the seam");
+            assert!(
+                !photocraft_manga_ui::comic_screentone_gizmo::showing(&app.manga.ui.screentone_gizmo, true, &app.session.active().unwrap().doc, Some(lid),),
+                "the gizmo is hidden after Escape",
+            );
+
+            // Switching to another tool must not force the hidden gizmo back.
+            app.ui.tool = Tool::Brush;
+            assert!(app.manga.ui.screentone_gizmo.hidden, "a tool switch must not restore the hidden gizmo");
+
+            // Picking the Screentone tool again explicitly restores it.
+            apply_nakama_action(&mut app, NakamaAction::SelectScreentone);
+            assert!(!app.manga.ui.screentone_gizmo.hidden, "an explicit Screentone pick re-shows the gizmo");
+        }
+
+        #[test]
+        fn view_extras_off_suppresses_the_screentone_gizmo() {
+            let mut app = new_balloon_app();
+            app.background_jobs = false;
+            app.last_canvas_rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
+            app.ui.tool = Tool::Screentone;
+            app.ui.tool_options.screentone_clip = true;
+            screentone_drag_finish(&mut app, [10.0, 10.0], [10.5, 10.5]);
+            let st = app.session.active().unwrap();
+            let lid = st.active_layer.unwrap();
+            assert!(st.doc.layer(lid).is_some_and(Layer::is_screentone));
+            app.manga.ui.screentone_gizmo.hidden = false;
+            // The origin handle sits at the sheet's center in document coordinates; the seam
+            // feeds the same ViewXform both to pointer mapping and to the gizmo.
+            let bounds = photocraft_manga_ui::view::screentone_sheet_bounds(&st.doc, Some(lid));
+            let (ox, oy) = (f64::from(bounds.x0) + f64::from(bounds.width().max(1)) * 0.5, f64::from(bounds.y0) + f64::from(bounds.height().max(1)) * 0.5);
+            let down = || ToolEvent::Down { x: ox, y: oy, pressure: 1.0 };
+            let up = || ToolEvent::Up { x: ox, y: oy };
+
+            // Extras on: the origin handle answers a press (a drag starts) and releases cleanly.
+            assert!(canvas_pointer(&mut app, down(), egui::Modifiers::NONE), "the gizmo handles a press while Extras are on");
+            assert!(app.manga.ui.screentone_gizmo.has_active_drag());
+            let _ = canvas_pointer(&mut app, up(), egui::Modifiers::NONE);
+
+            // View › Extras (Cmd+H) is a global overlay master switch: with it off the seam stops
+            // feeding the gizmo, even though canvas_gizmos stays on and the layer is still live.
+            app.ui.view.extras = false;
+            assert!(!canvas_pointer(&mut app, down(), egui::Modifiers::NONE), "Extras off must not let the gizmo grab handles");
+            assert!(!app.manga.ui.screentone_gizmo.hidden, "Extras off is a view switch, not a permanent per-gizmo hide");
+
+            // Re-enabling Extras brings the handle back.
+            app.ui.view.extras = true;
+            assert!(canvas_pointer(&mut app, down(), egui::Modifiers::NONE), "Extras on restores the gizmo");
+            let _ = canvas_pointer(&mut app, up(), egui::Modifiers::NONE);
         }
     }
 }

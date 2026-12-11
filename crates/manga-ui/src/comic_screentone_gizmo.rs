@@ -50,6 +50,10 @@ pub struct ScreentoneGizmoState {
     drag: Option<Drag>,
     /// The preview texture cache (a keyed CPU surface).
     preview: Option<PreviewCache>,
+    /// The user hid the on-canvas gizmo (Escape, `Ctrl+H`/Extras off, or the capsule/panel
+    /// toggle). While `true` the gizmo neither draws nor answers pointer/hover, even when the
+    /// layer and panel conditions would otherwise show it.
+    pub hidden: bool,
 }
 
 impl ScreentoneGizmoState {
@@ -69,11 +73,13 @@ impl ScreentoneGizmoState {
     }
 
     /// Binds the gizmo to the sheet layer a New Layer run produced. This is a binding, not an
-    /// active-layer look-up: the panel knows exactly which sheet it just made.
+    /// active-layer look-up: the panel knows exactly which sheet it just made. A fresh sheet
+    /// re-shows the gizmo even after the user had hidden it on an older layer.
     pub fn bind_layer(&mut self, doc_id: BridgeDocId, layer_id: LayerId) {
         self.target = Some(layer_id);
         self.target_doc = Some(doc_id);
         self.synced_layer = Some((doc_id, layer_id));
+        self.hidden = false;
     }
 
     /// The gizmo's restyle target while it still names an existing live screentone layer in `doc`
@@ -210,10 +216,15 @@ pub struct GizmoView<'a> {
 
 /// The gizmo and its canvas preview live only while a drag runs or the Screentones panel shows
 /// with an active procedural screentone layer. Switching to the panel tab over a raster layer,
-/// smart object or empty layer stack never projects an overlay.
+/// smart object or empty layer stack never projects an overlay. A user-hidden gizmo
+/// (`hidden == true`, e.g. dismissed with Escape) stays off until it is shown again, but an
+/// in-flight drag keeps the gizmo alive so releasing the pointer never strands the drag.
 pub fn showing(gizmo: &ScreentoneGizmoState, panel_showing: bool, doc: &Document, active_layer: Option<LayerId>) -> bool {
     if gizmo.has_active_drag() {
         return true;
+    }
+    if gizmo.hidden {
+        return false;
     }
     panel_showing && active_layer.and_then(|id| doc.layer(id)).is_some_and(Layer::is_screentone)
 }
@@ -695,10 +706,15 @@ fn commit_drag(drag: &Drag, view: &GizmoView<'_>, gizmo: &ScreentoneGizmoState, 
 }
 
 /// Escape (handled where the egui context is at hand) cancels the running drag and restores the
-/// spec it started from.
+/// spec it started from. With no drag in flight, a visible gizmo is hidden instead and the press
+/// is consumed so the "wheel" (`Grid | Grad`) dismisses on Escape.
 pub fn escape(ctx: &egui::Context, view: &GizmoView<'_>, st: &mut ScreentoneUi, gizmo: &mut ScreentoneGizmoState, out: &mut Vec<OutCommand>) {
     if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-        cancel_drag(view, st, gizmo, out);
+        if gizmo.has_active_drag() {
+            cancel_drag(view, st, gizmo, out);
+        } else if showing(gizmo, view.panel_showing, view.doc, view.active_layer) {
+            gizmo.hidden = true;
+        }
     }
 }
 
@@ -1054,8 +1070,7 @@ mod tests {
     use super::{
         CMD_LAYER, Drag, GizmoView, HIT_PX, Handle, PREVIEW_CAP, PreviewInput, ScreentoneGizmoState, anchor_doc, apply_drag, arm_dir, cancel_drag, cursor_of,
         doc_to_local, effective_mode, escape, gizmo_uses_gpu, grad_handles, handles, hit, hit_with, hover_cursor, mode_toggle_half, mode_toggle_rect, pointer,
-        preview_rect,
-        refresh_preview, render_preview, spec_with,
+        preview_rect, refresh_preview, render_preview, showing, spec_with,
     };
     use crate::comic_screentone_panel::ScreentoneGizmoMode;
     use crate::view::{CanvasToolEvent, CanvasViewXform};
@@ -1284,6 +1299,40 @@ mod tests {
         let mid_y = region.y0 + (region.height() / 2) as i32;
         assert_eq!(gated.get(region.x0 + 1, mid_y)[3], 0.0, "the hidden half shows nothing");
         assert_eq!(gated.get(region.x0 + (w / 2) as i32 + 1, mid_y), raw.get(region.x0 + (w / 2) as i32 + 1, mid_y), "the revealed half matches the raw sheet",);
+    }
+
+    #[test]
+    fn escape_hides_the_idle_gizmo_and_a_toggle_restores_it() {
+        let (doc, id) = tone_doc(ScreentoneBackend::Cpu, (96, 72));
+        let mut st = ScreentoneUi::default();
+        let mut g = ScreentoneGizmoState::default();
+        g.bind_layer(BridgeDocId(42), id);
+        let xf = one_to_one();
+        let v = view(&doc, &xf, id);
+        let mut out = Vec::new();
+        assert!(showing(&g, true, &doc, Some(id)), "the gizmo shows before Escape");
+        let ctx = egui::Context::default();
+        // An Escape keypress with no active drag hides the gizmo instead of touching the spec.
+        let input = egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: Some(egui::Key::Escape),
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+        let mut full = ctx.run_ui(input, |_| escape(&ctx, &v, &mut st, &mut g, &mut out));
+        full.textures_delta.clear();
+        assert!(g.hidden, "an idle Escape hides the gizmo");
+        assert!(!showing(&g, true, &doc, Some(id)), "a hidden gizmo does not show");
+        assert!(!g.has_active_drag(), "no drag was created by the Escape");
+        assert!(out.is_empty(), "hiding the gizmo emits no command");
+        // The capsule/panel toggle flips the flag back and the gizmo shows again.
+        g.hidden = !g.hidden;
+        assert!(!g.hidden);
+        assert!(showing(&g, true, &doc, Some(id)), "toggling the flag back re-shows the gizmo");
     }
 
     #[test]

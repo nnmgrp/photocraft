@@ -4286,6 +4286,7 @@ mod native {
         doc_dpi: f32,
         line_spacing_sync: bool,
         minimum_fit_scale_percent: f32,
+        dynamic_font_size: bool,
     }
 
     fn fit_text_for_chamber(input: &ChamberFitInput<'_>) -> (String, f32, f32, Option<String>) {
@@ -4298,7 +4299,9 @@ mod native {
         }
         let mut contour_fitted = false;
         let mut err_msg = None;
-        if let Some(surface) = input.fit_surface {
+        if input.dynamic_font_size
+            && let Some(surface) = input.fit_surface
+        {
             let mut fitted_preset = input.preset.clone();
             match fit_script_text_to_selection(
                 &final_text,
@@ -4324,21 +4327,35 @@ mod native {
         if !contour_fitted && let Some([_bx, _by, bw, bh]) = input.selection_box {
             final_text =
                 knuth_plass_bubble_wrap_ext(&final_text, bw, bh, font_size, input.doc_dpi, input.preset.horizontal_scale, input.preset.hanging_punctuation);
-            let h_scale = if input.preset.horizontal_scale > 1.5 { input.preset.horizontal_scale / 100.0 } else { 1.0 };
-            // Points vs pixels: the box is measured in document px, so both the measured width and
-            // the line height must be converted with the document's dpi before comparing (#1B).
-            let dpi_scale = if input.doc_dpi.is_finite() && input.doc_dpi > 0.0 { input.doc_dpi / 72.0 } else { 1.0 };
-            for _ in 0..6 {
-                let lines = final_text.split('\n').count().max(1) as f32;
-                let widest = final_text.split('\n').map(|l| measure_token_width(l, font_size * dpi_scale, h_scale)).fold(0.0f32, f32::max);
-                let factor = ((bw * 0.72) / widest.max(1.0)).min((bh * 0.72) / (lines * leading * dpi_scale).max(1.0)).min(1.0);
-                if factor > 0.97 {
-                    break;
+            if input.dynamic_font_size {
+                let h_scale = if input.preset.horizontal_scale > 1.5 { input.preset.horizontal_scale / 100.0 } else { 1.0 };
+                // Points vs pixels: the box is measured in document px, so both the measured width and
+                // the line height must be converted with the document's dpi before comparing (#1B).
+                let dpi_scale = if input.doc_dpi.is_finite() && input.doc_dpi > 0.0 { input.doc_dpi / 72.0 } else { 1.0 };
+                let min_scale = if input.minimum_fit_scale_percent.is_finite() { (input.minimum_fit_scale_percent / 100.0).clamp(0.1, 1.0) } else { 0.75 };
+                let minimum_size = (input.preset.font_size * min_scale).max(6.0);
+                for _ in 0..6 {
+                    let lines = final_text.split('\n').count().max(1) as f32;
+                    let widest = final_text.split('\n').map(|l| measure_token_width(l, font_size * dpi_scale, h_scale)).fold(0.0f32, f32::max);
+                    let factor = ((bw * 0.72) / widest.max(1.0)).min((bh * 0.72) / (lines * leading * dpi_scale).max(1.0)).min(1.0);
+                    if factor > 0.97 {
+                        break;
+                    }
+                    font_size = (font_size * factor).max(minimum_size);
+                    leading = (leading * factor).max(font_size * 1.05);
+                    final_text = knuth_plass_bubble_wrap_ext(
+                        &final_text,
+                        bw,
+                        bh,
+                        font_size,
+                        input.doc_dpi,
+                        input.preset.horizontal_scale,
+                        input.preset.hanging_punctuation,
+                    );
+                    if font_size <= minimum_size {
+                        break;
+                    }
                 }
-                font_size = (font_size * factor).max(6.0);
-                leading = (leading * factor).max(font_size * 1.05);
-                final_text =
-                    knuth_plass_bubble_wrap_ext(&final_text, bw, bh, font_size, input.doc_dpi, input.preset.horizontal_scale, input.preset.hanging_punctuation);
             }
         } else if !contour_fitted {
             final_text = bind_orphan_prepositions(&final_text);
@@ -4549,9 +4566,9 @@ mod native {
             Some(st) => (st.doc.resolution_dpi, st.doc.bounds()),
             None => return false,
         };
-        let (line_spacing_sync, minimum_fit_scale_percent) = {
+        let (line_spacing_sync, minimum_fit_scale_percent, dynamic_font_size) = {
             let opts = &app.manga.ui.typesetter.state.options;
-            (opts.line_spacing_sync, opts.minimum_fit_scale_percent)
+            (opts.line_spacing_sync, opts.minimum_fit_scale_percent, opts.dynamic_font_size)
         };
         let mut preset = action.preset.clone();
         if let Some(size) = current_size {
@@ -4571,6 +4588,7 @@ mod native {
             doc_dpi,
             line_spacing_sync,
             minimum_fit_scale_percent,
+            dynamic_font_size,
         });
         if let Some(err) = fit_err {
             app.ui.status = err;
@@ -4726,9 +4744,9 @@ mod native {
         let source_text = if action.preset.all_caps { action.text.to_uppercase() } else { action.text.clone() };
         // Inline `**bold**` / `*italic*` markers become editable character runs after fitting.
         let (plain_text, markup_words) = parse_script_markup(&source_text);
-        let (line_spacing_sync, minimum_fit_scale_percent, optical_factor) = {
+        let (line_spacing_sync, minimum_fit_scale_percent, optical_factor, dynamic_font_size) = {
             let opts = &app.manga.ui.typesetter.state.options;
-            (opts.line_spacing_sync, opts.minimum_fit_scale_percent, opts.optical_baseline_factor)
+            (opts.line_spacing_sync, opts.minimum_fit_scale_percent, opts.optical_baseline_factor, opts.dynamic_font_size)
         };
 
         // Lettering contrast is opt-out: an explicit dark fill only inverts TypeR's text when
@@ -4805,6 +4823,7 @@ mod native {
                     doc_dpi,
                     line_spacing_sync,
                     minimum_fit_scale_percent,
+                    dynamic_font_size,
                 });
                 if let Some(err) = fit_err {
                     app.ui.status = err;
@@ -4843,6 +4862,7 @@ mod native {
             doc_dpi,
             line_spacing_sync,
             minimum_fit_scale_percent,
+            dynamic_font_size,
         });
         if let Some(err) = fit_err {
             app.ui.status = err;
@@ -5760,7 +5780,8 @@ mod native {
                     doc_bounds: bounds,
                     doc_dpi: dpi,
                     line_spacing_sync: true,
-                    minimum_fit_scale_percent: 100.0,
+                    minimum_fit_scale_percent: 10.0,
+                    dynamic_font_size: true,
                 };
                 fit_text_for_chamber(&input)
             };
@@ -5769,7 +5790,37 @@ mod native {
             assert!(err_72.is_none() && err_600.is_none());
             assert!(size_72 < 300.0 && size_600 < 300.0, "both sizes shrink to the narrow box: {size_72} / {size_600}");
             assert!(size_600 < size_72, "600 dpi fits a smaller pt size: {size_600} vs {size_72}");
-            assert!(size_72 / size_600 > 7.0, "the pt/px conversion is applied: {size_72} / {size_600}");
+            assert!(size_72 / size_600 > 2.0, "the pt/px conversion is applied: {size_72} / {size_600}");
+        }
+
+        /// `dynamic_font_size` off inserts at the preset size and only wraps to the bubble width;
+        /// on, the shrink loop still respects the minimum fit scale.
+        #[test]
+        fn dynamic_font_size_toggle_controls_the_shrink_floor() {
+            let preset = TextStylePreset { all_caps: false, font_size: 300.0, leading: 360.0, ..TextStylePreset::default() };
+            let bounds = photocraft_geom::Rect::new(0, 0, 800, 600);
+            let fit = |dynamic: bool| {
+                let input = ChamberFitInput {
+                    raw_text: "ONE TWO THREE FOUR FIVE SIX",
+                    preset: &preset,
+                    fit_surface: None,
+                    selection_box: Some([0.0, 0.0, 40.0, 40.0]),
+                    doc_bounds: bounds,
+                    doc_dpi: 72.0,
+                    line_spacing_sync: true,
+                    minimum_fit_scale_percent: 75.0,
+                    dynamic_font_size: dynamic,
+                };
+                fit_text_for_chamber(&input)
+            };
+            let (off_text, off_size, _, off_err) = fit(false);
+            assert!(off_err.is_none());
+            assert!((off_size - 300.0).abs() < f32::EPSILON, "off keeps 100% of the preset size: {off_size}");
+            assert!(off_text.contains('\n'), "off still wraps to the bubble width: {off_text:?}");
+
+            let (_, on_size, _, on_err) = fit(true);
+            assert!(on_err.is_none());
+            assert!((on_size - 225.0).abs() < 0.01, "on stops at 75% of the preset size: {on_size}");
         }
 
         /// A raster selection that includes a long tail must not stretch the lettering box to the

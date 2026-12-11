@@ -1764,6 +1764,104 @@ fn psd_text_fill_is_enabled_in_runs_and_new_default_styles() {
     }
 }
 
+/// Photoshop writes hanging punctuation as `Hanging` in a paragraph sheet; PhotoCraft used to
+/// write `HangingRoman`. Both are read, on the run itself or inherited from its paragraph sheets.
+#[test]
+fn psd_reads_hanging_punctuation_from_both_keys_and_inherited_sheets() {
+    use crate::engine_data::Value as E;
+
+    fn para_props_mut(data: &mut E) -> Option<&mut E> {
+        let E::Array(runs) = data.get_mut("EngineDict")?.get_mut("ParagraphRun")?.get_mut("RunArray")? else {
+            return None;
+        };
+        runs.first_mut()?.get_mut("ParagraphSheet")?.get_mut("Properties")
+    }
+
+    fn normal_props_mut(data: &mut E) -> Option<&mut E> {
+        let E::Array(sheets) = data.get_mut("ResourceDict")?.get_mut("ParagraphSheetSet")? else {
+            return None;
+        };
+        sheets.first_mut()?.get_mut("Properties")
+    }
+
+    fn clear_hanging(props: &mut E) {
+        if let E::Dict(items) = props {
+            items.retain(|(key, _)| key != "Hanging" && key != "HangingRoman");
+        }
+    }
+
+    fn set_hanging(props: &mut E, key: &str) {
+        if let E::Dict(items) = props {
+            items.push((key.to_string(), E::Bool(true)));
+        }
+    }
+
+    fn rebuild(mut tysh: crate::psd::TySh, data: &E) -> Vec<u8> {
+        for (key, value) in &mut tysh.text.items {
+            if key.as_bytes() == b"EngineData" {
+                *value = craft_psd::descriptor::Value::RawData(crate::engine_data::write(data));
+            }
+        }
+        crate::psd::write_tysh(&tysh)
+    }
+
+    let mut t = point("AB", 20.0);
+    t.paragraphs = vec![ParagraphRun { len: 2, style: ParagraphStyle { hanging_roman: true, ..Default::default() } }];
+    let tysh = crate::psd::parse_tysh(&crate::psd::build_tysh(&t, 72.0, None)).unwrap();
+
+    // `build_tysh` writes Photoshop's key at EngineDict/ParagraphRun/RunArray/.../ParagraphSheet.
+    let built = crate::psd::engine_data(&tysh.text).unwrap();
+    let key = built
+        .path(&["EngineDict", "ParagraphRun", "RunArray"])
+        .and_then(E::as_array)
+        .and_then(|runs| runs.first())
+        .and_then(|run| run.path(&["ParagraphSheet", "Properties"]))
+        .and_then(|props| props.get("Hanging"))
+        .and_then(E::as_bool);
+    assert_eq!(key, Some(true), "the exported paragraph uses the Photoshop key");
+    let round_trip = crate::psd::text_layer_from_tysh(&crate::psd::write_tysh(&tysh), 72.0).unwrap();
+    assert!(round_trip.paragraph_runs()[0].style.hanging_roman, "the exported key round-trips");
+
+    // Directly on the paragraph run, the legacy key is read too.
+    let mut data = crate::psd::engine_data(&tysh.text).unwrap();
+    if let Some(normal) = normal_props_mut(&mut data) {
+        clear_hanging(normal);
+    }
+    let Some(run_props) = para_props_mut(&mut data) else { panic!("run paragraph properties") };
+    clear_hanging(run_props);
+    set_hanging(run_props, "HangingRoman");
+    let back = crate::psd::text_layer_from_tysh(&rebuild(tysh.clone(), &data), 72.0).unwrap();
+    assert!(back.paragraph_runs()[0].style.hanging_roman, "HangingRoman on the run");
+
+    // Inherited from TheNormalParagraphSheet.
+    if let Some(run_props) = para_props_mut(&mut data) {
+        clear_hanging(run_props);
+    }
+    if let Some(normal) = normal_props_mut(&mut data) {
+        clear_hanging(normal);
+        set_hanging(normal, "HangingRoman");
+    }
+    let back = crate::psd::text_layer_from_tysh(&rebuild(tysh.clone(), &data), 72.0).unwrap();
+    assert!(back.paragraph_runs()[0].style.hanging_roman, "HangingRoman inherited from TheNormalParagraphSheet");
+
+    // Inherited from a named ParagraphSheetSet entry.
+    if let Some(normal) = normal_props_mut(&mut data) {
+        clear_hanging(normal);
+    }
+    let E::Array(sheets) = data.get_mut("ResourceDict").and_then(|dict| dict.get_mut("ParagraphSheetSet")).expect("ParagraphSheetSet") else {
+        panic!("ParagraphSheetSet array");
+    };
+    sheets.push(E::Dict(vec![("Name".into(), E::String("Caption".into())), ("Properties".into(), E::Dict(vec![("HangingRoman".into(), E::Bool(true))]))]));
+    let E::Array(runs) =
+        data.get_mut("EngineDict").and_then(|dict| dict.get_mut("ParagraphRun")).and_then(|run| run.get_mut("RunArray")).expect("paragraph runs")
+    else {
+        panic!("paragraph run array");
+    };
+    runs.first_mut().expect("paragraph run").get_mut("ParagraphSheet").expect("paragraph sheet").set("Name", E::String("Caption".into()));
+    let back = crate::psd::text_layer_from_tysh(&rebuild(tysh, &data), 72.0).unwrap();
+    assert!(back.paragraph_runs()[0].style.hanging_roman, "HangingRoman inherited from the named paragraph sheet");
+}
+
 #[test]
 fn psd_text_fill_is_enabled_after_editing_a_legacy_export() {
     use crate::engine_data::Value as E;

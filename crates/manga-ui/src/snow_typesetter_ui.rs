@@ -94,7 +94,7 @@ fn default_true() -> bool {
 }
 
 fn default_script_list_height() -> f32 {
-    160.0
+    300.0
 }
 
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -684,7 +684,10 @@ impl TypesetterUi {
     /// Диалог выбора .txt файла сценария.
     pub fn open_script_file_dialog(&mut self) {
         #[cfg(not(target_arch = "wasm32"))]
-        if let Some(path) = rfd::FileDialog::new().add_filter("Текстовые файлы (*.txt)", &["txt"]).set_title("Выберите файл сценария").pick_file()
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter("Текстовые файлы (*.txt, *.md, *.markdown)", &["txt", "md", "markdown"])
+            .set_title("Выберите файл сценария")
+            .pick_file()
         {
             match std::fs::read_to_string(&path) {
                 Ok(content) => {
@@ -1506,11 +1509,15 @@ impl TypesetterUi {
         let cur_idx = self.state.current_line_idx;
 
         self.render_type_r_action_bar(ui, action);
-        if self.text_shape_layer.is_some() && !self.text_shape_candidates.is_empty() {
-            self.render_type_r_preview_cards(ui, host);
-        } else {
-            self.render_active_line_preview_box(ui, action);
-        }
+        let showing_cards = self.text_shape_layer.is_some() && !self.text_shape_candidates.is_empty();
+        let preview_title = if showing_cards { "TextShapeR" } else { "Текущая строка" };
+        egui::CollapsingHeader::new(RichText::new(preview_title).size(11.5)).default_open(true).show(ui, |ui| {
+            if showing_cards {
+                self.render_type_r_preview_cards(ui, host);
+            } else {
+                self.render_active_line_preview_box(ui, action);
+            }
+        });
 
         widgets::hairline(ui);
         ui.add_space(2.0);
@@ -1555,7 +1562,7 @@ impl TypesetterUi {
             ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
         }
         if res_resp.dragged() {
-            self.script_list_height = (self.script_list_height + res_resp.drag_delta().y).clamp(80.0, 600.0);
+            self.script_list_height = (self.script_list_height + res_resp.drag_delta().y).clamp(80.0, 1000.0);
             self.auto_save();
         }
         let color = if is_hover { t.accent } else { t.text_faint };
@@ -1614,7 +1621,8 @@ impl TypesetterUi {
                         });
                     }
                 });
-                self.render_script_list(ui, action, (ui.available_height() - 4.0).max(60.0));
+                self.render_script_list(ui, action, self.script_list_height.min((ui.available_height() - 20.0).max(60.0)));
+                self.render_script_splitter(ui);
             });
 
             ui.separator();
@@ -1665,23 +1673,25 @@ impl TypesetterUi {
         });
 
         let current_text = self.state.active_line().map(|line| line.text.as_str()).unwrap_or("");
-        let box_h = (ui.available_height() - 32.0).max(40.0);
-        Frame::NONE
-            .fill(if t.is_light() { Color32::WHITE } else { t.field })
-            .stroke(Stroke::new(1.0, t.field_border))
-            .corner_radius(CornerRadius::same(3))
-            .inner_margin(Margin::symmetric(6, 4))
-            .show(ui, |ui| {
-                let display = if current_text.is_empty() {
-                    if total_lines == 0 { "(сценарий не загружен)" } else { tl!("(end of script)") }
-                } else {
-                    current_text
-                };
-                let text_color = if current_text.is_empty() { t.text_faint } else { t.text };
-                ScrollArea::vertical().id_salt("horizontal_current_text_scroll").max_height(box_h).show(ui, |ui| {
-                    ui.add(egui::Label::new(RichText::new(display).color(text_color).size(12.0).strong()).wrap_mode(egui::TextWrapMode::Wrap));
+        let box_h = (ui.available_height() - 48.0).max(40.0);
+        egui::CollapsingHeader::new(RichText::new("Текущая строка").size(11.5)).default_open(true).show(ui, |ui| {
+            Frame::NONE
+                .fill(if t.is_light() { Color32::WHITE } else { t.field })
+                .stroke(Stroke::new(1.0, t.field_border))
+                .corner_radius(CornerRadius::same(3))
+                .inner_margin(Margin::symmetric(6, 4))
+                .show(ui, |ui| {
+                    let display = if current_text.is_empty() {
+                        if total_lines == 0 { "(сценарий не загружен)" } else { tl!("(end of script)") }
+                    } else {
+                        current_text
+                    };
+                    let text_color = if current_text.is_empty() { t.text_faint } else { t.text };
+                    ScrollArea::vertical().id_salt("horizontal_current_text_scroll").max_height(box_h).show(ui, |ui| {
+                        ui.add(egui::Label::new(RichText::new(display).color(text_color).size(12.0).strong()).wrap_mode(egui::TextWrapMode::Wrap));
+                    });
                 });
-            });
+        });
 
         let insert_btn =
             egui::Button::new(RichText::new("▶ Вставить (Enter)").color(t.accent_text).strong()).fill(t.accent).min_size(vec2(ui.available_width(), 24.0));
@@ -2248,7 +2258,10 @@ impl TypesetterUi {
             }
             #[cfg(not(target_arch = "wasm32"))]
             if ui.button(format!("📥 {}", tl!("Load file (.txt)…"))).clicked()
-                && let Some(path) = rfd::FileDialog::new().add_filter("Текстовые файлы (*.txt)", &["txt"]).set_title(tl!("Choose script file")).pick_file()
+                && let Some(path) = rfd::FileDialog::new()
+                    .add_filter("Текстовые файлы (*.txt, *.md, *.markdown)", &["txt", "md", "markdown"])
+                    .set_title(tl!("Choose script file"))
+                    .pick_file()
                 && let Ok(content) = std::fs::read_to_string(&path)
             {
                 self.script_editor_buffer = content;
@@ -2442,9 +2455,17 @@ impl TypesetterUi {
         {
             self.auto_save();
         }
+        if ui
+            .checkbox(&mut self.state.options.dynamic_font_size, "Динамический кегль (подгонять под баббл)")
+            .on_hover_text("Уменьшать кегль, чтобы текст поместился в баббл. Выключено — вставлять 100 % базового размера")
+            .changed()
+        {
+            self.auto_save();
+        }
+        let dynamic_font_size = self.state.options.dynamic_font_size;
         ui.label(tl!("Minimum size when fitting to a bubble"));
         if ui
-            .add(egui::Slider::new(&mut self.state.options.minimum_fit_scale_percent, 50.0..=100.0).suffix("%").max_decimals(0))
+            .add_enabled(dynamic_font_size, egui::Slider::new(&mut self.state.options.minimum_fit_scale_percent, 50.0..=100.0).suffix("%").max_decimals(0))
             .on_hover_text(tl!("Keep the original size when possible; shrink only to this percentage"))
             .changed()
         {
@@ -2769,10 +2790,8 @@ fn draw_style_card_name(ui: &mut egui::Ui, host: &mut dyn TypesetterHost, preset
     if let Some([width, height]) = host.name_size(ui.ctx(), sample) {
         // The face is kept on a narrow dock: the granted width clips the tail, it does not
         // downgrade the card to the plain label font.
-        let target = egui::Rect::from_min_size(
-            egui::pos2(text_rect.left(), (card_rect.center().y - height * 0.5).round()),
-            vec2(width.min(text_avail), height),
-        );
+        let target =
+            egui::Rect::from_min_size(egui::pos2(text_rect.left(), (card_rect.center().y - height * 0.5).round()), vec2(width.min(text_avail), height));
         host.paint_name(ui, sample, target, text_color);
     } else {
         let mut job = egui::text::LayoutJob::simple_singleline(preset.name.clone(), egui::FontId::proportional(11.0), text_color);
@@ -2794,9 +2813,7 @@ fn draw_style_card_body(
 ) {
     let card_body_rect =
         egui::Rect::from_min_max(egui::pos2(card_rect.left() + 15.0, card_rect.top()), egui::pos2(card_rect.right() - 54.0, card_rect.bottom()));
-    let response = ui
-        .interact(card_body_rect, ui.scope_id().with(("typer_card_click", ctx.p_idx)), Sense::click())
-        .on_hover_text(&preset.name);
+    let response = ui.interact(card_body_rect, ui.scope_id().with(("typer_card_click", ctx.p_idx)), Sense::click()).on_hover_text(&preset.name);
     if response.clicked() {
         selection.select = Some(ctx.p_idx);
     }
@@ -3816,8 +3833,8 @@ fn render_style_preview(ui: &mut egui::Ui, preset: &TextStylePreset) {
 #[cfg(test)]
 mod tests {
     use super::{
-        FontSampleSpec, MAX_TPL_FILE_BYTES, NoopTypesetterHost, TypesetterDockMode, TypesetterHost, TypesetterPersistedState, TypesetterUi, read_tpl_file,
-        typesetter_storage_path,
+        FontSampleSpec, MAX_TPL_FILE_BYTES, NoopTypesetterHost, TypesetterDockMode, TypesetterHost, TypesetterPersistedState, TypesetterUi,
+        default_script_list_height, read_tpl_file, typesetter_storage_path,
     };
     use photocraft_manga_core::snow_typesetter::{TextShapeCandidate, TextShapeKind, TextStylePreset, TypesetterState};
 
@@ -3899,7 +3916,7 @@ mod tests {
                 custom_storage_dir: None,
                 favorite_fonts: favorites,
                 is_open: true,
-                script_list_height: 160.0,
+                script_list_height: default_script_list_height(),
                 legacy_merged: merged,
             };
             let json = serde_json::to_string(&persisted).unwrap();

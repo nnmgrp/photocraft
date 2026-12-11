@@ -451,6 +451,10 @@ pub struct TypesetterOptions {
     pub match_prefixes_across_folders: bool,
     #[serde(default = "default_type_fit_min_percent")]
     pub minimum_fit_scale_percent: f32,
+    /// Scale the preset's point size down to fit the selected bubble. Off: insert at 100% and
+    /// wrap to the bubble width, letting the overflow stay visible.
+    #[serde(default)]
+    pub dynamic_font_size: bool,
     /// Paste the current script line as soon as a selection is made.
     #[serde(default)]
     pub paste_on_click: bool,
@@ -478,6 +482,7 @@ impl Default for TypesetterOptions {
             match_style_prefixes: true,
             match_prefixes_across_folders: false,
             minimum_fit_scale_percent: DEFAULT_TYPE_FIT_MIN_PERCENT,
+            dynamic_font_size: false,
             paste_on_click: false,
             auto_clean: false,
             manga_rtl_reading_order: true,
@@ -1123,14 +1128,27 @@ impl TypesetterState {
 
     fn parse_script_line(&self, raw: &str, page: usize, is_applied: bool) -> Option<ScriptLine> {
         let trimmed = raw.trim();
-        if trimmed.is_empty() || trimmed.starts_with("##") {
+        if trimmed.is_empty() || trimmed.starts_with("##") || markdown_page_header(trimmed).is_some() {
             return None;
         }
 
-        let prefix_source =
-            if self.options.strip_dash_prefix { trimmed.strip_prefix("- ").or_else(|| trimmed.strip_prefix("— ")).unwrap_or(trimmed) } else { trimmed };
-        let style_match = self.match_script_prefix(prefix_source);
-        let text_source = style_match.map_or(trimmed, |(_, text)| text);
+        // Style prefixes are checked before a list marker is removed, so `* REG: text` still
+        // selects the `REG` style while a plain `* item` stays a list item.
+        let mut style_match = self.match_script_prefix(trimmed);
+        if style_match.is_none() && self.options.strip_dash_prefix {
+            let list_source = trimmed.strip_prefix("- ").or_else(|| trimmed.strip_prefix("— ")).or_else(|| trimmed.strip_prefix("* "));
+            if let Some(list_source) = list_source {
+                style_match = self.match_script_prefix(list_source);
+            }
+        }
+        let text_source = match style_match {
+            Some((_, text)) => text,
+            None if self.options.strip_dash_prefix => match trimmed.strip_prefix("* ") {
+                Some(text) => text,
+                None => trimmed,
+            },
+            None => trimmed,
+        };
         let text = clean_script_line_with_options(text_source, &self.options);
         if text.is_empty() {
             return None;
@@ -1366,6 +1384,13 @@ impl TypesetterState {
     }
 }
 
+/// A page number from a Markdown heading (`# Page 12`, `## Стр. 3`). Other headings and notes are
+/// not page headers: a `##` line that does not name a page stays a comment.
+fn markdown_page_header(line: &str) -> Option<usize> {
+    let rest = line.strip_prefix('#')?;
+    detect_page_header(rest.trim_start_matches('#').trim_start())
+}
+
 /// Распознает заголовок страницы манги (например: "Page 1", "P02", "Стр. 3", "=== Page 4 ===").
 pub fn detect_page_header(line: &str) -> Option<usize> {
     let s = line.trim();
@@ -1509,11 +1534,7 @@ fn refine_bright_bbox(surface: &Surface, area: Rect, body: &[u8], gw: usize, gh:
         stack.push((x, y - 1));
         stack.push((x, y + 1));
     }
-    if x1 <= x0 || y1 <= y0 {
-        None
-    } else {
-        Some(Rect::new(x0, y0, x1, y1))
-    }
+    if x1 <= x0 || y1 <= y0 { None } else { Some(Rect::new(x0, y0, x1, y1)) }
 }
 
 /// Traces the outline of a balloon on a finished surface.
@@ -1639,11 +1660,7 @@ pub fn detect_speech_bubble_bounds_in_surface(surface: &Surface, anchor_x: i32, 
     let refined = refine_bright_bbox(surface, area, &body, gw, gh, window, w, h)?;
     let width = refined.width();
     let height = refined.height();
-    if width >= 20 && height >= 20 && width <= 2400 && height <= 2400 {
-        Some(refined)
-    } else {
-        None
-    }
+    if width >= 20 && height >= 20 && width <= 2400 && height <= 2400 { Some(refined) } else { None }
 }
 
 /// Builds the contour line-breaking proposals for the menu.
@@ -1716,8 +1733,7 @@ impl BubbleBodyScan {
     }
 
     fn contains(&self, x: i32, y: i32) -> bool {
-        self.cell_at(x, y)
-            .is_some_and(|(gx, gy)| self.body.get(gy * self.gw + gx).is_some_and(|v| *v != 0))
+        self.cell_at(x, y).is_some_and(|(gx, gy)| self.body.get(gy * self.gw + gx).is_some_and(|v| *v != 0))
     }
 }
 
@@ -1946,13 +1962,7 @@ fn bubble_body_scan_surface(selection: &Surface, bounds: Rect) -> Option<BubbleB
     if ex1 <= ex0 || ey1 <= ey0 {
         return None;
     }
-    Some(BubbleBodyScan {
-        rect,
-        gw,
-        gh,
-        body,
-        bbox_surface: Rect::new(rect.x0 + ex0 as i32, rect.y0 + ey0 as i32, rect.x0 + ex1 as i32, rect.y0 + ey1 as i32),
-    })
+    Some(BubbleBodyScan { rect, gw, gh, body, bbox_surface: Rect::new(rect.x0 + ex0 as i32, rect.y0 + ey0 as i32, rect.x0 + ex1 as i32, rect.y0 + ey1 as i32) })
 }
 
 fn contour_profile(selection: &Surface, bounds: Rect, body: Option<&BubbleBodyScan>) -> Result<Vec<(i32, i32, i32)>, String> {
@@ -2070,12 +2080,14 @@ fn has_closing_marker(text: &str, marker: &str, after: usize) -> bool {
     false
 }
 
-/// Removes Markdown `**bold**` / `__bold__` and `*italic*` / `_italic_` markers while retaining
-/// the style of each script word, so inserted layers stay natively editable type.
+/// Removes Markdown `**bold**` / `__bold__`, `*italic*` / `_italic_` and paired `~~strike~~`
+/// markers while retaining the style of each script word, so inserted layers stay natively
+/// editable type.
 pub fn parse_script_markup(text: &str) -> (String, Vec<ScriptMarkupWord>) {
     let mut output = String::with_capacity(text.len());
     let mut words = Vec::new();
     let (mut bold, mut italic) = (false, false);
+    let mut struck = false;
     let mut word = ScriptMarkupWord::default();
     let mut at = 0usize;
     while at < text.len() {
@@ -2091,6 +2103,11 @@ pub fn parse_script_markup(text: &str) -> (String, Vec<ScriptMarkupWord>) {
         }
 
         let remaining = text.get(at..).unwrap_or_default();
+        if remaining.starts_with("~~") && (struck || has_closing_marker(text, "~~", at + 2)) {
+            struck = !struck;
+            at += 2;
+            continue;
+        }
         let marker = if remaining.starts_with("**") {
             Some(("**", true))
         } else if remaining.starts_with("__") {
@@ -2847,9 +2864,8 @@ pub fn fit_script_text_to_selection(
     if profile.len() < 2 {
         return Ok(None);
     }
-    let fit_bounds = body_scan
-        .as_ref()
-        .map_or_else(|| selection.content_bounds().intersect(&document_bounds), |scan| scan.bbox_surface.intersect(&document_bounds));
+    let fit_bounds =
+        body_scan.as_ref().map_or_else(|| selection.content_bounds().intersect(&document_bounds), |scan| scan.bbox_surface.intersect(&document_bounds));
     if fit_bounds.width() < 8 || fit_bounds.height() < 8 {
         return Ok(None);
     }
@@ -2998,6 +3014,46 @@ mod tests {
     fn typesetter_options_default_to_no_auto_clean() {
         let options = TypesetterOptions::default();
         assert!(!options.auto_clean, "auto_clean must default to off");
+    }
+
+    #[test]
+    fn dynamic_font_size_defaults_off_for_new_and_older_settings() {
+        assert!(!TypesetterOptions::default().dynamic_font_size);
+        let imported: TypesetterOptions = serde_json::from_str(
+            r#"{"auto_page_switch":true,"line_spacing_sync":true,"strip_character_names":true,"strip_dash_prefix":true,"optical_baseline_factor":0.35,"hanging_punctuation":true}"#,
+        )
+        .unwrap();
+        assert!(!imported.dynamic_font_size, "settings written before the toggle existed keep the old 100% behaviour");
+    }
+
+    #[test]
+    fn markdown_page_headings_switch_pages_and_notes_stay_comments() {
+        let mut state = TypesetterState::default();
+        state.load_script("# Page 2\nLine A\n## Стр. 3\nLine B\n## Page 4\nLine C\n## translator note\nLine D");
+        let texts: Vec<&str> = state.lines.iter().map(|line| line.text.as_str()).collect();
+        assert_eq!(texts, ["Line A", "Line B", "Line C", "Line D"]);
+        let pages: Vec<usize> = state.lines.iter().map(|line| line.page).collect();
+        assert_eq!(pages, [2, 3, 4, 4]);
+    }
+
+    #[test]
+    fn star_list_markers_keep_style_prefix_matching() {
+        let mut state = TypesetterState::default();
+        state.presets[0].script_prefixes = vec!["REG".into()];
+        state.load_script("* REG: Hello\n* plain item");
+        assert_eq!(state.lines.len(), 2);
+        assert_eq!(state.lines[0].text, "Hello");
+        assert_eq!(state.lines[0].matched_preset, Some(0));
+        assert_eq!(state.lines[1].text, "plain item");
+    }
+
+    #[test]
+    fn script_markdown_clears_paired_strikethrough_without_touching_other_markers() {
+        let (plain, words) = parse_script_markup("~~old~~ **bold** __also__ *it* _too_");
+        assert_eq!(plain, "old bold also it too");
+        assert_eq!(script_markup_run_params(&plain, &words).len(), 4);
+        let (unmatched, _) = parse_script_markup("keep ~~open");
+        assert_eq!(unmatched, "keep ~~open");
     }
 
     #[test]
@@ -3914,13 +3970,8 @@ mod tests {
         }
         let mut selection = Surface::new(photocraft_color::PixelFormat::GRAY8);
         selection.write_region(bounds, &pixels);
-        let mut preset = TextStylePreset {
-            font_family: "Inter".into(),
-            font_postscript: String::new(),
-            font_size: 24.0,
-            leading: 28.0,
-            ..TextStylePreset::default()
-        };
+        let mut preset =
+            TextStylePreset { font_family: "Inter".into(), font_postscript: String::new(), font_size: 24.0, leading: 28.0, ..TextStylePreset::default() };
         let text = "This is a long sample dialogue that must be wrapped strictly inside the round body of the speech bubble, and it keeps going well beyond a single line so the layout has to break it";
         let started = std::time::Instant::now();
         let fitted = fit_script_text_to_selection(text, &mut preset, &selection, bounds, 72.0, true, 75.0).unwrap();

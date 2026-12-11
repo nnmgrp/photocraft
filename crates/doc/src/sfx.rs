@@ -256,11 +256,7 @@ fn finite_f32(v: f32, fallback: f32) -> f32 {
 }
 
 fn finite_color(c: Color) -> Color {
-    Color {
-        mode: c.mode,
-        c: c.c.map(|v| finite_f32(v, 0.0).clamp(0.0, 1.0)),
-        alpha: finite_f32(c.alpha, 1.0).clamp(0.0, 1.0),
-    }
+    Color { mode: c.mode, c: c.c.map(|v| finite_f32(v, 0.0).clamp(0.0, 1.0)), alpha: finite_f32(c.alpha, 1.0).clamp(0.0, 1.0) }
 }
 
 /// Active canvas manipulation mode for the SFX tool (`Mode`).
@@ -336,6 +332,19 @@ pub enum SfxV3EdgeMode {
     OneBit,
     /// Rough Pencil / Dry Edge kasure breakup with core protection.
     Rough,
+}
+
+/// Relative kasure zone applied by v3 edge kasure on the stroke band (and optionally the fill).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SfxKasureZone {
+    /// Dry breakup everywhere across the whole stroke (legacy Ukiyo edge-weight profile).
+    #[default]
+    WholeStroke,
+    /// Breaks only the two outer edges, keeping the ink core intact (`core_protect_frac`).
+    EdgeOnly,
+    /// Keeps a solid rim inside the band edges and textures/factures the center.
+    KeepRim,
 }
 
 /// Spike orientation strategy for [`SfxLineStyle::SugomiV3`].
@@ -665,6 +674,14 @@ pub struct SfxLineEffect {
     /// `KakeEdge` beta-fill balance (`0..=100%`, default `50%`; `50%` = no shift).
     #[serde(default = "default_50")]
     pub kakeami_edge_balance_pct: f32,
+
+    // --- SFX v3 kasure zones (relative dry-ink breakup across the stroke band / fill) ---
+    /// Where v3 edge kasure aggressively dries the ink (`Весь штрих` / `Только край` / `Внутри с каймой`).
+    #[serde(default)]
+    pub v3_kasure_zone: SfxKasureZone,
+    /// `true` applies the same v3 kasure breakup to the glyph FILL (`face_cov`) as an independent pass.
+    #[serde(default)]
+    pub v3_kasure_on_fill: bool,
 }
 
 impl Default for SfxLineEffect {
@@ -756,6 +773,8 @@ impl Default for SfxLineEffect {
             kakeami_stroke_width_pct: 100.0,
             kakeami_wobble_pct: 100.0,
             kakeami_edge_balance_pct: 50.0,
+            v3_kasure_zone: SfxKasureZone::WholeStroke,
+            v3_kasure_on_fill: false,
         }
     }
 }
@@ -987,13 +1006,7 @@ pub struct SfxVectorShadow {
 
 impl Default for SfxVectorShadow {
     fn default() -> Self {
-        Self {
-            enabled: false,
-            angle_deg: 52.0,
-            distance_px: 0.0,
-            extrude_depth_px: 0.0,
-            color: default_ink(),
-        }
+        Self { enabled: false, angle_deg: 52.0, distance_px: 0.0, extrude_depth_px: 0.0, color: default_ink() }
     }
 }
 
@@ -1263,26 +1276,12 @@ impl SfxShtackFillSpec {
                 self.flow_overrides[idx].enabled = next_enabled;
             }
         } else if self.flow_overrides.len() < MAX_SFX_FLOW_OVERRIDES {
-            self.flow_overrides.push(SfxFlowEndOverride {
-                glyph_index,
-                uv,
-                dir: ndir,
-                enabled: !default_enabled,
-                angle_offset_deg: 0.0,
-                length_scale: 1.0,
-            });
+            self.flow_overrides.push(SfxFlowEndOverride { glyph_index, uv, dir: ndir, enabled: !default_enabled, angle_offset_deg: 0.0, length_scale: 1.0 });
         }
     }
 
     /// Sets a custom dragged angle offset and length scale on one endpoint (enabling it).
-    pub fn set_flow_override_vector(
-        &mut self,
-        glyph_index: u16,
-        uv: [f32; 2],
-        base_dir: [f32; 2],
-        angle_offset_deg: f32,
-        length_scale: f32,
-    ) {
+    pub fn set_flow_override_vector(&mut self, glyph_index: u16, uv: [f32; 2], base_dir: [f32; 2], angle_offset_deg: f32, length_scale: f32) {
         let dl = base_dir[0].hypot(base_dir[1]).max(1e-6);
         let ndir = [base_dir[0] / dl, base_dir[1] / dl];
         let ang = finite_f32(angle_offset_deg, 0.0).clamp(-165.0, 165.0);
@@ -1292,14 +1291,7 @@ impl SfxShtackFillSpec {
             self.flow_overrides[idx].angle_offset_deg = ang;
             self.flow_overrides[idx].length_scale = len;
         } else if self.flow_overrides.len() < MAX_SFX_FLOW_OVERRIDES {
-            self.flow_overrides.push(SfxFlowEndOverride {
-                glyph_index,
-                uv,
-                dir: ndir,
-                enabled: true,
-                angle_offset_deg: ang,
-                length_scale: len,
-            });
+            self.flow_overrides.push(SfxFlowEndOverride { glyph_index, uv, dir: ndir, enabled: true, angle_offset_deg: ang, length_scale: len });
         }
     }
 
@@ -1795,17 +1787,7 @@ pub struct SfxGlyphTransform {
 
 impl Default for SfxGlyphTransform {
     fn default() -> Self {
-        Self {
-            glyph_index: 0,
-            dx: 0.0,
-            dy: 0.0,
-            scale_x: 1.0,
-            scale_y: 1.0,
-            rotation_deg: 0.0,
-            skew_x_deg: 0.0,
-            skew_y_deg: 0.0,
-            corners: [[0.0, 0.0]; 4],
-        }
+        Self { glyph_index: 0, dx: 0.0, dy: 0.0, scale_x: 1.0, scale_y: 1.0, rotation_deg: 0.0, skew_x_deg: 0.0, skew_y_deg: 0.0, corners: [[0.0, 0.0]; 4] }
     }
 }
 
@@ -1888,8 +1870,7 @@ impl SfxMeshLattice {
 
     pub fn is_identity(&self) -> bool {
         let rest = Self::rest_grid(self.cols, self.rows);
-        self.points.len() == rest.len()
-            && self.points.iter().zip(rest.iter()).all(|(a, b)| (a[0] - b[0]).abs() < 1e-6 && (a[1] - b[1]).abs() < 1e-6)
+        self.points.len() == rest.len() && self.points.iter().zip(rest.iter()).all(|(a, b)| (a[0] - b[0]).abs() < 1e-6 && (a[1] - b[1]).abs() < 1e-6)
     }
 
     pub fn validate(&mut self) {
@@ -2252,9 +2233,7 @@ impl SfxData {
             .iter()
             .enumerate()
             .filter_map(|(index, pass)| match pass {
-                SfxStylePass::Stroke { width_px, .. } | SfxStylePass::InnerGlow { width_px, .. } => {
-                    Some((index, finite_f32(*width_px, 0.0).max(0.0)))
-                }
+                SfxStylePass::Stroke { width_px, .. } | SfxStylePass::InnerGlow { width_px, .. } => Some((index, finite_f32(*width_px, 0.0).max(0.0))),
                 _ => None,
             })
             .collect();
@@ -2512,12 +2491,39 @@ mod tests {
     }
 
     #[test]
+    fn v3_kasure_zone_fields_default_for_legacy_documents() {
+        // Old `.pcraft` files never carried `v3_kasure_zone` / `v3_kasure_on_fill`; both must
+        // deserialize to safe defaults (WholeStroke / false) and round-trip unchanged.
+        let legacy_line: SfxLineEffect = serde_json::from_str(r#"{"style":"heavyStackV3","heavyStackMode":"fude","v3KasureZone":"edgeOnly"}"#).unwrap();
+        assert_eq!(legacy_line.v3_kasure_zone, SfxKasureZone::EdgeOnly);
+        assert!(!legacy_line.v3_kasure_on_fill);
+
+        let legacy: SfxData = serde_json::from_str(r#"{"text":"FSS!","lineEffect":{"style":"sugomiV3"}}"#).unwrap();
+        assert_eq!(legacy.line_effect.v3_kasure_zone, SfxKasureZone::WholeStroke);
+        assert!(!legacy.line_effect.v3_kasure_on_fill);
+
+        let mut fresh = SfxData::default();
+        assert_eq!(fresh.line_effect.v3_kasure_zone, SfxKasureZone::WholeStroke);
+        assert!(!fresh.line_effect.v3_kasure_on_fill);
+        fresh.line_effect.v3_kasure_zone = SfxKasureZone::KeepRim;
+        fresh.line_effect.v3_kasure_on_fill = true;
+        let json = serde_json::to_value(&fresh).unwrap();
+        let back: SfxData = serde_json::from_value(json).unwrap();
+        assert_eq!(back.line_effect.v3_kasure_zone, SfxKasureZone::KeepRim);
+        assert!(back.line_effect.v3_kasure_on_fill);
+        // And a full legacy SfxData (no new fields at all) still loads with defaults.
+        let raw = serde_json::to_value(&SfxData::default()).unwrap().as_object().unwrap().clone();
+        let mut obj = raw;
+        obj.remove("lineEffect");
+        let minimal: SfxData = serde_json::from_value(serde_json::Value::Object(obj)).unwrap();
+        assert_eq!(minimal.line_effect.v3_kasure_zone, SfxKasureZone::WholeStroke);
+    }
+
+    #[test]
     fn shtack_variant_legacy_serde_aliases_deserialize() {
-        let caps: SfxLineEffect =
-            serde_json::from_str(r#"{"style":"shtack","shtackVariant":"caps"}"#).unwrap();
+        let caps: SfxLineEffect = serde_json::from_str(r#"{"style":"shtack","shtackVariant":"caps"}"#).unwrap();
         assert_eq!(caps.shtack_variant, SfxShtackVariant::SaiPenSketch);
-        let ribbon: SfxLineEffect =
-            serde_json::from_str(r#"{"style":"shtack","shtackVariant":"ribbon"}"#).unwrap();
+        let ribbon: SfxLineEffect = serde_json::from_str(r#"{"style":"shtack","shtackVariant":"ribbon"}"#).unwrap();
         assert_eq!(ribbon.shtack_variant, SfxShtackVariant::DryPencil);
 
         // New names round-trip cleanly.
@@ -2528,29 +2534,14 @@ mod tests {
         }
 
         // A full legacy document JSON with `shtackVariant: "ribbon"` still loads.
-        let legacy: SfxData = serde_json::from_str(
-            r#"{"text":"BAM!","lineEffect":{"style":"shtack","shtackVariant":"ribbon"}}"#,
-        )
-        .unwrap();
+        let legacy: SfxData = serde_json::from_str(r#"{"text":"BAM!","lineEffect":{"style":"shtack","shtackVariant":"ribbon"}}"#).unwrap();
         assert_eq!(legacy.line_effect.shtack_variant, SfxShtackVariant::DryPencil);
     }
 
     #[test]
     fn apply_preset_preserves_size_font_vertical_and_scales_effect_widths() {
-        let mut data = SfxData {
-            text: "BOOM!".to_owned(),
-            font_family: "Anime Ace".to_owned(),
-            size_pt: 256.0,
-            vertical: true,
-            ..SfxData::default()
-        };
-        let mut preset = SfxPreset {
-            name: "Test Shtack".to_owned(),
-            font_family: "Impact".to_owned(),
-            size_pt: 64.0,
-            vertical: false,
-            ..SfxPreset::default()
-        };
+        let mut data = SfxData { text: "BOOM!".to_owned(), font_family: "Anime Ace".to_owned(), size_pt: 256.0, vertical: true, ..SfxData::default() };
+        let mut preset = SfxPreset { name: "Test Shtack".to_owned(), font_family: "Impact".to_owned(), size_pt: 64.0, vertical: false, ..SfxPreset::default() };
         preset.line_effect.style = SfxLineStyle::Shtack;
         preset.line_effect.halo_width_px = 10.0;
         preset.line_effect.shtack_overshoot_px = 20.0;
@@ -2812,11 +2803,7 @@ mod tests {
         assert!(data.blending.line_behind_fill);
 
         data.blending.secondary_fill = Some(SfxFillSource::ShtackHatch {
-            spec: SfxShtackFillSpec {
-                mode: SfxShtackFillMode::StrokeFlow,
-                overshoot_pct: 90.0,
-                ..SfxShtackFillSpec::default()
-            },
+            spec: SfxShtackFillSpec { mode: SfxShtackFillMode::StrokeFlow, overshoot_pct: 90.0, ..SfxShtackFillSpec::default() },
         });
         data.validate();
         let Some(SfxFillSource::ShtackHatch { spec: sec_spec }) = &data.blending.secondary_fill else {

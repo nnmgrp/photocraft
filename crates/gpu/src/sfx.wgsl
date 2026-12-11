@@ -124,7 +124,7 @@ fn fbm_2d(x: f32, y: f32, seed: u32) -> f32 {
 }
 
 fn crisp_paper_grain(x: f32, y: f32, seed: u32) -> f32 {
-    let micro = value_noise_2d(x * 1.15, y * 1.15, seed);
+    let micro = value_noise_2d(x, y, seed);
     let ix = i32(round(x));
     let iy = i32(round(y));
     let speckle = hash_u32(u32(ix) * 1662606333u + u32(iy) * 84348833u + seed);
@@ -674,7 +674,9 @@ fn fs_dry_grain_breakup(inp: QuadOut) -> @location(0) vec4<f32> {
 
     if fx.u0.x == 1u {
         // Edge-weighted Washi kasure (Ukiyo-e & SFX v3 `apply_edge_kasure_breakup_doc`).
-        // p2.x = core_protect_px (0.0 for legacy UkiyoBrush), u0.z = 1 for binary 1-bit snap.
+        // u0.w = zone_code: 0 = legacy Ukiyo profile, 1 = WholeStroke, 2 = EdgeOnly, 3 = KeepRim.
+        // p2.y = band half-width in doc px (`hw`), p2.z = core-protection FRACTION of `hw`.
+        // u0.z = 1 for binary 1-bit snap.
         let one_bit = fx.u0.z == 1u;
         var base_cv = cv;
         if one_bit {
@@ -684,10 +686,29 @@ fn fs_dry_grain_breakup(inp: QuadOut) -> @location(0) vec4<f32> {
             return vec4<f32>(base_cv, 0.0, 0.0, 1.0);
         }
         let s_in = load_clamped(tex_b, p);
-        let d_in = select(0.0, length(s_in.xy - pf) * fx.p0.z * inv_gs, s_in.x > -1e6);
-        let edge_weight = pow(1.0 - clamp((d_in - 1.0) / (2.8 + dryness * 5.0), 0.0, 1.0), 0.85);
-        let core_skip = clamp((dryness - 0.55) / 0.45, 0.0, 1.0) * 0.45;
-        let local_dry = clamp(dryness * (edge_weight * 1.15 + core_skip), 0.0, 1.0);
+        // CRITICAL JFA sentinel: a pixel with no seed inside the reach gets `s_in.x <= -1e6`
+        // and MUST be treated as infinitely far from the band edge (d_in >= hw), never as 0.0.
+        let d_in = select(1e6, length(s_in.xy - pf) * fx.p0.z * inv_gs, s_in.x > -1e6);
+        let hw = max(fx.p2.y, 1.0);
+        let t = clamp(d_in / hw, 0.0, 1.0);
+        var zone_w = 1.0 - 0.15 * t;
+        var use_core_protect = false;
+        if fx.u0.w == 0u {
+            // Legacy Ukiyo washi profile (bit-for-bit preserved, minus the sentinel bug):
+            // edge-weighted decay toward the core with a dryness-dependent core skip term.
+            let edge_weight = pow(1.0 - clamp((d_in - 1.0) / (2.8 + dryness * 5.0), 0.0, 1.0), 0.85);
+            let core_skip = clamp((dryness - 0.55) / 0.45, 0.0, 1.0) * 0.45;
+            zone_w = edge_weight * 1.15 + core_skip;
+            use_core_protect = fx.p2.x > 0.0;
+        } else if fx.u0.w == 2u {
+            zone_w = pow(1.0 - t, 1.6);
+            use_core_protect = fx.p2.z > 0.0;
+        } else if fx.u0.w == 3u {
+            let st = t * t * (3.0 - 2.0 * t);
+            let s2 = 0.10 + (0.22 - 0.10) * st;
+            zone_w = s2 * s2 * (3.0 - 2.0 * s2);
+        }
+        let local_dry = clamp(dryness * zone_w * 1.15, 0.0, 1.0);
         if local_dry <= 0.02 {
             return vec4<f32>(base_cv, 0.0, 0.0, 1.0);
         }
@@ -702,9 +723,9 @@ fn fs_dry_grain_breakup(inp: QuadOut) -> @location(0) vec4<f32> {
             let slope = 3.0 + sharp * sharp * 55.0;
             keep = clamp((ink_score - thresh) * slope + 0.5, 0.0, 1.0);
         }
-        let core_protect = fx.p2.x;
-        if core_protect > 0.0 {
-            let ramp = pow(clamp((d_in - 1.0) / core_protect, 0.0, 1.0), 0.8);
+        if use_core_protect {
+            let cp = select(fx.p2.x, fx.p2.z * 0.35 * hw, fx.u0.w != 0u);
+            let ramp = pow(clamp((d_in - 1.0) / cp, 0.0, 1.0), 0.8);
             keep = max(keep, ramp);
         }
         var out_cov = base_cv * keep;
@@ -784,8 +805,16 @@ fn fs_shibufude_perturb(inp: QuadOut) -> @location(0) vec4<f32> {
     let lw = max(fx.p1.z, 4.0);
     let inv_w = 1.0 / lw;
     let wf = 0.32 * inv_w;
-    let warp_amp = lw * 0.45 * rough;
-    let r_amp = 0.36 + 0.64 * rough;
+    // Kado (`u0.x == 0`): sharper angular facets — weaker warp/radial, no micro wrinkle,
+    // deeper chip/bump powers. Maru (`u0.x == 1`): soft smooth round profile.
+    let is_kado = fx.u0.x == 0u;
+    let warp_amp = lw * 0.45 * rough * select(1.0, 0.45, is_kado);
+    let r_amp = (0.36 + 0.64 * rough) * select(1.0, 0.60, is_kado);
+    let n_fine_w = select(1.38, 0.07, is_kado);
+    let n_micro_w = select(2.85, 0.0, is_kado);
+    let chip_thr = select(0.65, 0.70, is_kado);
+    let chip_pow = select(1.6, 2.6, is_kado);
+    let bump_pow = select(1.7, 2.4, is_kado);
     let seed = fx.u0.y;
     let s_warp1 = seed * 97u + 11u;
     let s_warp2 = seed * 97u + 29u;
@@ -799,19 +828,22 @@ fn fs_shibufude_perturb(inp: QuadOut) -> @location(0) vec4<f32> {
 
     let n_low = (rot_noise_2d(dp.x, dp.y, 0.37, 0.18 * inv_w, s_mul + 17u) - 0.5) * 2.0;
     let n_mid = (rot_noise_2d(px, py, 1.09, 0.54 * inv_w, s_mul + 41u) - 0.5) * 2.0;
-    let n_fine = (rot_noise_2d(px, py, 1.93, 1.38 * inv_w, s_mul + 89u) - 0.5) * 2.0;
-    let n_micro = (rot_noise_2d(dp.x, dp.y, 2.61, 2.85 * inv_w, s_mul + 151u) - 0.5) * 2.0;
+    let n_fine = (rot_noise_2d(px, py, 1.93, n_fine_w * inv_w, s_mul + 89u) - 0.5) * 2.0;
+    var n_micro = 0.0;
+    if n_micro_w > 0.0 {
+        n_micro = (rot_noise_2d(dp.x, dp.y, 2.61, n_micro_w * inv_w, s_mul + 151u) - 0.5) * 2.0;
+    }
 
     let c1 = rot_noise_2d(px, py, 0.73, 0.78 * inv_w, s_mul + 211u);
     let c2 = rot_noise_2d(px, py, 2.29, 1.72 * inv_w, s_mul + 277u);
     let c_mix = c1 * 0.62 + c2 * 0.38;
-    let chip = max(c_mix - 0.65, 0.0) / 0.35;
+    let chip = max(c_mix - chip_thr, 0.0) / (1.0 - chip_thr);
     let bump = max(0.30 - c_mix, 0.0) / 0.30;
 
     let disp = clamp(
         (n_low * 0.26 + n_mid * 0.21 + n_fine * 0.125 + n_micro * 0.065) * lw * r_amp
-            + pow(bump, 1.7) * (lw * 0.24 * rough)
-            - pow(chip, 1.6) * (lw * 0.40 * rough),
+            + pow(bump, bump_pow) * (lw * 0.24 * rough)
+            - pow(chip, chip_pow) * (lw * 0.40 * rough),
         -lw * 0.36,
         lw * 0.42,
     );

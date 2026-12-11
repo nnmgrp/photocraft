@@ -7,11 +7,10 @@
 use egui::{Color32, RichText, Stroke, Ui, vec2};
 use photocraft_algo::{DotShape, PatternType};
 use photocraft_doc::sfx::{
-    MAX_SFX_BLEND_EFFECTS, MAX_SFX_SPLINE_POINTS, ScreentoneSpec, SfxBlendEffect, SfxBlending, SfxChannelBlend, SfxData, SfxDistress,
-    SfxDryBrushEngine, SfxDryBrushSpec, SfxFillSource, SfxFreeTransform, SfxGlyphTransform, SfxHeavyStackMode, SfxKakeamiV4Mode, SfxLineEffect,
-    SfxLineJoin, SfxLineStyle, SfxMeshInterpolation, SfxPreset, SfxShibufudeProfile, SfxShtackFillMode, SfxShtackFillSpec,
-    SfxShtackFlowOvershoot, SfxShtackOvershootMode, SfxShtackVariant, SfxSpikeShape, SfxStrokePosition, SfxStylePass, SfxSugomiDirection,
-    SfxV3EdgeMode, SfxWarpMode,
+    MAX_SFX_BLEND_EFFECTS, MAX_SFX_SPLINE_POINTS, ScreentoneSpec, SfxBlendEffect, SfxBlending, SfxChannelBlend, SfxData, SfxDistress, SfxDryBrushEngine,
+    SfxDryBrushSpec, SfxFillSource, SfxFreeTransform, SfxGlyphTransform, SfxHeavyStackMode, SfxKakeamiV4Mode, SfxKasureZone, SfxLineEffect, SfxLineJoin,
+    SfxLineStyle, SfxMeshInterpolation, SfxPreset, SfxShibufudeProfile, SfxShtackFillMode, SfxShtackFillSpec, SfxShtackFlowOvershoot, SfxShtackOvershootMode,
+    SfxShtackVariant, SfxSpikeShape, SfxStrokePosition, SfxStylePass, SfxSugomiDirection, SfxV3EdgeMode, SfxWarpMode,
 };
 use photocraft_doc::{Color, LayerId};
 use photocraft_manga_core::sfx_geom::{PreparedSfx, sample_catmull_rom};
@@ -213,15 +212,13 @@ fn ui_scale(st: &SfxPanelState) -> f32 {
 }
 
 fn section_card(ui: &mut Ui, t: Tokens, add_contents: impl FnOnce(&mut Ui)) {
-    egui::Frame::group(ui.style())
-        .fill(t.dock)
-        .stroke(Stroke::new(1.0, t.card_border))
-        .corner_radius(t.radius)
-        .inner_margin(egui::Margin::same(7))
-        .show(ui, |ui| {
+    egui::Frame::group(ui.style()).fill(t.dock).stroke(Stroke::new(1.0, t.card_border)).corner_radius(t.radius).inner_margin(egui::Margin::same(7)).show(
+        ui,
+        |ui| {
             ui.set_width(ui.available_width().max(1.0));
             add_contents(ui);
-        });
+        },
+    );
 }
 
 fn section_header(ui: &mut Ui, t: Tokens, title: &str, badge: &str, badge_color: Color32) {
@@ -591,19 +588,14 @@ fn draw_header_and_tabs(ui: &mut Ui, st: &mut SfxPanelState, t: Tokens, target: 
     ui.horizontal(|ui| {
         ui.strong("SFX Lettering");
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let status = if let Some(id) = target.layer_id.filter(|_| target.data.is_some()) {
-                format!("Live #{}", id.0)
-            } else {
-                "Draft (New)".to_owned()
-            };
+            let status = if let Some(id) = target.layer_id.filter(|_| target.data.is_some()) { format!("Live #{}", id.0) } else { "Draft (New)".to_owned() };
             ui.label(RichText::new(status).color(sfx_text_palette(t).sky).monospace().size(10.5));
             let (badge_txt, badge_col, badge_tip) = if target.gpu_active {
                 ("⚡ GPU", sfx_text_palette(t).emerald, "Аппаратное ускорение wgpu/WGSL активно (60 FPS превью + GPU-коммит)")
             } else {
                 ("CPU", sfx_text_palette(t).amber, "Программный рендер CPU (GPU недоступен или активен несовместимый режим)")
             };
-            ui.label(RichText::new(badge_txt).color(badge_col).monospace().strong().size(9.5))
-                .on_hover_text(badge_tip);
+            ui.label(RichText::new(badge_txt).color(badge_col).monospace().strong().size(9.5)).on_hover_text(badge_tip);
         });
     });
 
@@ -630,13 +622,9 @@ fn draw_header_and_tabs(ui: &mut Ui, st: &mut SfxPanelState, t: Tokens, target: 
         ui.add_space(4.0);
         dim_label(ui, t, "Лайн:");
         color_swatch_compact(ui, &mut st.draft.line_effect.line_color);
-        let width_from_style = matches!(
-            st.draft.line_effect.style,
-            SfxLineStyle::SugomiV3 | SfxLineStyle::HeavyStackV3 | SfxLineStyle::KakeamiV4
-        );
-        let width = ui.add_enabled_ui(!width_from_style, |ui| {
-            crate::widgets::value_field(ui, &mut st.draft.line_effect.line_width_px, 0.0..=64.0 * scale, "px", 46.0)
-        });
+        let width_from_style = matches!(st.draft.line_effect.style, SfxLineStyle::SugomiV3 | SfxLineStyle::HeavyStackV3 | SfxLineStyle::KakeamiV4);
+        let width =
+            ui.add_enabled_ui(!width_from_style, |ui| crate::widgets::value_field(ui, &mut st.draft.line_effect.line_width_px, 0.0..=64.0 * scale, "px", 46.0));
         if width_from_style {
             width.response.on_disabled_hover_text("Ширина этого стиля управляется в его параметрах ниже");
         }
@@ -677,30 +665,27 @@ fn draw_presets_card(ui: &mut Ui, st: &mut SfxPanelState, t: Tokens, target: &Sf
         let label = selected_preset_label(ui.ctx());
         let mut picked: Option<(String, bool)> = None;
 
-        craft_ui::ComboBox::from_id_salt("sfx_presets_combo")
-            .width(ui.available_width())
-            .selected_text(RichText::new(label).size(10.5))
-            .show_ui(ui, |ui| {
-                ui.set_min_width(240.0);
-                ui.label(RichText::new("SFX v3 (Python 1:1)").strong().size(10.0).color(sfx_text_palette(t).emerald));
-                for preset in sfx_v3_starter_presets() {
-                    let resp = ui.selectable_label(false, RichText::new(&preset.name).size(10.5).color(preset_title_color(&preset, t)));
-                    if resp.on_hover_text(&preset.description).clicked() {
-                        picked = Some((preset.name.clone(), true));
+        craft_ui::ComboBox::from_id_salt("sfx_presets_combo").width(ui.available_width()).selected_text(RichText::new(label).size(10.5)).show_ui(ui, |ui| {
+            ui.set_min_width(240.0);
+            ui.label(RichText::new("SFX v3 (Python 1:1)").strong().size(10.0).color(sfx_text_palette(t).emerald));
+            for preset in sfx_v3_starter_presets() {
+                let resp = ui.selectable_label(false, RichText::new(&preset.name).size(10.5).color(preset_title_color(&preset, t)));
+                if resp.on_hover_text(&preset.description).clicked() {
+                    picked = Some((preset.name.clone(), true));
+                }
+            }
+            if !target.presets.is_empty() {
+                crate::widgets::hairline(ui);
+                ui.label(RichText::new("Пользовательские пресеты").strong().size(10.0).color(sfx_text_palette(t).sky));
+                for preset in target.presets {
+                    let sub = if preset.description.is_empty() { "JSON Preset" } else { preset.description.as_str() };
+                    let resp = ui.selectable_label(false, RichText::new(&preset.name).size(10.5).color(preset_title_color(preset, t)));
+                    if resp.on_hover_text(sub).clicked() {
+                        picked = Some((preset.name.clone(), false));
                     }
                 }
-                if !target.presets.is_empty() {
-                    crate::widgets::hairline(ui);
-                    ui.label(RichText::new("Пользовательские пресеты").strong().size(10.0).color(sfx_text_palette(t).sky));
-                    for preset in target.presets {
-                        let sub = if preset.description.is_empty() { "JSON Preset" } else { preset.description.as_str() };
-                        let resp = ui.selectable_label(false, RichText::new(&preset.name).size(10.5).color(preset_title_color(preset, t)));
-                        if resp.on_hover_text(sub).clicked() {
-                            picked = Some((preset.name.clone(), false));
-                        }
-                    }
-                }
-            });
+            }
+        });
 
         if let Some((name, is_starter)) = picked {
             if is_starter {
@@ -725,7 +710,8 @@ fn draw_presets_card(ui: &mut Ui, st: &mut SfxPanelState, t: Tokens, target: &Sf
             let field_w = (ui.available_width() - 96.0).max(60.0);
             ui.add(egui::TextEdit::singleline(&mut st.preset_name).hint_text("Имя пресета...").desired_width(field_w));
             let name = st.preset_name.trim().to_owned();
-            if ui.add_enabled(!name.is_empty(), egui::Button::new("Save")).on_hover_text("Сохранить текущий SFX как пресет").clicked() {
+            if ui.add_enabled(!name.is_empty(), egui::Button::new("Save")).on_hover_text("Сохранить текущий SFX как пресет").clicked()
+            {
                 let mut preset = st.draft.to_preset(&name);
                 preset.validate();
                 out.commands.push(OutCommand::new("sfx.presets.save", json!({ "preset": preset })));
@@ -1104,21 +1090,14 @@ fn draw_line_effect_card(ui: &mut Ui, st: &mut SfxPanelState, t: Tokens) {
             .show_ui(ui, |ui| {
                 ui.set_min_width(240.0);
                 ui.label(RichText::new("Базовые").strong().size(10.0).color(t.text_dim));
-                for (style, label) in [
-                    (SfxLineStyle::Clean, "Clean"),
-                    (SfxLineStyle::OneBit, "1-Bit"),
-                    (SfxLineStyle::Spikes, "Шипы"),
-                ] {
+                for (style, label) in [(SfxLineStyle::Clean, "Clean"), (SfxLineStyle::OneBit, "1-Bit"), (SfxLineStyle::Spikes, "Шипы")] {
                     if ui.selectable_label(cur == style, RichText::new(label).size(10.5).color(t.text)).clicked() {
                         picked = Some(style);
                     }
                 }
                 ui.label(RichText::new("Манга-перо").strong().size(10.0).color(t.text_dim));
-                for (style, label) in [
-                    (SfxLineStyle::GPenNib, "✒ G-Pen"),
-                    (SfxLineStyle::BrushStroke, "🖌 Кисть"),
-                    (SfxLineStyle::Shtack, "⚡ Shtack"),
-                ] {
+                for (style, label) in [(SfxLineStyle::GPenNib, "✒ G-Pen"), (SfxLineStyle::BrushStroke, "🖌 Кисть"), (SfxLineStyle::Shtack, "⚡ Shtack")]
+                {
                     if ui.selectable_label(cur == style, RichText::new(label).size(10.5).color(t.text)).clicked() {
                         picked = Some(style);
                     }
@@ -1205,37 +1184,13 @@ fn draw_line_effect_card(ui: &mut Ui, st: &mut SfxPanelState, t: Tokens) {
                 ui.horizontal(|ui| {
                     dim_label(ui, t, "Вылет:");
                     ui.columns(3, |cols| {
-                        if seg_button(
-                            &mut cols[0],
-                            le.shtack_overshoot_mode == SfxShtackOvershootMode::FreeEnds,
-                            ACCENT_SKY,
-                            "Края",
-                            t,
-                        )
-                        .clicked()
-                        {
+                        if seg_button(&mut cols[0], le.shtack_overshoot_mode == SfxShtackOvershootMode::FreeEnds, ACCENT_SKY, "Края", t).clicked() {
                             le.shtack_overshoot_mode = SfxShtackOvershootMode::FreeEnds;
                         }
-                        if seg_button(
-                            &mut cols[1],
-                            le.shtack_overshoot_mode == SfxShtackOvershootMode::OuterOnly,
-                            ACCENT_SKY,
-                            "Стыки",
-                            t,
-                        )
-                        .clicked()
-                        {
+                        if seg_button(&mut cols[1], le.shtack_overshoot_mode == SfxShtackOvershootMode::OuterOnly, ACCENT_SKY, "Стыки", t).clicked() {
                             le.shtack_overshoot_mode = SfxShtackOvershootMode::OuterOnly;
                         }
-                        if seg_button(
-                            &mut cols[2],
-                            le.shtack_overshoot_mode == SfxShtackOvershootMode::All,
-                            ACCENT_SKY,
-                            "Все",
-                            t,
-                        )
-                        .clicked()
-                        {
+                        if seg_button(&mut cols[2], le.shtack_overshoot_mode == SfxShtackOvershootMode::All, ACCENT_SKY, "Все", t).clicked() {
                             le.shtack_overshoot_mode = SfxShtackOvershootMode::All;
                         }
                     });
@@ -1246,7 +1201,9 @@ fn draw_line_effect_card(ui: &mut Ui, st: &mut SfxPanelState, t: Tokens) {
                 if le.shtack_variant == SfxShtackVariant::DryPencil {
                     slider_row_f32(ui, t, "Чёткость зерна:", &mut le.shtack_grain_sharpness_pct, 0.0..=100.0, "%");
                 }
-                ui.label(RichText::new("Внутренность буквы настраивается отдельно в секции «Заливка» (Полый / Solid / Shtack Fill).").size(9.5).color(t.text_dim));
+                ui.label(
+                    RichText::new("Внутренность буквы настраивается отдельно в секции «Заливка» (Полый / Solid / Shtack Fill).").size(9.5).color(t.text_dim),
+                );
             }
             SfxLineStyle::ShibufudeV3 => {
                 draw_shibufude_v3_controls(ui, le, scale, t);
@@ -1261,14 +1218,8 @@ fn draw_line_effect_card(ui: &mut Ui, st: &mut SfxPanelState, t: Tokens) {
                 draw_kakeami_v4_controls(ui, le, t);
             }
         }
-        if !matches!(
-            le.style,
-            SfxLineStyle::Shtack
-                | SfxLineStyle::ShibufudeV3
-                | SfxLineStyle::SugomiV3
-                | SfxLineStyle::HeavyStackV3
-                | SfxLineStyle::KakeamiV4
-        ) && (le.line_width_px > 0.05 || le.style != SfxLineStyle::Clean)
+        if !matches!(le.style, SfxLineStyle::Shtack | SfxLineStyle::ShibufudeV3 | SfxLineStyle::SugomiV3 | SfxLineStyle::HeavyStackV3 | SfxLineStyle::KakeamiV4)
+            && (le.line_width_px > 0.05 || le.style != SfxLineStyle::Clean)
         {
             slider_row_f32(ui, t, "Зерно бумаги на лайне:", &mut le.line_grain_pct, 0.0..=100.0, "%");
         }
@@ -1296,6 +1247,7 @@ fn draw_shibufude_v3_controls(ui: &mut Ui, le: &mut SfxLineEffect, scale: f32, t
         }
     });
     ui.checkbox(&mut le.shibufude_knockout, "Выворотка (抜き · ×0.84)");
+    draw_kasure_zone_controls(ui, le, t);
     slider_row_f32(ui, t, "Шероховатость:", &mut le.shibufude_roughness_pct, 0.0..=100.0, "%");
     slider_row_f32(ui, t, "Брызги (しぶき):", &mut le.shibufude_splatter_pct, 0.0..=100.0, "%");
     slider_row_f32(ui, t, "Разлёт брызг:", &mut le.shibufude_spread_px, 4.0..=120.0 * scale, "px");
@@ -1306,16 +1258,32 @@ fn draw_shibufude_v3_controls(ui: &mut Ui, le: &mut SfxLineEffect, scale: f32, t
     } else {
         slider_row_f32(ui, t, "Зерно 1-Bit:", &mut le.line_grain_pct, 0.0..=100.0, "%");
     }
-    egui::CollapsingHeader::new(RichText::new("Тонкие настройки").size(10.0).color(t.text_dim))
-        .id_salt("shibufude_v3_fine")
-        .default_open(false)
-        .show(ui, |ui| {
+    egui::CollapsingHeader::new(RichText::new("Тонкие настройки").size(10.0).color(t.text_dim)).id_salt("shibufude_v3_fine").default_open(false).show(
+        ui,
+        |ui| {
             slider_row_f32(ui, t, "Внутрь / Наружу:", &mut le.shibufude_inner_bias_pct, 0.0..=100.0, "%");
             if le.shibufude_profile == SfxShibufudeProfile::Kado {
                 slider_row_f32(ui, t, "Острота углов:", &mut le.shibufude_miter_limit, 1.2..=5.0, "");
             }
             slider_row_f32(ui, t, "Защита ядра:", &mut le.shibufude_core_protect_pct, 0.0..=200.0, "%");
-        });
+        },
+    );
+}
+
+fn draw_kasure_zone_controls(ui: &mut Ui, le: &mut SfxLineEffect, t: Tokens) {
+    ui.columns(3, |cols| {
+        if seg_button(&mut cols[0], le.v3_kasure_zone == SfxKasureZone::WholeStroke, ACCENT_SKY, "Весь штрих", t).clicked() {
+            le.v3_kasure_zone = SfxKasureZone::WholeStroke;
+        }
+        if seg_button(&mut cols[1], le.v3_kasure_zone == SfxKasureZone::EdgeOnly, ACCENT_AMBER, "Только край", t).clicked() {
+            le.v3_kasure_zone = SfxKasureZone::EdgeOnly;
+        }
+        if seg_button(&mut cols[2], le.v3_kasure_zone == SfxKasureZone::KeepRim, ACCENT_AMBER, "Внутри с каймой", t).clicked() {
+            le.v3_kasure_zone = SfxKasureZone::KeepRim;
+        }
+    });
+    ui.checkbox(&mut le.v3_kasure_on_fill, "Также на заливку");
+    ui.add_space(2.0);
 }
 
 fn draw_sugomi_v3_controls(ui: &mut Ui, le: &mut SfxLineEffect, t: Tokens) {
@@ -1333,13 +1301,12 @@ fn draw_sugomi_v3_controls(ui: &mut Ui, le: &mut SfxLineEffect, t: Tokens) {
         });
     });
     ui.add_space(2.0);
-    ui.columns(2, |cols| {
-        if seg_button(&mut cols[0], !le.sugomi_hollow, ACCENT_SKY, "Залитый (Solid)", t).clicked() {
-            le.sugomi_hollow = false;
+    ui.horizontal(|ui| {
+        if ui.add(egui::Button::new(RichText::new(if le.sugomi_hollow { "◉ Ободок (Hollow)" } else { "○ Полоса (сплошная)" }).size(10.5).strong())).clicked()
+        {
+            le.sugomi_hollow = !le.sugomi_hollow;
         }
-        if seg_button(&mut cols[1], le.sugomi_hollow, ACCENT_AMBER, "Полый (Hollow)", t).clicked() {
-            le.sugomi_hollow = true;
-        }
+        ui.label(RichText::new("Внутренний вырез полосы").size(10.0).color(t.text_dim));
     });
     ui.add_space(2.0);
     ui.columns(2, |cols| {
@@ -1352,23 +1319,21 @@ fn draw_sugomi_v3_controls(ui: &mut Ui, le: &mut SfxLineEffect, t: Tokens) {
     });
     slider_row_f32(ui, t, "Амплитуда шипов:", &mut le.sugomi_spike_amp_pct, 10.0..=160.0, "%");
     slider_row_f32(ui, t, "Глубина расщелин:", &mut le.sugomi_cleft_dip_pct, 0.0..=80.0, "%");
+    draw_kasure_zone_controls(ui, le, t);
     if le.sugomi_edge_mode == SfxV3EdgeMode::Rough {
         slider_row_f32(ui, t, "Сухость края:", &mut le.sugomi_dryness_pct, 0.0..=100.0, "%");
         slider_row_f32(ui, t, "Чёткость зерна:", &mut le.sugomi_sharpness_pct, 0.0..=100.0, "%");
     } else {
         slider_row_f32(ui, t, "Зерно 1-Bit:", &mut le.line_grain_pct, 0.0..=100.0, "%");
     }
-    egui::CollapsingHeader::new(RichText::new("Тонкие настройки").size(10.0).color(t.text_dim))
-        .id_salt("sugomi_v3_fine")
-        .default_open(false)
-        .show(ui, |ui| {
-            slider_row_f32(ui, t, "Шаг шипов:", &mut le.sugomi_spike_pitch_pct, 45.0..=220.0, "%");
-            slider_row_f32(ui, t, "Наклон шипов:", &mut le.sugomi_lean_pct, 0.0..=180.0, "%");
-            if le.sugomi_hollow {
-                slider_row_f32(ui, t, "Толщина обода:", &mut le.sugomi_band_scale_pct, 30.0..=250.0, "%");
-            }
-            slider_row_f32(ui, t, "Внутр. зубцы:", &mut le.sugomi_inner_tooth_pct, 0.0..=100.0, "%");
-        });
+    egui::CollapsingHeader::new(RichText::new("Тонкие настройки").size(10.0).color(t.text_dim)).id_salt("sugomi_v3_fine").default_open(false).show(ui, |ui| {
+        slider_row_f32(ui, t, "Шаг шипов:", &mut le.sugomi_spike_pitch_pct, 45.0..=220.0, "%");
+        slider_row_f32(ui, t, "Наклон шипов:", &mut le.sugomi_lean_pct, 0.0..=180.0, "%");
+        if le.sugomi_hollow {
+            slider_row_f32(ui, t, "Толщина обода:", &mut le.sugomi_band_scale_pct, 30.0..=250.0, "%");
+        }
+        slider_row_f32(ui, t, "Внутр. зубцы:", &mut le.sugomi_inner_tooth_pct, 0.0..=100.0, "%");
+    });
 }
 
 fn draw_heavy_stack_v3_controls(ui: &mut Ui, le: &mut SfxLineEffect, t: Tokens) {
@@ -1401,6 +1366,7 @@ fn draw_heavy_stack_v3_controls(ui: &mut Ui, le: &mut SfxLineEffect, t: Tokens) 
         }
     });
     slider_row_f32(ui, t, "Насыщенность:", &mut le.heavy_stack_intensity_pct, 0.0..=100.0, "%");
+    draw_kasure_zone_controls(ui, le, t);
     if le.heavy_stack_mode != SfxHeavyStackMode::FgsfdsFence {
         slider_row_f32(ui, t, "Выкусы края:", &mut le.heavy_stack_edge_bite_pct, 0.0..=100.0, "%");
     }
@@ -1410,10 +1376,9 @@ fn draw_heavy_stack_v3_controls(ui: &mut Ui, le: &mut SfxLineEffect, t: Tokens) 
     } else {
         slider_row_f32(ui, t, "Зерно 1-Bit:", &mut le.line_grain_pct, 0.0..=100.0, "%");
     }
-    egui::CollapsingHeader::new(RichText::new("Тонкие настройки").size(10.0).color(t.text_dim))
-        .id_salt("heavy_stack_v3_fine")
-        .default_open(false)
-        .show(ui, |ui| {
+    egui::CollapsingHeader::new(RichText::new("Тонкие настройки").size(10.0).color(t.text_dim)).id_salt("heavy_stack_v3_fine").default_open(false).show(
+        ui,
+        |ui| {
             if le.heavy_stack_mode != SfxHeavyStackMode::FgsfdsFence && le.heavy_stack_mode != SfxHeavyStackMode::Kin {
                 slider_row_f32(ui, t, "Хвосты и вылеты:", &mut le.heavy_stack_tail_pct, 0.0..=220.0, "%");
             }
@@ -1427,7 +1392,8 @@ fn draw_heavy_stack_v3_controls(ui: &mut Ui, le: &mut SfxLineEffect, t: Tokens) 
                 slider_row_f32(ui, t, "Шаг прутьев:", &mut le.heavy_stack_fence_pitch_pct, 45.0..=220.0, "%");
                 slider_row_f32(ui, t, "Угол прутьев:", &mut le.heavy_stack_fence_angle_deg, -45.0..=45.0, "°");
             }
-        });
+        },
+    );
 }
 
 fn draw_kakeami_v4_controls(ui: &mut Ui, le: &mut SfxLineEffect, t: Tokens) {
@@ -1454,6 +1420,7 @@ fn draw_kakeami_v4_controls(ui: &mut Ui, le: &mut SfxLineEffect, t: Tokens) {
         }
     });
     slider_row_f32(ui, t, "Угол штрихов:", &mut le.kakeami_angle_offset_deg, -90.0..=90.0, "°");
+    draw_kasure_zone_controls(ui, le, t);
     if le.kakeami_mode == SfxKakeamiV4Mode::KakeEdge {
         slider_row_f32(ui, t, "Ось градиента:", &mut le.kakeami_gradient_angle_deg, -180.0..=180.0, "°");
     }
@@ -1464,17 +1431,14 @@ fn draw_kakeami_v4_controls(ui: &mut Ui, le: &mut SfxLineEffect, t: Tokens) {
     } else {
         slider_row_f32(ui, t, "Зерно 1-Bit:", &mut le.line_grain_pct, 0.0..=100.0, "%");
     }
-    egui::CollapsingHeader::new(RichText::new("Тонкие настройки").size(10.0).color(t.text_dim))
-        .id_salt("kakeami_v4_fine")
-        .default_open(false)
-        .show(ui, |ui| {
-            slider_row_f32(ui, t, "Шаг штрихов:", &mut le.kakeami_pitch_pct, 45.0..=250.0, "%");
-            slider_row_f32(ui, t, "Толщина штриха:", &mut le.kakeami_stroke_width_pct, 35.0..=220.0, "%");
-            slider_row_f32(ui, t, "Живость (волны):", &mut le.kakeami_wobble_pct, 0.0..=300.0, "%");
-            if le.kakeami_mode == SfxKakeamiV4Mode::KakeEdge {
-                slider_row_f32(ui, t, "Баланс тушь / штрих:", &mut le.kakeami_edge_balance_pct, 0.0..=100.0, "%");
-            }
-        });
+    egui::CollapsingHeader::new(RichText::new("Тонкие настройки").size(10.0).color(t.text_dim)).id_salt("kakeami_v4_fine").default_open(false).show(ui, |ui| {
+        slider_row_f32(ui, t, "Шаг штрихов:", &mut le.kakeami_pitch_pct, 45.0..=250.0, "%");
+        slider_row_f32(ui, t, "Толщина штриха:", &mut le.kakeami_stroke_width_pct, 35.0..=220.0, "%");
+        slider_row_f32(ui, t, "Живость (волны):", &mut le.kakeami_wobble_pct, 0.0..=300.0, "%");
+        if le.kakeami_mode == SfxKakeamiV4Mode::KakeEdge {
+            slider_row_f32(ui, t, "Баланс тушь / штрих:", &mut le.kakeami_edge_balance_pct, 0.0..=100.0, "%");
+        }
+    });
 }
 
 fn default_sfx_screentone() -> SfxFillSource {
@@ -1550,9 +1514,8 @@ fn draw_shtack_fill_editor(ui: &mut Ui, spec: &mut SfxShtackFillSpec, t: Tokens)
             let show_nodes = flow_nodes_visible(ui.ctx());
             ui.horizontal(|ui| {
                 let lbl = if show_nodes { "🎯 Узлы вылетов (ВКЛ)" } else { "🎯 Узлы вылетов (ВЫКЛ)" };
-                let resp = seg_button(ui, show_nodes, ACCENT_AMBER, lbl, t).on_hover_text(
-                    "Клик: вкл/выкл иглу · Тяни узел: ручной угол и длина · Shift: шаг 15° · Alt+клик: сброс к авто",
-                );
+                let resp = seg_button(ui, show_nodes, ACCENT_AMBER, lbl, t)
+                    .on_hover_text("Клик: вкл/выкл иглу · Тяни узел: ручной угол и длина · Shift: шаг 15° · Alt+клик: сброс к авто");
                 if resp.clicked() {
                     set_flow_nodes_visible(ui.ctx(), !show_nodes);
                 }
@@ -1623,8 +1586,7 @@ fn draw_dry_brush_editor(ui: &mut Ui, db: &mut SfxDryBrushSpec, scale: f32, t: T
             {
                 picked_engine = Some(SfxDryBrushEngine::SdfEtf);
             }
-            if seg_button(&mut cols[1], cur_engine == SfxDryBrushEngine::Vector, ACCENT_SKY, "Вектор", t).clicked()
-                && cur_engine != SfxDryBrushEngine::Vector
+            if seg_button(&mut cols[1], cur_engine == SfxDryBrushEngine::Vector, ACCENT_SKY, "Вектор", t).clicked() && cur_engine != SfxDryBrushEngine::Vector
             {
                 picked_engine = Some(SfxDryBrushEngine::Vector);
             }
@@ -1966,13 +1928,7 @@ fn make_default_blend_fx(kind: u8) -> SfxBlendEffect {
             blend: SfxChannelBlend::Normal,
             opacity: 1.0,
         },
-        2 => SfxBlendEffect::FillOverlay {
-            enabled: true,
-            is_pattern: true,
-            fill: default_sfx_screentone(),
-            blend: SfxChannelBlend::Multiply,
-            opacity: 0.85,
-        },
+        2 => SfxBlendEffect::FillOverlay { enabled: true, is_pattern: true, fill: default_sfx_screentone(), blend: SfxChannelBlend::Multiply, opacity: 0.85 },
         _ => SfxBlendEffect::DropShadow {
             enabled: true,
             angle_deg: 120.0,
@@ -2195,17 +2151,10 @@ fn draw_blending_tab(ui: &mut Ui, st: &mut SfxPanelState, t: Tokens, out: &mut S
             }
             if let Some(rm) = del_idx {
                 st.draft.blending.effects.remove(rm);
-                st.selected_blend_fx = if st.draft.blending.effects.is_empty() {
-                    None
-                } else {
-                    Some(rm.min(st.draft.blending.effects.len() - 1))
-                };
+                st.selected_blend_fx = if st.draft.blending.effects.is_empty() { None } else { Some(rm.min(st.draft.blending.effects.len() - 1)) };
             }
-            let sel = st.selected_blend_fx.filter(|&i| i < st.draft.blending.effects.len()).or(if st.draft.blending.effects.is_empty() {
-                None
-            } else {
-                Some(0)
-            });
+            let sel =
+                st.selected_blend_fx.filter(|&i| i < st.draft.blending.effects.len()).or(if st.draft.blending.effects.is_empty() { None } else { Some(0) });
             st.selected_blend_fx = sel;
             if let Some(idx) = sel {
                 crate::widgets::hairline(ui);
@@ -2410,14 +2359,7 @@ fn draw_styles_stack(ui: &mut Ui, st: &mut SfxPanelState, t: Tokens) {
             });
         }
         if ui.small_button("+ Shadow").clicked() {
-            st.draft.styles.push(SfxStylePass::Shadow {
-                enabled: true,
-                dx_px: 6.0,
-                dy_px: 6.0,
-                blur_px: 3.0,
-                color: Color::BLACK,
-                opacity: 0.7,
-            });
+            st.draft.styles.push(SfxStylePass::Shadow { enabled: true, dx_px: 6.0, dy_px: 6.0, blur_px: 3.0, color: Color::BLACK, opacity: 0.7 });
         }
         if ui.small_button("+ Glow").clicked() {
             st.draft.styles.push(SfxStylePass::InnerGlow { enabled: true, width_px: 3.0, color: Color::WHITE, opacity: 0.85 });
@@ -2570,38 +2512,31 @@ fn draw_actions_section(ui: &mut Ui, st: &mut SfxPanelState, target: &SfxTargetI
             && let Some(id) = target.layer_id
             && ui
                 .button("To Smart Object")
-                .on_hover_text("Wrap this SFX layer in a Smart Object (keeps live SFX editable via Edit Contents and exports as a Photoshop Smart Object in PSD)")
+                .on_hover_text(
+                    "Wrap this SFX layer in a Smart Object (keeps live SFX editable via Edit Contents and exports as a Photoshop Smart Object in PSD)",
+                )
                 .clicked()
         {
             out.commands.push(OutCommand::new("layer.smartObjects.convertToSmartObject", json!({ "layer": id.0 })));
         }
-        if !has_sfx && target.active_is_smart && let Some(id) = target.layer_id {
-            if ui
-                .button("Edit Smart Contents")
-                .on_hover_text("Open the embedded Smart Object document to edit its live SFX layer")
-                .clicked()
-            {
+        if !has_sfx
+            && target.active_is_smart
+            && let Some(id) = target.layer_id
+        {
+            if ui.button("Edit Smart Contents").on_hover_text("Open the embedded Smart Object document to edit its live SFX layer").clicked() {
                 out.commands.push(OutCommand::new("layer.smartObjects.editContents", json!({ "layer": id.0 })));
             }
-            if ui
-                .button("Unpack Smart")
-                .on_hover_text("Convert Smart Object back into regular layers on this page")
-                .clicked()
-            {
+            if ui.button("Unpack Smart").on_hover_text("Convert Smart Object back into regular layers on this page").clicked() {
                 out.commands.push(OutCommand::new("layer.smartObjects.convertToLayers", json!({ "layer": id.0 })));
             }
         }
-        if ui
-            .add_enabled(has_sfx, egui::Button::new("Bake to Raster"))
-            .on_hover_text("Freeze the SFX layer into standard pixels")
-            .clicked()
+        if ui.add_enabled(has_sfx, egui::Button::new("Bake to Raster")).on_hover_text("Freeze the SFX layer into standard pixels").clicked()
             && let Some(id) = target.layer_id
         {
             out.commands.push(OutCommand::new("sfx.bakeToRaster", json!({ "layer": id.0 })));
         }
     });
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -2668,7 +2603,7 @@ mod tests {
             .collect();
         offenders.sort_by(|a, b| b.0.total_cmp(&a.0));
         let offenders: Vec<String> = offenders.into_iter().take(10).map(|(r, s)| format!("{r:.1}: {s}")).collect();
-        assert!(max_right <= 251.5, "SFX panel overflowed the 250 px dock (right edge {max_right}); offenders: {offenders:#?}", );
+        assert!(max_right <= 251.5, "SFX panel overflowed the 250 px dock (right edge {max_right}); offenders: {offenders:#?}",);
     }
 
     #[test]
@@ -2751,12 +2686,9 @@ mod tests {
         let mut draft = make(SfxLineStyle::Clean);
         assert!(!apply_line_style(&mut draft, SfxLineStyle::Clean, 1.0), "re-clicking the active style must report no change");
 
-        for (style, grain) in [
-            (SfxLineStyle::ShibufudeV3, 28.0),
-            (SfxLineStyle::SugomiV3, 18.0),
-            (SfxLineStyle::HeavyStackV3, 14.0),
-            (SfxLineStyle::KakeamiV4, 10.0),
-        ] {
+        for (style, grain) in
+            [(SfxLineStyle::ShibufudeV3, 28.0), (SfxLineStyle::SugomiV3, 18.0), (SfxLineStyle::HeavyStackV3, 14.0), (SfxLineStyle::KakeamiV4, 10.0)]
+        {
             let mut d = make(SfxLineStyle::Clean);
             assert!(apply_line_style(&mut d, style, 1.0), "{style:?} must report a change");
             assert_eq!(d.line_effect.line_grain_pct, grain, "{style:?} must autoseed grain");
@@ -2768,10 +2700,7 @@ mod tests {
             hollow.line_effect.line_width_px = 0.0;
             assert!(apply_line_style(&mut hollow, pen, 2.0), "{pen:?} must report a change");
             assert!(hollow.line_effect.line_width_px >= 5.0, "{pen:?} must raise the visible line width, got {}", hollow.line_effect.line_width_px);
-            assert!(
-                matches!(hollow.fill, SfxFillSource::Solid { .. }),
-                "{pen:?} must not reset SfxFillSource::Solid -> None"
-            );
+            assert!(matches!(hollow.fill, SfxFillSource::Solid { .. }), "{pen:?} must not reset SfxFillSource::Solid -> None");
         }
     }
 
@@ -2790,10 +2719,7 @@ mod tests {
         assert_eq!(draft.spline.points.len(), 3);
         let after_geom = gizmo.ensure_geom(&draft, 72.0);
         for (i, (a, b)) in before_centers.iter().zip(after_geom.glyphs.iter().map(|g| g.warped_center)).enumerate() {
-            assert!(
-                (a[0] - b[0]).abs() < 1.5 && (a[1] - b[1]).abs() < 1.5,
-                "glyph {i} jumped/squished when adding spline point: before={a:?}, after={b:?}"
-            );
+            assert!((a[0] - b[0]).abs() < 1.5 && (a[1] - b[1]).abs() < 1.5, "glyph {i} jumped/squished when adding spline point: before={a:?}, after={b:?}");
         }
     }
 
@@ -2818,53 +2744,33 @@ mod tests {
         };
         let ctx = egui::Context::default();
         let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(320.0, 900.0));
-        let press = egui::Event::PointerButton {
-            pos: egui::pos2(60.0, 60.0),
-            button: PointerButton::Primary,
-            pressed: true,
-            modifiers: Modifiers::NONE,
-        };
-        let release = egui::Event::PointerButton {
-            pos: egui::pos2(60.0, 60.0),
-            button: PointerButton::Primary,
-            pressed: false,
-            modifiers: Modifiers::NONE,
-        };
+        let press = egui::Event::PointerButton { pos: egui::pos2(60.0, 60.0), button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE };
+        let release = egui::Event::PointerButton { pos: egui::pos2(60.0, 60.0), button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE };
         let sfx_previews = |out: &SfxPanelOutput| -> Vec<bool> {
-            out.commands
-                .iter()
-                .filter(|c| c.id == "sfx.update")
-                .map(|c| c.params.get("preview").and_then(|v| v.as_bool()).unwrap_or(false))
-                .collect()
+            out.commands.iter().filter(|c| c.id == "sfx.update").map(|c| c.params.get("preview").and_then(|v| v.as_bool()).unwrap_or(false)).collect()
         };
 
         // Frame 1: pointer held + a pending full render (as left by any interactive drag) —
         // the commit must be deferred while the edit is still interactive.
         let mut out1 = None;
-        let mut o = ctx.run_ui(
-            egui::RawInput { screen_rect: Some(screen), events: vec![press], ..Default::default() },
-            |ui| {
-                egui::CentralPanel::default().show(ui, |ui| {
-                    st.pending_full_render = true;
-                    st.pending_full_target = Some((BridgeDocId(1), LayerId(9)));
-                    out1 = Some(panel(ui, &mut st, &mut gizmo, &target));
-                });
-            },
-        );
+        let mut o = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events: vec![press], ..Default::default() }, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                st.pending_full_render = true;
+                st.pending_full_target = Some((BridgeDocId(1), LayerId(9)));
+                out1 = Some(panel(ui, &mut st, &mut gizmo, &target));
+            });
+        });
         o.textures_delta.clear();
         assert!(sfx_previews(out1.as_ref().unwrap()).is_empty(), "no commit while the pointer is held");
         assert!(st.pending_full_render);
 
         // Frame 2: release (popup closed) -> exactly one final preview:false.
         let mut out2 = None;
-        let mut o = ctx.run_ui(
-            egui::RawInput { screen_rect: Some(screen), events: vec![release], ..Default::default() },
-            |ui| {
-                egui::CentralPanel::default().show(ui, |ui| {
-                    out2 = Some(panel(ui, &mut st, &mut gizmo, &target));
-                });
-            },
-        );
+        let mut o = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events: vec![release], ..Default::default() }, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                out2 = Some(panel(ui, &mut st, &mut gizmo, &target));
+            });
+        });
         o.textures_delta.clear();
         assert_eq!(sfx_previews(out2.as_ref().unwrap()), vec![false], "release must commit exactly one full render");
         assert!(!st.pending_full_render, "pending flag must reset after the commit");
@@ -2894,19 +2800,9 @@ mod tests {
             o.textures_delta.clear();
         };
         assert!(!sfx_edit_is_interactive(&ctx), "idle pointer must not be interactive");
-        frame(vec![egui::Event::PointerButton {
-            pos: egui::pos2(10.0, 10.0),
-            button: PointerButton::Primary,
-            pressed: true,
-            modifiers: Modifiers::NONE,
-        }]);
+        frame(vec![egui::Event::PointerButton { pos: egui::pos2(10.0, 10.0), button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE }]);
         assert!(sfx_edit_is_interactive(&ctx), "held pointer must be interactive");
-        frame(vec![egui::Event::PointerButton {
-            pos: egui::pos2(10.0, 10.0),
-            button: PointerButton::Primary,
-            pressed: false,
-            modifiers: Modifiers::NONE,
-        }]);
+        frame(vec![egui::Event::PointerButton { pos: egui::pos2(10.0, 10.0), button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }]);
         assert!(!sfx_edit_is_interactive(&ctx), "released pointer must not be interactive");
     }
 }

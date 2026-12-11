@@ -18,8 +18,8 @@ use photocraft_geom::Rect;
 
 use crate::sfx_geom::PreparedSfx;
 use crate::sfx_v3_common::{
-    EdgeKasureParams, PolyRing, RibbonStrip, VectorGlyphSdf, apply_edge_kasure_breakup_doc, build_tapered_ribbon_strip,
-    classify_glyph_contours, exact_sdf, h1, rasterize_ribbons_max, value_noise_2d,
+    EdgeKasureParams, PolyRing, RibbonStrip, VectorGlyphSdf, apply_edge_kasure_breakup_doc, build_tapered_ribbon_strip, classify_glyph_contours, exact_sdf, h1,
+    rasterize_ribbons_max, value_noise_2d,
 };
 
 const DEG: f64 = PI / 180.0;
@@ -99,11 +99,7 @@ fn compute_gradient_frame(groups: &[Vec<PolyRing>], grad_angle_deg: f32) -> ([f3
     if !g_min.is_finite() {
         return ([gx as f32, gy as f32], [0.0, 32.0], [0.0, 32.0]);
     }
-    (
-        [gx as f32, gy as f32],
-        [g_min as f32, (g_max - g_min).max(32.0) as f32],
-        [p_min as f32, (p_max - p_min).max(32.0) as f32],
-    )
+    ([gx as f32, gy as f32], [g_min as f32, (g_max - g_min).max(32.0) as f32], [p_min as f32, (p_max - p_min).max(32.0) as f32])
 }
 
 /// Evaluates `Kakeami v4` density at document coordinate `(x, y)` (1:1 identical to `sfx.wgsl:fs_kakeami_beta_mask`).
@@ -112,16 +108,8 @@ fn eval_density_doc(x: f32, y: f32, glyph_sdf: f32, dp: DensityParams) -> f32 {
     let inv_sc = 1.0 / dp.w_scale.max(0.5);
     let f1 = 0.017 * inv_sc;
     let f2 = 0.043 * inv_sc;
-    let c1 = value_noise_2d(
-        (x * 0.88 - y * 0.47) * f1,
-        (x * 0.47 + y * 0.88) * f1,
-        dp.seed.wrapping_mul(131).wrapping_add(17),
-    );
-    let c2 = value_noise_2d(
-        (x * 0.39 + y * 0.92) * f2,
-        (-x * 0.92 + y * 0.39) * f2,
-        dp.seed.wrapping_mul(197).wrapping_add(53),
-    );
+    let c1 = value_noise_2d((x * 0.88 - y * 0.47) * f1, (x * 0.47 + y * 0.88) * f1, dp.seed.wrapping_mul(131).wrapping_add(17));
+    let c2 = value_noise_2d((x * 0.39 + y * 0.92) * f2, (-x * 0.92 + y * 0.39) * f2, dp.seed.wrapping_mul(197).wrapping_add(53));
     let cloud = c1 * 0.68 + c2 * 0.32;
 
     if dp.mode == SfxKakeamiV4Mode::Kake2 {
@@ -144,11 +132,7 @@ fn eval_density_doc(x: f32, y: f32, glyph_sdf: f32, dp: DensityParams) -> f32 {
 #[inline]
 fn edge_coherence_doc(pt: (f64, f64), inv_sc: f64, seed: u32) -> f64 {
     let f = (0.045 * inv_sc) as f32;
-    let v = f64::from(value_noise_2d(
-        (pt.0 as f32) * f,
-        (pt.1 as f32) * f,
-        seed.wrapping_mul(419).wrapping_add(71),
-    ));
+    let v = f64::from(value_noise_2d((pt.0 as f32) * f, (pt.1 as f32) * f, seed.wrapping_mul(419).wrapping_add(71)));
     0.22 + 0.78 * ((v - 0.24) / 0.58).clamp(0.0, 1.0)
 }
 
@@ -181,11 +165,7 @@ fn compute_boundary_ext(
     let coh = edge_coherence_doc(pt, inv_sc, seed);
     let accent = if h1(r_seed.wrapping_add(13)) > 0.87 { 1.4 } else { 0.0 };
     let raw_ext = (-1.0 + (3.6 * h1(r_seed).powf(1.05) + accent) * coh) * w_scale * ext_scale;
-    if clr < 14.0 * w_scale {
-        raw_ext.min((clr * 0.25 - 1.2 * w_scale).max(-0.5 * w_scale))
-    } else {
-        raw_ext
-    }
+    if clr < 14.0 * w_scale { raw_ext.min((clr * 0.25 - 1.2 * w_scale).max(-0.5 * w_scale)) } else { raw_ext }
 }
 
 /// Decimates and builds a single NaN-free [`RibbonStrip`] for an active lane span.
@@ -290,15 +270,7 @@ pub fn build_kakeami_v4_from_groups(groups: &[Vec<PolyRing>], le: &SfxLineEffect
 
     let mode = le.kakeami_mode;
     let seed = le.kakeami_seed;
-    let dp = DensityParams {
-        mode,
-        stroke_w: stroke_w as f32,
-        w_scale: w_scale as f32,
-        seed,
-        grad_axis,
-        grad_range,
-        perp_range,
-    };
+    let dp = DensityParams { mode, stroke_w: stroke_w as f32, w_scale: w_scale as f32, seed, grad_axis, grad_range, perp_range };
 
     let pad_box = 16.0 * w_scale;
     let xmin = gb[0] - pad_box;
@@ -344,10 +316,7 @@ pub fn build_kakeami_v4_from_groups(groups: &[Vec<PolyRing>], le: &SfxLineEffect
         let seed_v = seed.wrapping_mul(1993).wrapping_add((li as u32).wrapping_mul(317)).wrapping_add(11);
 
         for iv in nv_min..=nv_max {
-            let ls = seed
-                .wrapping_mul(6133)
-                .wrapping_add((li as u32).wrapping_mul(997))
-                .wrapping_add(((iv + 1000) as u32).wrapping_mul(193));
+            let ls = seed.wrapping_mul(6133).wrapping_add((li as u32).wrapping_mul(997)).wrapping_add(((iv + 1000) as u32).wrapping_mul(193));
             let v0 = f64::from(iv) * lane_pitch + (h1(ls.wrapping_add(1)) - 0.5) * 2.0 * (0.05 * lane_pitch);
             let ox = cx_g + v_dir.0 * v0;
             let oy = cy_g + v_dir.1 * v0;
@@ -411,7 +380,18 @@ pub fn build_kakeami_v4_from_groups(groups: &[Vec<PolyRing>], le: &SfxLineEffect
                 let hit_b_a = i0 > 0 && sd_buf[i0 - 1] > 0.0;
                 let hit_b_b = i1 + 1 < m_b && sd_buf[i1 + 1] > 0.0;
                 let ext_a = if hit_b_a {
-                    compute_boundary_ext(pts_buf[i0], (-u_dir.0, -u_dir.1), is_base_layer, &vsdf, &hole_vsdf, w_scale, inv_sc, ext_scale, seed, ss.wrapping_add(1))
+                    compute_boundary_ext(
+                        pts_buf[i0],
+                        (-u_dir.0, -u_dir.1),
+                        is_base_layer,
+                        &vsdf,
+                        &hole_vsdf,
+                        w_scale,
+                        inv_sc,
+                        ext_scale,
+                        seed,
+                        ss.wrapping_add(1),
+                    )
                 } else {
                     0.0
                 };
@@ -439,27 +419,10 @@ pub fn build_kakeami_v4_from_groups(groups: &[Vec<PolyRing>], le: &SfxLineEffect
         }
     }
 
-    KakeamiV4VectorGeometry {
-        hatch_ribbons,
-        stroke_w: stroke_w as f32,
-        w_scale: w_scale as f32,
-        grad_axis,
-        grad_range,
-        perp_range,
-    }
+    KakeamiV4VectorGeometry { hatch_ribbons, stroke_w: stroke_w as f32, w_scale: w_scale as f32, grad_axis, grad_range, perp_range }
 }
 
-fn clip_ray_to_aabb(
-    ox: f64,
-    oy: f64,
-    dir: (f64, f64),
-    xmin: f64,
-    xmax: f64,
-    ymin: f64,
-    ymax: f64,
-    mut t0: f64,
-    mut t1: f64,
-) -> Option<(f64, f64)> {
+fn clip_ray_to_aabb(ox: f64, oy: f64, dir: (f64, f64), xmin: f64, xmax: f64, ymin: f64, ymax: f64, mut t0: f64, mut t1: f64) -> Option<(f64, f64)> {
     let mut slab = |o: f64, d: f64, lo: f64, hi: f64| -> bool {
         if d.abs() < 1e-12 {
             return o >= lo && o <= hi;
@@ -471,19 +434,11 @@ fn clip_ray_to_aabb(
         t1 = t1.min(a.max(b));
         t0 <= t1
     };
-    if slab(ox, dir.0, xmin, xmax) && slab(oy, dir.1, ymin, ymax) {
-        Some((t0, t1))
-    } else {
-        None
-    }
+    if slab(ox, dir.0, xmin, xmax) && slab(oy, dir.1, ymin, ymax) { Some((t0, t1)) } else { None }
 }
 
 pub fn build_kakeami_v4_vector(geom: &PreparedSfx, le: &SfxLineEffect) -> KakeamiV4VectorGeometry {
-    let groups: Vec<Vec<PolyRing>> = geom
-        .glyphs
-        .iter()
-        .map(|g| g.polylines.iter().map(|pl| pl.pts.clone()).collect())
-        .collect();
+    let groups: Vec<Vec<PolyRing>> = geom.glyphs.iter().map(|g| g.polylines.iter().map(|pl| pl.pts.clone()).collect()).collect();
     build_kakeami_v4_from_groups(&groups, le)
 }
 
@@ -545,7 +500,9 @@ pub fn render_kakeami_v4_cpu(geom: &PreparedSfx, face_cov: &[f32], bounds: Rect,
                     dryness_pct: grain_pct,
                     sharpness_pct: 100.0,
                     seed: grain_seed,
-                    core_protect_px: 0.9,
+                    zone: le.v3_kasure_zone,
+                    half_width_px: le.line_width_px.max(2.0) * 0.5,
+                    core_protect_frac: 0.9 / le.line_width_px.max(2.0),
                     one_bit: true,
                 },
             );
@@ -559,7 +516,9 @@ pub fn render_kakeami_v4_cpu(geom: &PreparedSfx, face_cov: &[f32], bounds: Rect,
                     dryness_pct: dry,
                     sharpness_pct: le.kakeami_sharpness_pct,
                     seed: grain_seed,
-                    core_protect_px: 0.85,
+                    zone: le.v3_kasure_zone,
+                    half_width_px: le.line_width_px.max(2.0) * 0.5,
+                    core_protect_frac: 0.85 / le.line_width_px.max(2.0),
                     one_bit: false,
                 },
             );
@@ -572,7 +531,7 @@ pub fn render_kakeami_v4_cpu(geom: &PreparedSfx, face_cov: &[f32], bounds: Rect,
 mod tests {
     use photocraft_doc::sfx::{SfxKakeamiV4Mode, SfxLineEffect, SfxLineStyle};
 
-    use super::{DEG, LAYER_ANGLES_DEG, build_kakeami_v4_from_groups, build_lane_span_ribbon, compute_gradient_frame, eval_density_doc, DensityParams};
+    use super::{DEG, DensityParams, LAYER_ANGLES_DEG, build_kakeami_v4_from_groups, build_lane_span_ribbon, compute_gradient_frame, eval_density_doc};
 
     #[test]
     fn kakeami_v4_zero_ang_jit_preserves_parallel_lanes_on_1200px_banner() {
@@ -615,8 +574,7 @@ mod tests {
         // 3-sample span with coinciding endpoints to test decimation & zero-tangent guard.
         let pts = [(10.0, 10.0), (10.0, 10.0), (15.0, 13.0)];
         let dvs = [0.6, 0.6, 0.6];
-        let strip = build_lane_span_ribbon(&pts, &dvs, (0.8, 0.6), 0.0, 0.0, 1.1, 3, 1.0, 1.0, 1.0, 0)
-            .expect("valid 3-sample span must produce finite ribbon");
+        let strip = build_lane_span_ribbon(&pts, &dvs, (0.8, 0.6), 0.0, 0.0, 1.1, 3, 1.0, 1.0, 1.0, 0).expect("valid 3-sample span must produce finite ribbon");
         assert!(strip.len() >= 2);
         for i in 0..strip.len() {
             assert!(strip.left[i][0].is_finite() && strip.left[i][1].is_finite());
@@ -629,30 +587,15 @@ mod tests {
         let box_g = vec![vec![vec![(0.0, 0.0), (200.0, 0.0), (200.0, 200.0), (0.0, 200.0)]]];
         // Default 90° -> top (y=10) lighter than bottom (y=190).
         let (ga90, gr90, pr90) = compute_gradient_frame(&box_g, 90.0);
-        let dp90 = DensityParams {
-            mode: SfxKakeamiV4Mode::KakeEdge,
-            stroke_w: 30.0,
-            w_scale: 1.0,
-            seed: 1,
-            grad_axis: ga90,
-            grad_range: gr90,
-            perp_range: pr90,
-        };
+        let dp90 =
+            DensityParams { mode: SfxKakeamiV4Mode::KakeEdge, stroke_w: 30.0, w_scale: 1.0, seed: 1, grad_axis: ga90, grad_range: gr90, perp_range: pr90 };
         let top90 = eval_density_doc(100.0, 10.0, -10.0, dp90);
         let bot90 = eval_density_doc(100.0, 190.0, -10.0, dp90);
         assert!(bot90 > top90 + 0.4, "90° cascade must increase top->bottom ({top90:.2} vs {bot90:.2})");
 
         // Rotated 0° -> left (x=10) lighter than right (x=190).
         let (ga0, gr0, pr0) = compute_gradient_frame(&box_g, 0.0);
-        let dp0 = DensityParams {
-            mode: SfxKakeamiV4Mode::KakeEdge,
-            stroke_w: 30.0,
-            w_scale: 1.0,
-            seed: 1,
-            grad_axis: ga0,
-            grad_range: gr0,
-            perp_range: pr0,
-        };
+        let dp0 = DensityParams { mode: SfxKakeamiV4Mode::KakeEdge, stroke_w: 30.0, w_scale: 1.0, seed: 1, grad_axis: ga0, grad_range: gr0, perp_range: pr0 };
         let left0 = eval_density_doc(10.0, 100.0, -10.0, dp0);
         let right0 = eval_density_doc(190.0, 100.0, -10.0, dp0);
         assert!(right0 > left0 + 0.4, "0В° cascade must increase left->right ({left0:.2} vs {right0:.2})");

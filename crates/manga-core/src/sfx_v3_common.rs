@@ -5,6 +5,7 @@
 //! using `wrapping_mul` / `floor()` so CPU and GPU (`sfx.wgsl`) match bit-for-bit without grain drift
 //! under pan/zoom/sub-viewport slicing.
 
+use photocraft_doc::sfx::SfxKasureZone;
 use photocraft_doc::{FillRule, PathOp};
 use photocraft_geom::Rect;
 use photocraft_vector::Rasterizer;
@@ -93,9 +94,8 @@ pub fn value_noise_2d(x: f32, y: f32, seed: u32) -> f32 {
     let fy = y - iy as f32;
     let ux = fx * fx * (3.0 - 2.0 * fx);
     let uy = fy * fy * (3.0 - 2.0 * fy);
-    let h = |px: i32, py: i32| -> f32 {
-        hash_u32((px as u32).wrapping_mul(374_761_393).wrapping_add((py as u32).wrapping_mul(668_265_263)).wrapping_add(seed))
-    };
+    let h =
+        |px: i32, py: i32| -> f32 { hash_u32((px as u32).wrapping_mul(374_761_393).wrapping_add((py as u32).wrapping_mul(668_265_263)).wrapping_add(seed)) };
     let a = h(ix, iy);
     let b = h(ix.wrapping_add(1), iy);
     let c = h(ix, iy.wrapping_add(1));
@@ -105,15 +105,10 @@ pub fn value_noise_2d(x: f32, y: f32, seed: u32) -> f32 {
 
 #[inline]
 pub fn crisp_paper_grain(x: f32, y: f32, seed: u32) -> f32 {
-    let micro = value_noise_2d(x * 1.15, y * 1.15, seed);
+    let micro = value_noise_2d(x, y, seed);
     let ix = x.round() as i32;
     let iy = y.round() as i32;
-    let speckle = hash_u32(
-        (ix as u32)
-            .wrapping_mul(1_662_606_333)
-            .wrapping_add((iy as u32).wrapping_mul(84_348_833))
-            .wrapping_add(seed),
-    );
+    let speckle = hash_u32((ix as u32).wrapping_mul(1_662_606_333).wrapping_add((iy as u32).wrapping_mul(84_348_833)).wrapping_add(seed));
     let fiber = value_noise_2d(x * 0.45, y * 0.45, seed.wrapping_add(0x9E37));
     (micro * 0.55 + speckle * 0.25 + fiber * 0.20).clamp(0.0, 1.0)
 }
@@ -433,13 +428,7 @@ impl VectorGlyphSdf {
     }
 
     /// Clips a straight line through `anchor` along `dir` to the glyph interior (`sdf <= sdf_limit`).
-    pub fn clip_line_to_glyph(
-        &self,
-        anchor: (f64, f64),
-        dir: (f64, f64),
-        max_half_len: f64,
-        sdf_limit: f64,
-    ) -> Option<((f64, f64), (f64, f64), f64, f64)> {
+    pub fn clip_line_to_glyph(&self, anchor: (f64, f64), dir: (f64, f64), max_half_len: f64, sdf_limit: f64) -> Option<((f64, f64), (f64, f64), f64, f64)> {
         if self.signed_distance(anchor) > sdf_limit + 1.5 {
             return None;
         }
@@ -1146,11 +1135,24 @@ pub fn exact_sdf(cov: &[f32], w: usize, h: usize) -> Vec<f32> {
 
 /// 1:1 port of `sfx_core.py:apply_edge_kasure_breakup` in **document coordinates** (matches GPU
 /// `sfx.wgsl:fs_dry_grain_breakup` with `u0.x == 1` bit-for-bit, zero pan/zoom drift).
+///
+/// `zone` selects the relative kasure area of the band:
+/// - `WholeStroke`: legacy edge-weighted decay across the whole stroke (`1 - 0.15 * t`), no
+///   forced core protection;
+/// - `EdgeOnly`: breaks only the two outer edges (`(1 - t)^1.6`) and keeps the ink core by
+///   ramping `keep` up to `1.0` across `core_protect_frac * 0.35 * hw`;
+/// - `KeepRim`: keeps a solid rim inside both band edges and textures the middle
+///   (`smoothstep(0.10, 0.22, t)`), no core protection.
+#[derive(Clone, Copy)]
 pub struct EdgeKasureParams {
     pub dryness_pct: f32,
     pub sharpness_pct: f32,
     pub seed: u32,
-    pub core_protect_px: f32,
+    pub zone: SfxKasureZone,
+    /// Band half-width in document pixels (`line_w * 0.5` / `band_w * 0.5` / `stroke_w * 0.5`).
+    pub half_width_px: f32,
+    /// `EdgeOnly` core protection as a FRACTION of `half_width_px` (`0..=1`; 0 disables).
+    pub core_protect_frac: f32,
     pub one_bit: bool,
 }
 
@@ -1189,10 +1191,10 @@ pub fn apply_edge_kasure_breakup_doc(cov: &mut [f32], bounds: Rect, params: Edge
         return;
     }
     let d_in = edt_2d_from_seeds(&seed_air, w, h);
-    let denom = 2.8 + dryness * 5.0;
-    let core_skip = ((dryness - 0.55) / 0.45).clamp(0.0, 1.0) * 0.45;
-    let thresh_scale = 0.88_f32;
+    let hw = params.half_width_px.max(1.0);
+    let cp = params.core_protect_frac * 0.35 * hw;
     let slope = 3.0 + sharp * sharp * 55.0;
+    let thresh_scale = 0.88_f32;
 
     for y in 0..h {
         let doc_y = (bounds.y0 as f32) + (y as f32) + 0.5;
@@ -1204,8 +1206,18 @@ pub fn apply_edge_kasure_breakup_doc(cov: &mut [f32], bounds: Rect, params: Edge
                 continue;
             }
             let di = d_in[i];
-            let edge_weight = (1.0 - ((di - 1.0) / denom).clamp(0.0, 1.0)).powf(0.85);
-            let local_dry = (dryness * (edge_weight * 1.15 + core_skip)).clamp(0.0, 1.0);
+            // Relative band position: 0 at the band edge, 1 at the band center line.
+            let t = (di / hw).clamp(0.0, 1.0);
+            let (zone_w, use_core_protect) = match params.zone {
+                SfxKasureZone::WholeStroke => (1.0 - 0.15 * t, false),
+                SfxKasureZone::EdgeOnly => ((1.0 - t).powf(1.6), cp > 0.0),
+                SfxKasureZone::KeepRim => {
+                    let st = t * t * (3.0 - 2.0 * t);
+                    let s2 = 0.10 + (0.22 - 0.10) * st;
+                    (s2 * s2 * (3.0 - 2.0 * s2), false)
+                }
+            };
+            let local_dry = (dryness * zone_w * 1.15).clamp(0.0, 1.0);
             if local_dry <= 0.02 {
                 continue;
             }
@@ -1214,13 +1226,9 @@ pub fn apply_edge_kasure_breakup_doc(cov: &mut [f32], bounds: Rect, params: Edge
             let streak = value_noise_2d(doc_x * 0.16, doc_y * 0.72, params.seed.wrapping_add(47));
             let ink_score = 1.0 - (grain * 0.65 + streak * 0.35).clamp(0.0, 1.0);
             let thresh = local_dry * thresh_scale;
-            let mut keep = if sharp >= 0.99 {
-                if ink_score >= thresh { 1.0 } else { 0.0 }
-            } else {
-                ((ink_score - thresh) * slope + 0.5).clamp(0.0, 1.0)
-            };
-            if params.core_protect_px > 0.0 {
-                let ramp = ((di - 1.0) / params.core_protect_px).clamp(0.0, 1.0).powf(0.8);
+            let mut keep = if sharp >= 0.99 { if ink_score >= thresh { 1.0 } else { 0.0 } } else { ((ink_score - thresh) * slope + 0.5).clamp(0.0, 1.0) };
+            if use_core_protect {
+                let ramp = ((di - 1.0) / cp).clamp(0.0, 1.0).powf(0.8);
                 keep = keep.max(ramp);
             }
             let mut out = cv * keep;
@@ -1234,7 +1242,13 @@ pub fn apply_edge_kasure_breakup_doc(cov: &mut [f32], bounds: Rect, params: Edge
 
 #[cfg(test)]
 mod tests {
-    use super::{classify_glyph_contours, normalize_glyph_winding_by_depth, signed_area};
+    use photocraft_doc::sfx::SfxKasureZone;
+    use photocraft_geom::Rect;
+
+    use super::{
+        EdgeKasureParams, apply_edge_kasure_breakup_doc, classify_glyph_contours, crisp_paper_grain, normalize_glyph_winding_by_depth, signed_area,
+        value_noise_2d,
+    };
 
     #[test]
     fn nested_3_level_glyph_classifies_outer_hole_island_by_depth_parity() {
@@ -1257,5 +1271,152 @@ mod tests {
         assert!(signed_area(&contours[0]) > 0.0, "outer ring must be positive winding");
         assert!(signed_area(&contours[1]) < 0.0, "hole ring must be negative winding");
         assert!(signed_area(&contours[2]) > 0.0, "inner island must be positive winding");
+    }
+
+    /// Removes the 1.15× moiré beat: autocorrelation of the crisp paper grain on lags 6/7 px
+    /// must stay at the background level (the old `x*1.15` beat period = 1/0.15 ≈ 6.67 px).
+    #[test]
+    fn crisp_paper_grain_no_6p7_beat() {
+        const N: usize = 512;
+        let mut s = Vec::with_capacity(N);
+        for i in 0..N {
+            let v = f64::from(crisp_paper_grain(i as f32, 3.5, 0x5eed_u32));
+            s.push(v - 0.5);
+        }
+        let dc = s.iter().sum::<f64>() / N as f64;
+        let centered: Vec<f64> = s.iter().map(|v| v - dc).collect();
+        let energy: f64 = centered.iter().map(|v| v * v).sum();
+        if energy <= 1e-9 {
+            return;
+        }
+        let ac = |lag: usize| -> f64 {
+            let mut sum = 0.0;
+            for i in 0..(N - lag) {
+                sum += centered[i] * centered[i + lag];
+            }
+            sum / energy.max(1e-12)
+        };
+        // Background autocorrelation over mid-range lags (no dominant periodicity).
+        let mut bg = 0.0;
+        let mut bg_n = 0.0;
+        for lag in 24..=48 {
+            bg += ac(lag);
+            bg_n += 1.0;
+        }
+        let bg = bg / bg_n;
+        let a6 = ac(6);
+        let a7 = ac(7);
+        let spike = a6.abs().max(a7.abs());
+        assert!(spike < (bg.abs() + 0.12).max(0.18), "6.67px crisp-paper-grain beat still present: a6={a6:.3} a7={a7:.3} bg={bg:.3}");
+    }
+
+    /// The relative kasure profile must ramp `t = d_in / hw` to 1.0 at the band center, so
+    /// `WholeStroke` keeps drying the ink all the way to the core and `EdgeOnly`/`KeepRim`
+    /// factor the middle correctly.
+    /// The relative kasure profile must ramp `t = d_in / hw` to 1.0 at the band center: if the
+    /// interior JFA were limited to a fixed small radius, `d_in` would clamp below `hw` and
+    /// `WholeStroke` could never reach the core. We prove the profile reaches the core by
+    /// showing WholeStroke dries the band CENTER while EdgeOnly (with core protection) keeps it.
+    #[test]
+    fn d_in_profile_ramps_to_half_width() {
+        // A 77px-wide solid band (full column of ink), hw = 38.5. Height is much larger than
+        // the width so the top/bottom border doesn't distort the interior SDF.
+        let w = 77usize;
+        let h = 90usize;
+        let bounds = Rect::from_xywh(0, 0, w as u32, h as u32);
+        let mut cov = vec![1.0_f32; w * h];
+        let run = |zone: SfxKasureZone, core_frac: f32| -> Vec<f32> {
+            let mut c = cov.clone();
+            apply_edge_kasure_breakup_doc(
+                &mut c,
+                bounds,
+                EdgeKasureParams { dryness_pct: 85.0, sharpness_pct: 100.0, seed: 7, zone, half_width_px: 38.5, core_protect_frac: core_frac, one_bit: false },
+            );
+            c
+        };
+        let keep_avg = |c: &[f32], x0: usize, x1: usize| -> f64 {
+            let mut sum = 0.0_f64;
+            let mut n = 0.0_f64;
+            for y in 5..(h - 5) {
+                for x in x0..x1 {
+                    sum += f64::from(c[y * w + x]);
+                    n += 1.0;
+                }
+            }
+            sum / n.max(1.0)
+        };
+
+        let whole_center = keep_avg(&run(SfxKasureZone::WholeStroke, 0.0), 34, 43);
+        let edge_only_center = keep_avg(&run(SfxKasureZone::EdgeOnly, 1.0), 34, 43);
+        assert!(
+            whole_center < edge_only_center - 0.05,
+            "WholeStroke must dry the band CENTER much more than EdgeOnly does (whole {whole_center:.3} vs edge {edge_only_center:.3})"
+        );
+        assert!(edge_only_center > 0.85, "EdgeOnly (with core protection) must keep the band center, got {edge_only_center:.3}");
+        // The edge itself must be dried by both zones (t≈0 ⇒ zone_w≈1).
+        let edge_kept = keep_avg(&run(SfxKasureZone::WholeStroke, 0.0), 1, 2) + keep_avg(&run(SfxKasureZone::WholeStroke, 0.0), 75, 76);
+        assert!(edge_kept < 1.8, "the band edge must be dried at 60% (kept {edge_kept:.2}/2)");
+    }
+
+    /// On a 77px band (`WholeStroke` tears the middle, `EdgeOnly` keeps the core,
+    /// `KeepRim` preserves the rim and breaks the center).
+    #[test]
+    fn kasure_zones_tear_77px_band_correctly() {
+        let w = 77usize;
+        let h = 90usize;
+        let bounds = Rect::from_xywh(0, 0, w as u32, h as u32);
+        let mut cov = vec![1.0_f32; w * h];
+        let run = |zone: SfxKasureZone| -> Vec<f32> {
+            let mut c = cov.clone();
+            apply_edge_kasure_breakup_doc(
+                &mut c,
+                bounds,
+                EdgeKasureParams { dryness_pct: 100.0, sharpness_pct: 100.0, seed: 7, zone, half_width_px: 38.5, core_protect_frac: 1.0, one_bit: false },
+            );
+            c
+        };
+        let keep_avg = |c: &[f32], x0: usize, x1: usize| -> f64 {
+            let mut sum = 0.0_f64;
+            let mut n = 0.0_f64;
+            for y in 5..(h - 5) {
+                for x in x0..x1 {
+                    sum += f64::from(c[y * w + x]);
+                    n += 1.0;
+                }
+            }
+            sum / n.max(1.0)
+        };
+
+        let whole = run(SfxKasureZone::WholeStroke);
+        let edge_only = run(SfxKasureZone::EdgeOnly);
+        let keep_rim = run(SfxKasureZone::KeepRim);
+
+        let whole_core = keep_avg(&whole, 38, 39);
+        let edge_core = keep_avg(&edge_only, 38, 39);
+        let rim_core = keep_avg(&keep_rim, 38, 39);
+        assert!(whole_core < edge_core, "WholeStroke must tear the band center more than EdgeOnly ({whole_core:.2} vs {edge_core:.2})");
+
+        // EdgeOnly protects the innermost part (t→1 ⇒ zone_w→0, no drying at the core).
+        assert!(edge_core > 0.85, "EdgeOnly must protect the core, got {edge_core:.2}");
+
+        // KeepRim preserves the outer rims (t→0 ⇒ zone_w→0)...
+        let rim_keep = keep_avg(&keep_rim, 1, 2) + keep_avg(&keep_rim, 75, 76);
+        assert!(rim_keep > 1.6, "KeepRim must keep solid rims on both edges (got {rim_keep:.2})");
+        // ...while WholeStroke dries each rim strongly.
+        let whole_rim = keep_avg(&whole, 1, 2) + keep_avg(&whole, 75, 76);
+        assert!(whole_rim < rim_keep - 0.4, "WholeStroke must dry the rims more than KeepRim (whole {whole_rim:.2} vs keep {rim_keep:.2})");
+        // KeepRim still textures the center: on average the center is kept LESS than the rims
+        // (a relative comparison is seed-robust).
+        assert!(rim_core < rim_keep - 0.4, "KeepRim must break the band center more than its rims (center {rim_core:.2} vs rims {rim_keep:.2})");
+    }
+
+    /// Convenience value-noise self check (the test needs a known deterministic value).
+    #[test]
+    fn value_noise_2d_is_deterministic() {
+        for seed in [0u32, 1, 7, 123456] {
+            let a = value_noise_2d(1.25, -3.5, seed);
+            let b = value_noise_2d(1.25, -3.5, seed);
+            assert_eq!(a, b, "value_noise_2d must be deterministic for seed {seed}");
+        }
     }
 }

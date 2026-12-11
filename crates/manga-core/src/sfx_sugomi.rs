@@ -87,11 +87,7 @@ pub fn perturb_torn_sdf_doc(sdf: &[f32], bounds: Rect, scale_px: f32, seed: u32,
 /// never fold inward on calligraphic / italic letters.
 #[inline]
 pub fn concave_dip_damp(turn_val: f64) -> f64 {
-    if turn_val < -0.2 {
-        (1.0 - ((-turn_val - 0.2) / 0.6).clamp(0.0, 1.0) * 0.85).clamp(0.15, 1.0)
-    } else {
-        1.0
-    }
+    if turn_val < -0.2 { (1.0 - ((-turn_val - 0.2) / 0.6).clamp(0.0, 1.0) * 0.85).clamp(0.15, 1.0) } else { 1.0 }
 }
 
 struct RingContext<'a> {
@@ -174,8 +170,7 @@ fn build_fude_ring(ctx: &RingContext<'_>, clear_d: &[f64], ink_d: &[f64]) -> Pol
             continue;
         }
 
-        let mut step = (pitch0 * (1.14 - 0.28 * e_loc.min(1.2)) * (0.80 + 0.42 * h1(ks.wrapping_add(1))))
-            .max((4.4 * ctx.pitch_scale).clamp(2.0, 9.0));
+        let mut step = (pitch0 * (1.14 - 0.28 * e_loc.min(1.2)) * (0.80 + 0.42 * h1(ks.wrapping_add(1)))).max((4.4 * ctx.pitch_scale).clamp(2.0, 9.0));
         let rem = ctx.total - s_cur;
         if rem < 4.0 {
             let (p_q, _, _) = sample_base(ctx.base_pts, ctx.nrm_s, ctx.arc, ctx.total, s_cur);
@@ -207,9 +202,7 @@ fn build_fude_ring(ctx: &RingContext<'_>, clear_d: &[f64], ink_d: &[f64]) -> Pol
         let dir_t = rot2(n_t, ang_t);
 
         let jagged = 0.46 + 0.64 * h1(ks.wrapping_add(4)).powf(1.1);
-        let w_len = (ctx.a_c * 0.90 * env[idx_t] * jagged * gg_t)
-            .min(step * 2.55)
-            .min((clr_t * 0.42).max(3.0));
+        let w_len = (ctx.a_c * 0.90 * env[idx_t] * jagged * gg_t).min(step * 2.55).min((clr_t * 0.42).max(3.0));
 
         if w_len >= 3.8 {
             let (p_ml, _, _) = sample_base(ctx.base_pts, ctx.nrm_s, ctx.arc, ctx.total, s_cur + step * 0.22);
@@ -304,10 +297,7 @@ fn build_comb_ring(mode: SfxSugomiDirection, ctx: &RingContext<'_>, vsdf: &Vecto
         let ax_d = comb_dirs[idx];
         let (p_v, _, idx_v) = sample_base(ctx.base_pts, ctx.nrm_s, ctx.arc, ctx.total, s_cur);
         let lim_v = if ctx.hollow { ctx.max_dip_c } else { ctx.max_dip_c.min(0.35 * ink_ax[idx_v]) };
-        let dip_v = lim_v
-            * (0.35 + 0.65 * h1(ks.wrapping_add(6)).powf(1.05))
-            * ac.powf(0.6)
-            * concave_dip_damp(turn_val[idx_v]);
+        let dip_v = lim_v * (0.35 + 0.65 * h1(ks.wrapping_add(6)).powf(1.05)) * ac.powf(0.6) * concave_dip_damp(turn_val[idx_v]);
         verts.push((p_v.0 - ax_d.0 * dip_v, p_v.1 - ax_d.1 * dip_v));
 
         let s_t = s_cur + step * (0.44 + 0.12 * h1(ks.wrapping_add(2)));
@@ -316,9 +306,7 @@ fn build_comb_ring(mode: SfxSugomiDirection, ctx: &RingContext<'_>, vsdf: &Vecto
         let gg_t = ((clr_t - 10.0) / 22.0).clamp(0.0, 1.0);
         let env_v = f64::from(value_noise_1d((s_t as f32) * 0.022, ctx.seed.wrapping_mul(313).wrapping_add(ctx.ci.wrapping_mul(17))));
         let h_mul = (0.30 + 0.72 * h1(ks.wrapping_add(3)).powf(1.2)) * (0.64 + 0.86 * env_v);
-        let w_len = (ctx.a_c * 1.24 * h_mul * abs_c[idx_t].powf(0.70) * gg_t)
-            .min(proj_p * 3.0)
-            .min((clr_t * 0.45).max(3.5));
+        let w_len = (ctx.a_c * 1.24 * h_mul * abs_c[idx_t].powf(0.70) * gg_t).min(proj_p * 3.0).min((clr_t * 0.45).max(3.5));
 
         let tip_dir = rot2(ax_d, (h1(ks.wrapping_add(4)) - 0.5) * (5.5 * DEG) * ctx.lean_scale);
         if w_len >= 3.8 {
@@ -443,9 +431,7 @@ fn build_hole_jagged_ring(cont: &[(f64, f64)], vsdf: &VectorGlyphSdf, hp: &HoleP
         let (p_t, n_t, idx_t) = sample_base(&base_pts, &nrm_s, &arc, total, s_t);
         let dir_t = rot2(n_t, lean_h[idx_t] + (h1(ks.wrapping_add(4)) - 0.5) * (10.0 * DEG));
         let vd_t = void_d[idx_t];
-        let t_len = (hp.a_inner * (0.45 + 0.80 * h1(ks.wrapping_add(5))) * (0.65 + 0.60 * env_h[idx_t]))
-            .min((vd_t * 0.24).max(1.5))
-            .min(step * 1.45);
+        let t_len = (hp.a_inner * (0.45 + 0.80 * h1(ks.wrapping_add(5))) * (0.65 + 0.60 * env_h[idx_t])).min((vd_t * 0.24).max(1.5)).min(step * 1.45);
         verts.push((p_t.0 + dir_t.0 * t_len, p_t.1 + dir_t.1 * t_len));
 
         s_cur += step;
@@ -455,14 +441,7 @@ fn build_hole_jagged_ring(cont: &[(f64, f64)], vsdf: &VectorGlyphSdf, hp: &HoleP
     if verts.len() >= 6 { verts } else { base_pts }
 }
 
-fn build_inner_hollow_teeth(
-    contour_groups: &[Vec<PolyRing>],
-    vsdf: &VectorGlyphSdf,
-    hw_in: f64,
-    a_inner: f64,
-    band_w: f64,
-    seed: u32,
-) -> Vec<PolyRing> {
+fn build_inner_hollow_teeth(contour_groups: &[Vec<PolyRing>], vsdf: &VectorGlyphSdf, hw_in: f64, a_inner: f64, band_w: f64, seed: u32) -> Vec<PolyRing> {
     if a_inner <= 0.5 {
         return Vec::new();
     }
@@ -524,9 +503,7 @@ fn build_inner_hollow_teeth(
                 if vw < 7.0 || (vsdf.signed_distance(test_pt) + hw_in) > 0.0 {
                     continue;
                 }
-                let t_len = (a_inner * (0.45 + 0.75 * h1(ks.wrapping_add(2))) * (0.65 + 0.60 * env[idx]))
-                    .min(vw * 0.24)
-                    .min(step * 1.15);
+                let t_len = (a_inner * (0.45 + 0.75 * h1(ks.wrapping_add(2))) * (0.65 + 0.60 * env[idx])).min(vw * 0.24).min(step * 1.15);
                 if t_len < 2.2 {
                     continue;
                 }
@@ -551,21 +528,12 @@ fn build_inner_hollow_teeth(
 /// Builds all Sugomi v3 vector rings (outer spiky rings, jagged holes, and hollow inward mini-teeth)
 /// using analytical `VectorGlyphSdf` (zero pixel allocation, zero GPU readback).
 pub fn build_sugomi_v3_vector(geom: &PreparedSfx, glyph_em_px: f32, le: &SfxLineEffect) -> SugomiVectorGeometry {
-    let groups: Vec<Vec<PolyRing>> = geom
-        .glyphs
-        .iter()
-        .map(|g| g.polylines.iter().map(|pl| pl.pts.clone()).collect())
-        .collect();
+    let groups: Vec<Vec<PolyRing>> = geom.glyphs.iter().map(|g| g.polylines.iter().map(|pl| pl.pts.clone()).collect()).collect();
     let vsdf = VectorGlyphSdf::from_prepared(geom);
     build_sugomi_v3_from_groups(&groups, &vsdf, f64::from(glyph_em_px), le)
 }
 
-pub fn build_sugomi_v3_from_groups(
-    groups: &[Vec<PolyRing>],
-    vsdf: &VectorGlyphSdf,
-    glyph_em_px: f64,
-    le: &SfxLineEffect,
-) -> SugomiVectorGeometry {
+pub fn build_sugomi_v3_from_groups(groups: &[Vec<PolyRing>], vsdf: &VectorGlyphSdf, glyph_em_px: f64, le: &SfxLineEffect) -> SugomiVectorGeometry {
     let seed = le.sugomi_seed;
     let mode = le.sugomi_direction;
     let hollow = le.sugomi_hollow;
@@ -581,18 +549,10 @@ pub fn build_sugomi_v3_from_groups(
         amp = (amp * 0.88).max(band_w * 1.24);
     }
     let tooth_pct = f64::from(le.sugomi_inner_tooth_pct).clamp(0.0, 100.0);
-    let a_inner = if tooth_pct <= 0.5 {
-        0.0
-    } else {
-        (amp * tooth_pct / 100.0).clamp(3.2, (glyph_em_px * 0.065).max(7.8))
-    };
+    let a_inner = if tooth_pct <= 0.5 { 0.0 } else { (amp * tooth_pct / 100.0).clamp(3.2, (glyph_em_px * 0.065).max(7.8)) };
     let pitch_scale = (f64::from(le.sugomi_spike_pitch_pct) / 100.0).clamp(0.45, 2.2);
     let lean_scale = (f64::from(le.sugomi_lean_pct) / 100.0).clamp(0.0, 1.8);
-    let max_dip = if hollow {
-        band_w * 0.34
-    } else {
-        stroke_w * f64::from(le.sugomi_cleft_dip_pct) / 100.0
-    };
+    let max_dip = if hollow { band_w * 0.34 } else { stroke_w * f64::from(le.sugomi_cleft_dip_pct) / 100.0 };
 
     let mut outer_spiky_polys = Vec::new();
     let mut hole_jagged_polys = Vec::new();
@@ -643,7 +603,7 @@ pub fn build_sugomi_v3_from_groups(
             let a_c = amp * size_scale;
             let max_dip_c = max_dip * (size_scale * 1.15).clamp(0.35, 1.0);
 
-            let base_pts: PolyRing = if hollow {
+            let base_pts: PolyRing = {
                 let raw_off: Vec<f64> = (0..n)
                     .map(|i| {
                         let clr_g = vsdf.probe_ray(ring[i], nrm_s[i], 2.0, 64.0);
@@ -652,8 +612,6 @@ pub fn build_sugomi_v3_from_groups(
                     .collect();
                 let off = smooth_scalar(&raw_off, 2);
                 (0..n).map(|i| (ring[i].0 + nrm_s[i].0 * off[i], ring[i].1 + nrm_s[i].1 * off[i])).collect()
-            } else {
-                ring
             };
 
             let mut arc = Vec::with_capacity(n);
@@ -666,20 +624,8 @@ pub fn build_sugomi_v3_from_groups(
             }
             total = total.max(1e-6);
 
-            let rctx = RingContext {
-                base_pts: &base_pts,
-                nrm_s: &nrm_s,
-                tang: &tang,
-                arc: &arc,
-                total,
-                a_c,
-                max_dip_c,
-                hollow,
-                ci,
-                seed,
-                pitch_scale,
-                lean_scale,
-            };
+            let rctx =
+                RingContext { base_pts: &base_pts, nrm_s: &nrm_s, tang: &tang, arc: &arc, total, a_c, max_dip_c, hollow, ci, seed, pitch_scale, lean_scale };
             let spiky = match mode {
                 SfxSugomiDirection::Fude => {
                     let clear_d: Vec<f64> = (0..n)
@@ -688,9 +634,7 @@ pub fn build_sugomi_v3_from_groups(
                             if hollow { (raw - hw_out).max(0.0) } else { raw }
                         })
                         .collect();
-                    let ink_d: Vec<f64> = (0..n)
-                        .map(|i| vsdf.probe_ray(base_pts[i], (-nrm_s[i].0, -nrm_s[i].1), 2.0, 96.0))
-                        .collect();
+                    let ink_d: Vec<f64> = (0..n).map(|i| vsdf.probe_ray(base_pts[i], (-nrm_s[i].0, -nrm_s[i].1), 2.0, 96.0)).collect();
                     build_fude_ring(&rctx, &clear_d, &ink_d)
                 }
                 SfxSugomiDirection::Tate | SfxSugomiDirection::Yoko => build_comb_ring(mode, &rctx, vsdf, hw_out),
@@ -699,20 +643,10 @@ pub fn build_sugomi_v3_from_groups(
         }
     }
 
-    let inner_teeth_polys = if hollow && a_inner > 0.5 {
-        build_inner_hollow_teeth(groups, vsdf, hw_in, a_inner, band_w, seed.wrapping_add(71))
-    } else {
-        Vec::new()
-    };
+    let inner_teeth_polys =
+        if hollow && a_inner > 0.5 { build_inner_hollow_teeth(groups, vsdf, hw_in, a_inner, band_w, seed.wrapping_add(71)) } else { Vec::new() };
 
-    SugomiVectorGeometry {
-        outer_spiky_polys,
-        hole_jagged_polys,
-        inner_teeth_polys,
-        stroke_w: stroke_w as f32,
-        band_w: band_w as f32,
-        hw_in: hw_in as f32,
-    }
+    SugomiVectorGeometry { outer_spiky_polys, hole_jagged_polys, inner_teeth_polys, stroke_w: stroke_w as f32, band_w: band_w as f32, hw_in: hw_in as f32 }
 }
 
 /// Full CPU oracle render for Style 2 (`Sugomi v3`, rev 5).
@@ -725,9 +659,11 @@ pub fn render_sugomi_v3_cpu(geom: &PreparedSfx, face_cov: &[f32], bounds: Rect, 
     let sg = build_sugomi_v3_vector(geom, glyph_em_px, le);
     let mut cov = rasterize_polygons_max(&sg.outer_spiky_polys, bounds);
 
-    // Interior cutouts: hollow torn body + jagged counter holes
+    // Interior cutouts: ALWAYS carve the torn spiky band out of the glyph silhouette so the
+    // outline stays a spiky strip even when `FILL` is hollow (`SfxFillSource::None`); the
+    // hollow flag only controls deeper teeth / dip / inner mini-teeth cosmetics.
     let mut cut_cov = vec![0.0_f32; w * h];
-    if le.sugomi_hollow {
+    {
         let glyph_sdf = exact_sdf(face_cov, w, h);
         let inner_sdf: Vec<f32> = glyph_sdf.into_iter().map(|d| d + sg.hw_in).collect();
         let eff_inner = perturb_torn_sdf_doc(&inner_sdf, bounds, sg.band_w, le.sugomi_seed.wrapping_add(53), 0.82, true);
@@ -767,7 +703,9 @@ pub fn render_sugomi_v3_cpu(geom: &PreparedSfx, face_cov: &[f32], bounds: Rect, 
                     dryness_pct: grain_pct,
                     sharpness_pct: 100.0,
                     seed: grain_seed,
-                    core_protect_px: 1.6,
+                    zone: le.v3_kasure_zone,
+                    half_width_px: sg.band_w * 0.5,
+                    core_protect_frac: 1.6 / sg.band_w.max(1.0),
                     one_bit: true,
                 },
             );
@@ -781,7 +719,9 @@ pub fn render_sugomi_v3_cpu(geom: &PreparedSfx, face_cov: &[f32], bounds: Rect, 
                     dryness_pct: dry,
                     sharpness_pct: le.sugomi_sharpness_pct,
                     seed: grain_seed,
-                    core_protect_px: 2.2,
+                    zone: le.v3_kasure_zone,
+                    half_width_px: sg.band_w * 0.5,
+                    core_protect_frac: 2.2 / sg.band_w.max(1.0),
                     one_bit: false,
                 },
             );
@@ -800,14 +740,7 @@ mod tests {
     #[test]
     fn thin_font_sugomi_hollow_enforces_band_w_le_055_stroke_w() {
         // Thin L-shaped stroke of width 10 px on a 120 px tall glyph.
-        let thin_l = vec![
-            (10.0, 10.0),
-            (20.0, 10.0),
-            (20.0, 110.0),
-            (90.0, 110.0),
-            (90.0, 120.0),
-            (10.0, 120.0),
-        ];
+        let thin_l = vec![(10.0, 10.0), (20.0, 10.0), (20.0, 110.0), (90.0, 110.0), (90.0, 120.0), (10.0, 120.0)];
         let groups = vec![vec![thin_l]];
         let vsdf = VectorGlyphSdf::from_contour_groups(&groups);
         let mut le = SfxLineEffect::default();
@@ -816,12 +749,7 @@ mod tests {
         le.sugomi_hollow = true;
 
         let sg = build_sugomi_v3_from_groups(&groups, &vsdf, 120.0, &le);
-        assert!(
-            sg.band_w <= sg.stroke_w * 0.55 + 1e-4,
-            "thin font hollow band_w ({}) exceeded 0.55 * stroke_w ({})",
-            sg.band_w,
-            sg.stroke_w * 0.55
-        );
+        assert!(sg.band_w <= sg.stroke_w * 0.55 + 1e-4, "thin font hollow band_w ({}) exceeded 0.55 * stroke_w ({})", sg.band_w, sg.stroke_w * 0.55);
         // Also verify formula directly on ultra-thin stroke_w = 8 px.
         assert!(compute_sugomi_band_w(8.0, 120.0, 100.0) <= 8.0 * 0.55 + 1e-6);
     }
@@ -835,14 +763,7 @@ mod tests {
         assert!(concave_dip_damp(-0.9) >= 0.15);
 
         // Build a sharp concave L-corner glyph and verify Fude ring emits finite non-empty vertices.
-        let l_shape = vec![
-            (0.0, 0.0),
-            (36.0, 0.0),
-            (36.0, 84.0),
-            (110.0, 84.0),
-            (110.0, 120.0),
-            (0.0, 120.0),
-        ];
+        let l_shape = vec![(0.0, 0.0), (36.0, 0.0), (36.0, 84.0), (110.0, 84.0), (110.0, 120.0), (0.0, 120.0)];
         let groups = vec![vec![l_shape]];
         let vsdf = VectorGlyphSdf::from_contour_groups(&groups);
         let mut le = SfxLineEffect::default();
@@ -884,9 +805,72 @@ mod tests {
         let sparse_geom = build_sugomi_v3_from_groups(&groups, &vsdf, 160.0, &sparse);
         let dense_verts: usize = dense_geom.outer_spiky_polys.iter().map(|p| p.len()).sum();
         let sparse_verts: usize = sparse_geom.outer_spiky_polys.iter().map(|p| p.len()).sum();
-        assert!(
-            dense_verts > sparse_verts,
-            "pitch 50% ({dense_verts}) must emit more spiky vertices than 200% ({sparse_verts})"
-        );
+        assert!(dense_verts > sparse_verts, "pitch 50% ({dense_verts}) must emit more spiky vertices than 200% ({sparse_verts})");
+    }
+
+    #[test]
+    fn sugomi_hollow_interior_alpha_zero_with_fill_none() {
+        // Ring-shaped `O`: the spiky band is ALWAYS carved out of the glyph silhouette, so with
+        // `fill = None` (hollow interior) the center of the letter must have alpha == 0 even
+        // when `sugomi_hollow == false`.
+        use photocraft_geom::Rect;
+        use photocraft_vector::Polyline;
+
+        use super::render_sugomi_v3_cpu;
+        use crate::sfx_geom::{PreparedGlyph, PreparedSfx};
+
+        let outer = vec![(10.0, 10.0), (110.0, 10.0), (110.0, 110.0), (10.0, 110.0)];
+        let inner = vec![(40.0, 40.0), (80.0, 40.0), (80.0, 80.0), (40.0, 80.0)];
+        let _groups = vec![vec![outer.clone(), inner.clone()]];
+        let poly_outer = Polyline { pts: outer, knot: vec![true; 4], closed: true };
+        let poly_inner = Polyline { pts: inner, knot: vec![true; 4], closed: true };
+        let bounds = Rect::from_xywh(0, 0, 120, 120);
+        let mut face = vec![0.0_f32; 120 * 120];
+        for y in 10..110 {
+            for x in 10..110 {
+                if !(x >= 40 && x < 80 && y >= 40 && y < 80) {
+                    face[y * 120 + x] = 1.0;
+                }
+            }
+        }
+        let mut geom = PreparedSfx::default();
+        geom.rest_box = [10.0, 10.0, 110.0, 110.0];
+        geom.warped_box = [10.0, 10.0, 110.0, 110.0];
+        geom.world_corners = [[10.0, 10.0], [110.0, 10.0], [110.0, 110.0], [10.0, 110.0]];
+        geom.glyphs = vec![PreparedGlyph {
+            glyph_index: 0,
+            rest_bounds: [10.0, 10.0, 110.0, 110.0],
+            rest_center: [60.0, 60.0],
+            warped_bounds: [10.0, 10.0, 110.0, 110.0],
+            warped_center: [60.0, 60.0],
+            arc_angle_rad: 0.0,
+            quad_doc: [[10.0, 10.0], [110.0, 10.0], [110.0, 110.0], [10.0, 110.0]],
+            polylines: vec![poly_outer, poly_inner],
+        }];
+        geom.polylines = vec![];
+
+        for hollow in [false, true] {
+            let mut le = SfxLineEffect::default();
+            le.style = SfxLineStyle::SugomiV3;
+            le.sugomi_direction = SfxSugomiDirection::Fude;
+            le.sugomi_hollow = hollow;
+            le.sugomi_inner_tooth_pct = 0.0;
+            le.sugomi_seed = 9;
+            let cov = render_sugomi_v3_cpu(&geom, &face, bounds, 120.0, &le);
+            let center = cov[60 * 120 + 60];
+            assert_eq!(center, 0.0, "hollow={hollow}: center of the O must have alpha 0 (got {center})");
+            // The spiky band must be drawn somewhere near the outer edge (inside the strip
+            // band_w around the contour, but far from the center/counter).
+            let band_px = cov
+                .iter()
+                .enumerate()
+                .filter(|&(i, &c)| {
+                    let x = i % 120;
+                    let y = i / 120;
+                    c > 0.5 && x > 12 && x < 108 && y > 12 && y < 108 && !(x > 30 && x < 90 && y > 30 && y < 90)
+                })
+                .count();
+            assert!(band_px > 0, "hollow={hollow}: spiky band must draw ink near the outer edge");
+        }
     }
 }

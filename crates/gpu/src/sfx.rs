@@ -16,9 +16,8 @@ use photocraft_color::Color;
 #[cfg(not(target_arch = "wasm32"))]
 use photocraft_color::PixelFormat;
 use photocraft_doc::sfx::{
-    SfxBlendEffect, SfxChannelBlend, SfxData, SfxDryBrushEngine, SfxDryBrushSpec, SfxFillSource, SfxHeavyStackMode, SfxKakeamiV4Mode,
-    SfxLineEffect, SfxLineStyle, SfxShibufudeProfile, SfxShtackFillMode, SfxShtackFillSpec, SfxShtackVariant, SfxStrokePosition,
-    SfxV3EdgeMode,
+    SfxBlendEffect, SfxChannelBlend, SfxData, SfxDryBrushEngine, SfxDryBrushSpec, SfxFillSource, SfxHeavyStackMode, SfxKakeamiV4Mode, SfxKasureZone,
+    SfxLineEffect, SfxLineStyle, SfxShibufudeProfile, SfxShtackFillMode, SfxShtackFillSpec, SfxShtackVariant, SfxStrokePosition, SfxV3EdgeMode,
 };
 use photocraft_geom::Rect;
 #[cfg(not(target_arch = "wasm32"))]
@@ -407,12 +406,7 @@ pub struct SfxGpuRenderer {
 
 /// Runs `f` inside `wgpu` error scopes so an isolated SFX GPU error returns `Err(Unsupported)`
 /// instead of escaping to wgpu's default panic handler or poisoning the shared `GpuCanvas`.
-fn run_scoped<T>(
-    device: &wgpu::Device,
-    health: Option<&DeviceHealth>,
-    label: &str,
-    f: impl FnOnce() -> Result<T, Unsupported>,
-) -> Result<T, Unsupported> {
+fn run_scoped<T>(device: &wgpu::Device, health: Option<&DeviceHealth>, label: &str, f: impl FnOnce() -> Result<T, Unsupported>) -> Result<T, Unsupported> {
     if let Some(h) = health
         && let Some(fault) = h.fault()
     {
@@ -602,17 +596,8 @@ fn build_stencil_pipelines(
 /// Direct triangle rasterizer with `BlendOperation::Max` and NO stencil buffer.
 /// Used for overlapping convex/star shapes (`Shibufude` kado quads/joins & splatter, `Sugomi`
 /// inward hollow mini-teeth) so overlaps never self-cancel regardless of winding.
-fn build_tri_max_pipeline(
-    device: &wgpu::Device,
-    shader: &wgpu::ShaderModule,
-    raster_layout: &wgpu::PipelineLayout,
-    msaa_samples: u32,
-) -> wgpu::RenderPipeline {
-    let max_blend = wgpu::BlendComponent {
-        src_factor: wgpu::BlendFactor::One,
-        dst_factor: wgpu::BlendFactor::One,
-        operation: wgpu::BlendOperation::Max,
-    };
+fn build_tri_max_pipeline(device: &wgpu::Device, shader: &wgpu::ShaderModule, raster_layout: &wgpu::PipelineLayout, msaa_samples: u32) -> wgpu::RenderPipeline {
+    let max_blend = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Max };
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some("sfx-tri-max"),
         layout: Some(raster_layout),
@@ -868,10 +853,7 @@ enum QuadPipe {
 /// Returns `true` when a quad pass would bind the same non-dummy texture for both reading and writing,
 /// or attempt to write into `TexSlot::Dummy`.
 fn has_slot_alias(a: TexSlot, b: TexSlot, c: TexSlot, dst: TexSlot) -> bool {
-    dst == TexSlot::Dummy
-        || (a != TexSlot::Dummy && a == dst)
-        || (b != TexSlot::Dummy && b == dst)
-        || (c != TexSlot::Dummy && c == dst)
+    dst == TexSlot::Dummy || (a != TexSlot::Dummy && a == dst) || (b != TexSlot::Dummy && b == dst) || (c != TexSlot::Dummy && c == dst)
 }
 
 /// CPU-only sink used by [`CmdRecorder`] so recording can be unit-tested without a `wgpu::Device`.
@@ -1096,15 +1078,7 @@ impl<'a> CmdRecorder<'a> {
         self.push_quad(QuadPipe::Composite, src_acc, cov, TexSlot::Dummy, dst_acc, p);
     }
 
-    fn apply_dry_brush(
-        &mut self,
-        src_cov: TexSlot,
-        dst_cov: TexSlot,
-        db: &SfxDryBrushSpec,
-        is_binary: bool,
-        vec_cuts: &[Vec<(f64, f64)>],
-        has_seg_jfa: bool,
-    ) {
+    fn apply_dry_brush(&mut self, src_cov: TexSlot, dst_cov: TexSlot, db: &SfxDryBrushSpec, is_binary: bool, vec_cuts: &[Vec<(f64, f64)>], has_seg_jfa: bool) {
         let bristle_scale = (self.auto_scale * (db.bristle_size_pct / 100.0).clamp(0.1, 5.0)).max(0.1);
         let inv_bs = 1.0 / bristle_scale;
         let mut p = self.region.base_params();
@@ -1183,11 +1157,7 @@ impl<'a> CmdRecorder<'a> {
             MaskSlot::ScratchB => TexSlot::ScratchB,
             MaskSlot::ScratchC => TexSlot::ScratchC,
         };
-        let tmp_tex = if face_slot == TexSlot::ScratchB || dst_tex == TexSlot::ScratchB {
-            TexSlot::ScratchC
-        } else {
-            TexSlot::ScratchB
-        };
+        let tmp_tex = if face_slot == TexSlot::ScratchB || dst_tex == TexSlot::ScratchB { TexSlot::ScratchC } else { TexSlot::ScratchB };
         if spec.overshoot_pct <= 0.1 {
             let mp = self.region.base_params();
             self.push_quad(QuadPipe::Mul, dst_tex, face_slot, TexSlot::Dummy, tmp_tex, mp);
@@ -1196,12 +1166,7 @@ impl<'a> CmdRecorder<'a> {
         let inv_gs = 1.0 / self.auto_scale.max(0.75);
         if spec.mode == SfxShtackFillMode::UkiyoBrush {
             let eff_dry = spec.dryness_pct.max(18.0);
-            let jfa_slot = self.run_jfa_from_mask(
-                dst_tex,
-                true,
-                (16.0 * self.auto_scale * self.region.px_per_doc()).clamp(16.0, 128.0),
-                None,
-            );
+            let jfa_slot = self.run_jfa_from_mask(dst_tex, true, (16.0 * self.auto_scale * self.region.px_per_doc()).clamp(16.0, 128.0), None);
             let mut gp = self.region.base_params();
             gp.p1[2] = (eff_dry / 100.0).clamp(0.0, 1.0);
             gp.p1[3] = (spec.grain_sharpness_pct / 100.0).clamp(0.0, 1.0);
@@ -1231,6 +1196,12 @@ struct FillPassArgs<'a> {
     blend: SfxChannelBlend,
     is_binary: bool,
     has_seg_jfa: bool,
+    /// Independent v3 kasure pass on the FILL coverage (never mixed with the Line pass).
+    kasure_fill: bool,
+    kasure_zone: SfxKasureZone,
+    kasure_half_w_doc: f32,
+    kasure_core_frac: f32,
+    kasure_seed: u32,
 }
 
 struct ShadowPassArgs {
@@ -1268,6 +1239,21 @@ impl<'a> CmdRecorder<'a> {
                 } else {
                     args.base_cov
                 };
+                let cov_slot = if args.kasure_fill {
+                    let reach_doc = (args.kasure_half_w_doc.max(0.0) + 2.0).max(6.0);
+                    let jfa_slot = self.run_jfa_from_mask_mode(cov_slot, 1, (reach_doc * self.region.px_per_doc()).clamp(8.0, 4096.0), None);
+                    let mut gp = self.region.base_params();
+                    gp.p1[2] = 0.6;
+                    gp.p1[3] = 1.0;
+                    gp.p2[1] = args.kasure_half_w_doc.max(0.0);
+                    gp.p2[2] = args.kasure_core_frac.clamp(0.0, 2.0);
+                    gp.p3[2] = 1.0;
+                    gp.u0 = [1, args.kasure_seed, u32::from(args.is_binary), zone_code(args.kasure_zone)];
+                    self.push_quad(QuadPipe::DryGrain, cov_slot, jfa_slot, TexSlot::Dummy, TexSlot::ScratchB, gp);
+                    TexSlot::ScratchB
+                } else {
+                    cov_slot
+                };
                 self.composite_fill_paint(args.fill, cov_slot, args.opacity, args.blend);
             }
         }
@@ -1277,20 +1263,13 @@ impl<'a> CmdRecorder<'a> {
 impl SfxGpuRenderer {
     /// True when `adapter` supports rendering `Rgba32Float`, `Rgba8Unorm`, and `Depth24PlusStencil8`.
     pub fn supported(adapter: &wgpu::Adapter) -> bool {
-        let ok = |fmt: wgpu::TextureFormat| {
-            adapter
-                .get_texture_format_features(fmt)
-                .allowed_usages
-                .contains(wgpu::TextureUsages::RENDER_ATTACHMENT)
-        };
+        let ok = |fmt: wgpu::TextureFormat| adapter.get_texture_format_features(fmt).allowed_usages.contains(wgpu::TextureUsages::RENDER_ATTACHMENT);
         ok(MASK_FMT) && ok(JFA_FMT) && ok(STENCIL_FMT)
     }
 
     /// Returns 4 when `adapter` supports 4× MSAA on both mask and stencil formats, otherwise 1.
     pub fn preferred_msaa(adapter: &wgpu::Adapter) -> u32 {
-        let has_x4 = |fmt: wgpu::TextureFormat| {
-            adapter.get_texture_format_features(fmt).flags.contains(wgpu::TextureFormatFeatureFlags::MULTISAMPLE_X4)
-        };
+        let has_x4 = |fmt: wgpu::TextureFormat| adapter.get_texture_format_features(fmt).flags.contains(wgpu::TextureFormatFeatureFlags::MULTISAMPLE_X4);
         if has_x4(MASK_FMT) && has_x4(STENCIL_FMT) { 4 } else { 1 }
     }
 
@@ -1310,10 +1289,8 @@ impl SfxGpuRenderer {
     fn new_with_msaa(device: &wgpu::Device, msaa_samples: u32) -> Result<Self, Unsupported> {
         run_scoped(device, None, "init", || {
             let msaa_samples = if msaa_samples >= 4 { 4 } else { 1 };
-            let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("photocraft-sfx-wgsl"),
-                source: wgpu::ShaderSource::Wgsl(SFX_SHADER.into()),
-            });
+            let shader = device
+                .create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("photocraft-sfx-wgsl"), source: wgpu::ShaderSource::Wgsl(SFX_SHADER.into()) });
             let fx_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("sfx-fx-bgl"),
                 entries: &[
@@ -1382,11 +1359,8 @@ impl SfxGpuRenderer {
                 bind_group_layouts: &[Some(&raster_bgl)],
                 immediate_size: 0,
             });
-            let empty_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("sfx-empty-layout"),
-                bind_group_layouts: &[],
-                immediate_size: 0,
-            });
+            let empty_layout =
+                device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("sfx-empty-layout"), bind_group_layouts: &[], immediate_size: 0 });
 
             let (stencil_pipe, cover_pipe) = build_stencil_pipelines(device, &shader, &raster_layout, &empty_layout, msaa_samples);
             let tri_max_pipe = build_tri_max_pipeline(device, &shader, &raster_layout, msaa_samples);
@@ -1549,12 +1523,7 @@ impl SfxGpuRenderer {
         let pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("sfx-blit-premul"),
             layout: Some(&fx_layout),
-            vertex: wgpu::VertexState {
-                module: &self.shader,
-                entry_point: Some("vs_quad"),
-                buffers: &[],
-                compilation_options: Default::default(),
-            },
+            vertex: wgpu::VertexState { module: &self.shader, entry_point: Some("vs_quad"), buffers: &[], compilation_options: Default::default() },
             fragment: Some(wgpu::FragmentState {
                 module: &self.shader,
                 entry_point: Some("fs_blit_premul"),
@@ -1722,25 +1691,12 @@ impl SfxGpuRenderer {
         let h = target_px[1].clamp(1, self.max_dim);
         let doc_w = (region_doc[2] - region_doc[0]).abs().max(1e-3);
         let doc_h = (region_doc[3] - region_doc[1]).abs().max(1e-3);
-        let region = RegionInfo {
-            doc_x0: region_doc[0] as f32,
-            doc_y0: region_doc[1] as f32,
-            doc_w: doc_w as f32,
-            doc_h: doc_h as f32,
-            px_w: w,
-            px_h: h,
-        };
+        let region = RegionInfo { doc_x0: region_doc[0] as f32, doc_y0: region_doc[1] as f32, doc_w: doc_w as f32, doc_h: doc_h as f32, px_w: w, px_h: h };
         let auto_scale = (scene.glyph_em_px / 120.0).clamp(0.75, 64.0);
         self.rec_bufs.reset();
         let (cmds, accum_is_a) = {
-            let mut rec = CmdRecorder {
-                bufs: &mut self.rec_bufs,
-                cmds: Vec::with_capacity(64),
-                accum_is_a: true,
-                region,
-                full_bounds: scene.full_bounds,
-                auto_scale,
-            };
+            let mut rec =
+                CmdRecorder { bufs: &mut self.rec_bufs, cmds: Vec::with_capacity(64), accum_is_a: true, region, full_bounds: scene.full_bounds, auto_scale };
             record_scene_passes(&mut rec, scene);
             (rec.cmds, rec.accum_is_a)
         };
@@ -1934,10 +1890,7 @@ impl SfxGpuRenderer {
                             view: &jfa_a.view,
                             depth_slice: None,
                             resolve_target: None,
-                            ops: wgpu::Operations {
-                                load: wgpu::LoadOp::Clear(wgpu::Color { r: -1e9, g: -1e9, b: 0.0, a: 0.0 }),
-                                store: wgpu::StoreOp::Store,
-                            },
+                            ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color { r: -1e9, g: -1e9, b: 0.0, a: 0.0 }), store: wgpu::StoreOp::Store },
                         })],
                         depth_stencil_attachment: None,
                         timestamp_writes: None,
@@ -2041,11 +1994,7 @@ impl SfxGpuRenderer {
     /// `MAP_READ | COPY_DST` staging buffer and returns `(padded_bytes_per_row, width, height)`.
     /// Works on BOTH WebGPU/WebGL2 (`wasm32`) and Native so async non-blocking tiled commits can
     /// drive `buffer.slice(..).map_async(Read, ...)` without blocking the UI thread.
-    pub fn copy_last_output_to_buffer(
-        &self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-    ) -> Result<(wgpu::Buffer, u32, u32, u32), Unsupported> {
+    pub fn copy_last_output_to_buffer(&self, device: &wgpu::Device, queue: &wgpu::Queue) -> Result<(wgpu::Buffer, u32, u32, u32), Unsupported> {
         run_scoped(device, self.health.as_ref(), "copy_last_output_to_buffer", || {
             let Some(t) = self.targets.as_ref() else {
                 return Err(Unsupported("missing GPU target".into()));
@@ -2152,12 +2101,7 @@ impl SfxGpuRenderer {
                                 let si = (src_y * pw + col + ap) * 4;
                                 let a = f32::from(rgba[si + 3]) / 255.0;
                                 if a > 1e-6 {
-                                    let px = [
-                                        f32::from(rgba[si]) / 255.0,
-                                        f32::from(rgba[si + 1]) / 255.0,
-                                        f32::from(rgba[si + 2]) / 255.0,
-                                        a,
-                                    ];
+                                    let px = [f32::from(rgba[si]) / 255.0, f32::from(rgba[si + 1]) / 255.0, f32::from(rgba[si + 2]) / 255.0, a];
                                     let di = (row * iw + col) * ch;
                                     from_rgba_into(&format, px, &mut vals[di..di + ch]);
                                 }
@@ -2287,11 +2231,7 @@ fn max_tile_apron_px(data: &SfxData) -> u32 {
             } else {
                 0.0
             };
-            let kin_pad = if le.heavy_stack_mode == SfxHeavyStackMode::Kin {
-                24.0 * (le.heavy_stack_kin_band_pct / 100.0).clamp(0.4, 2.2)
-            } else {
-                0.0
-            };
+            let kin_pad = if le.heavy_stack_mode == SfxHeavyStackMode::Kin { 24.0 * (le.heavy_stack_kin_band_pct / 100.0).clamp(0.4, 2.2) } else { 0.0 };
             pad = pad.max((36.0 * tail_scale.max(1.0) + angle_pad).max(kin_pad));
         }
         SfxLineStyle::KakeamiV4 => {
@@ -2348,8 +2288,8 @@ fn scene_needs_interior_sdf(data: &SfxData) -> bool {
             }
         )
     };
-    let prim_db = data.dry_brush.enabled
-        && matches!(data.dry_brush.engine, SfxDryBrushEngine::SdfPhysics | SfxDryBrushEngine::SdfSeg | SfxDryBrushEngine::SdfEtf);
+    let prim_db =
+        data.dry_brush.enabled && matches!(data.dry_brush.engine, SfxDryBrushEngine::SdfPhysics | SfxDryBrushEngine::SdfSeg | SfxDryBrushEngine::SdfEtf);
     prim_db
         || fill_needs(&data.fill)
         || data.blending.secondary_fill.as_ref().is_some_and(fill_needs)
@@ -2433,6 +2373,11 @@ fn record_fill_and_blending_passes(rec: &mut CmdRecorder<'_>, scene: &SfxGpuScen
             blend: bl.fill_blend,
             is_binary,
             has_seg_jfa,
+            kasure_fill: le.v3_kasure_on_fill,
+            kasure_zone: le.v3_kasure_zone,
+            kasure_half_w_doc: fill_kasure_half_w_doc(le),
+            kasure_core_frac: fill_kasure_core_frac(le),
+            kasure_seed: fill_kasure_seed(le),
         });
     }
     if let Some(sec) = &bl.secondary_fill {
@@ -2446,6 +2391,11 @@ fn record_fill_and_blending_passes(rec: &mut CmdRecorder<'_>, scene: &SfxGpuScen
             blend: bl.secondary_blend,
             is_binary,
             has_seg_jfa,
+            kasure_fill: false,
+            kasure_zone: SfxKasureZone::WholeStroke,
+            kasure_half_w_doc: 0.0,
+            kasure_core_frac: 0.0,
+            kasure_seed: 1,
         });
     }
     for (idx, fx) in bl.effects.iter().enumerate().rev() {
@@ -2466,6 +2416,11 @@ fn record_fill_and_blending_passes(rec: &mut CmdRecorder<'_>, scene: &SfxGpuScen
                     blend: *blend,
                     is_binary,
                     has_seg_jfa,
+                    kasure_fill: false,
+                    kasure_zone: SfxKasureZone::WholeStroke,
+                    kasure_half_w_doc: 0.0,
+                    kasure_core_frac: 0.0,
+                    kasure_seed: 1,
                 });
             }
             SfxBlendEffect::Stroke { width_px, position: pos @ (SfxStrokePosition::Inside | SfxStrokePosition::Center), fill, blend, opacity, .. }
@@ -2486,6 +2441,11 @@ fn record_fill_and_blending_passes(rec: &mut CmdRecorder<'_>, scene: &SfxGpuScen
                     blend: *blend,
                     is_binary,
                     has_seg_jfa,
+                    kasure_fill: false,
+                    kasure_zone: SfxKasureZone::WholeStroke,
+                    kasure_half_w_doc: 0.0,
+                    kasure_core_frac: 0.0,
+                    kasure_seed: 1,
                 });
             }
             _ => {}
@@ -2564,6 +2524,11 @@ fn record_outer_passes(rec: &mut CmdRecorder<'_>, scene: &SfxGpuScene<'_>, is_bi
                 blend: *blend,
                 is_binary,
                 has_seg_jfa,
+                kasure_fill: false,
+                kasure_zone: SfxKasureZone::WholeStroke,
+                kasure_half_w_doc: 0.0,
+                kasure_core_frac: 0.0,
+                kasure_seed: 1,
             });
         }
     }
@@ -2574,29 +2539,71 @@ fn apply_v3_edge_kasure_pass(
     dry_pct: f32,
     sharp_pct: f32,
     seed: u32,
-    core_protect_px: f32,
+    zone: SfxKasureZone,
+    half_width_doc: f32,
+    core_protect_frac: f32,
     one_bit: bool,
 ) {
     let px_per_doc = rec.region.px_per_doc();
     if dry_pct > 0.5 {
-        let reach_doc = 2.8 + (dry_pct / 100.0) * 5.0 + core_protect_px + 2.0;
-        let jfa_slot = rec.run_jfa_from_mask_mode(TexSlot::Line, 1, (reach_doc * px_per_doc).max(4.0), None);
+        // JFA must reach at least half the band width (+2px) so the relative `t = d_in / hw`
+        // profile ramps to 1.0 at the stroke core; an under-reached JFA yields a full ~12px rim.
+        let reach_doc = (half_width_doc.max(0.0) + 2.0).max(6.0);
+        let jfa_slot = rec.run_jfa_from_mask_mode(TexSlot::Line, 1, (reach_doc * px_per_doc).clamp(8.0, 4096.0), None);
         let mut gp = rec.region.base_params();
         gp.p1[2] = (dry_pct / 100.0).clamp(0.0, 1.0);
         gp.p1[3] = (sharp_pct / 100.0).clamp(0.0, 1.0);
-        gp.p2[0] = core_protect_px;
+        gp.p2[1] = half_width_doc.max(0.0);
+        gp.p2[2] = core_protect_frac.clamp(0.0, 2.0);
         gp.p3[2] = 1.0;
-        gp.u0 = [1, seed, u32::from(one_bit), 0];
+        gp.u0 = [1, seed, u32::from(one_bit), zone_code(zone)];
         rec.push_quad(QuadPipe::DryGrain, TexSlot::Line, jfa_slot, TexSlot::Dummy, TexSlot::ScratchA, gp);
         rec.push_copy(TexSlot::ScratchA, TexSlot::Line);
     } else if one_bit {
         let mut gp = rec.region.base_params();
         gp.p1[2] = 0.0;
         gp.p3[2] = 1.0;
-        gp.u0 = [1, seed, 1, 0];
+        gp.u0 = [1, seed, 1, zone_code(zone)];
         rec.push_quad(QuadPipe::DryGrain, TexSlot::Line, TexSlot::Dummy, TexSlot::Dummy, TexSlot::ScratchA, gp);
         rec.push_copy(TexSlot::ScratchA, TexSlot::Line);
     }
+}
+
+/// Packs the relative kasure zone into `fx.u0.w` (`0` = legacy Ukiyo profile, `1..=3` zones).
+fn zone_code(zone: SfxKasureZone) -> u32 {
+    match zone {
+        SfxKasureZone::WholeStroke => 1,
+        SfxKasureZone::EdgeOnly => 2,
+        SfxKasureZone::KeepRim => 3,
+    }
+}
+
+/// Band half-width (doc px) used by the independent v3 kasure fill pass.
+fn fill_kasure_half_w_doc(le: &SfxLineEffect) -> f32 {
+    match le.style {
+        SfxLineStyle::ShibufudeV3 => effective_shibufude_line_w_gpu(le) * 0.5,
+        SfxLineStyle::SugomiV3 | SfxLineStyle::HeavyStackV3 => le.line_width_px.max(14.0) * 0.5,
+        SfxLineStyle::KakeamiV4 => le.line_width_px.max(2.0) * 0.5,
+        _ => le.line_width_px.max(2.0) * 0.5,
+    }
+}
+
+/// Core-protection FRACTION for the independent v3 kasure fill pass.
+fn fill_kasure_core_frac(le: &SfxLineEffect) -> f32 {
+    let hw = fill_kasure_half_w_doc(le).max(1.0);
+    match le.style {
+        SfxLineStyle::ShibufudeV3 => le.shibufude_core_protect_pct.clamp(0.0, 200.0) / 100.0,
+        SfxLineStyle::SugomiV3 => 2.0 / hw,
+        SfxLineStyle::HeavyStackV3 => 2.0 / hw,
+        SfxLineStyle::KakeamiV4 => 0.9 / hw,
+        _ => 1.0,
+    }
+}
+
+/// Seed for the independent v3 kasure fill pass.
+fn fill_kasure_seed(le: &SfxLineEffect) -> u32 {
+    let s = le.shibufude_seed.min(le.sugomi_seed).min(le.heavy_stack_seed).min(le.kakeami_seed);
+    s.max(1)
 }
 
 /// Style 1 (`Shibufude v3`): Kado/Maru band SDF perturbation + direct `Max` splatter + edge kasure.
@@ -2645,13 +2652,13 @@ fn record_shibufude_v3_passes(rec: &mut CmdRecorder<'_>, scene: &SfxGpuScene<'_>
     match le.shibufude_edge_mode {
         SfxV3EdgeMode::OneBit => {
             let grain_pct = if le.line_grain_pct > 0.5 { le.line_grain_pct } else { 28.0 };
-            let core = 1.8 * (le.shibufude_core_protect_pct.clamp(0.0, 200.0) / 100.0);
-            apply_v3_edge_kasure_pass(rec, grain_pct, 100.0, le.shibufude_seed, core, true);
+            let core = le.shibufude_core_protect_pct.clamp(0.0, 200.0) / 100.0;
+            apply_v3_edge_kasure_pass(rec, grain_pct, 100.0, le.shibufude_seed, le.v3_kasure_zone, line_w * 0.5, core, true);
         }
         SfxV3EdgeMode::Rough => {
             let dry = le.shibufude_dryness_pct.max(le.line_grain_pct);
-            let core = 2.9 * (le.shibufude_core_protect_pct.clamp(0.0, 200.0) / 100.0);
-            apply_v3_edge_kasure_pass(rec, dry, le.shibufude_sharpness_pct, le.shibufude_seed, core, false);
+            let core = le.shibufude_core_protect_pct.clamp(0.0, 200.0) / 100.0;
+            apply_v3_edge_kasure_pass(rec, dry, le.shibufude_sharpness_pct, le.shibufude_seed, le.v3_kasure_zone, line_w * 0.5, core, false);
         }
     }
     true
@@ -2666,8 +2673,9 @@ fn record_sugomi_v3_passes(rec: &mut CmdRecorder<'_>, scene: &SfxGpuScene<'_>) -
     }
     rec.raster_polys(MaskSlot::Line, scene.line_polygons);
 
-    let mut has_cut = false;
-    if le.sugomi_hollow {
+    // ALWAYS carve the torn spiky band out of the glyph silhouette (the outline stays a spiky
+    // strip even when FILL is hollow); `sugomi_hollow` only deepens teeth/dip cosmetics.
+    {
         let band_w = scene.sugomi_band_w_px.max(3.0);
         let hw_in = if scene.sugomi_hw_in_px > 0.1 { scene.sugomi_hw_in_px } else { band_w * 0.36 };
         let reach_out = ((band_w * 0.25 + 6.0) * px_per_doc).max(4.0);
@@ -2680,21 +2688,15 @@ fn record_sugomi_v3_passes(rec: &mut CmdRecorder<'_>, scene: &SfxGpuScene<'_>) -
         hp.p2[0] = 0.82;
         hp.u0 = [1, le.sugomi_seed.wrapping_add(53), 0, 0];
         rec.push_quad(QuadPipe::SugomiHollowCut, TexSlot::Face, TexSlot::JfaExt, TexSlot::JfaInt, TexSlot::ScratchA, hp);
-        has_cut = true;
     }
 
     if !scene.sugomi_hole_polygons.is_empty() {
-        if has_cut {
-            rec.raster_polys(MaskSlot::ScratchB, scene.sugomi_hole_polygons);
-            rec.push_quad(QuadPipe::Union, TexSlot::ScratchA, TexSlot::ScratchB, TexSlot::Dummy, TexSlot::ScratchC, rec.region.base_params());
-            rec.push_copy(TexSlot::ScratchC, TexSlot::ScratchA);
-        } else {
-            rec.raster_polys(MaskSlot::ScratchA, scene.sugomi_hole_polygons);
-            has_cut = true;
-        }
+        rec.raster_polys(MaskSlot::ScratchB, scene.sugomi_hole_polygons);
+        rec.push_quad(QuadPipe::Union, TexSlot::ScratchA, TexSlot::ScratchB, TexSlot::Dummy, TexSlot::ScratchC, rec.region.base_params());
+        rec.push_copy(TexSlot::ScratchC, TexSlot::ScratchA);
     }
 
-    if has_cut {
+    {
         let mut mp = rec.region.base_params();
         mp.u0[0] = 2; // linear subtract: clamp(cov - cut_cov, 0, 1)
         rec.push_quad(QuadPipe::Mul, TexSlot::Line, TexSlot::ScratchA, TexSlot::Dummy, TexSlot::ScratchB, mp);
@@ -2708,14 +2710,15 @@ fn record_sugomi_v3_passes(rec: &mut CmdRecorder<'_>, scene: &SfxGpuScene<'_>) -
     }
 
     let grain_seed = le.sugomi_seed.wrapping_add(37);
+    let band_w = scene.sugomi_band_w_px.max(3.0);
     match le.sugomi_edge_mode {
         SfxV3EdgeMode::OneBit => {
             let grain_pct = if le.line_grain_pct > 0.5 { le.line_grain_pct } else { 18.0 };
-            apply_v3_edge_kasure_pass(rec, grain_pct, 100.0, grain_seed, 1.6, true);
+            apply_v3_edge_kasure_pass(rec, grain_pct, 100.0, grain_seed, le.v3_kasure_zone, band_w * 0.5, 1.6 / band_w, true);
         }
         SfxV3EdgeMode::Rough => {
             let dry = le.sugomi_dryness_pct.max(le.line_grain_pct);
-            apply_v3_edge_kasure_pass(rec, dry, le.sugomi_sharpness_pct, grain_seed, 2.2, false);
+            apply_v3_edge_kasure_pass(rec, dry, le.sugomi_sharpness_pct, grain_seed, le.v3_kasure_zone, band_w * 0.5, 2.2 / band_w, false);
         }
     }
     true
@@ -2770,14 +2773,15 @@ fn record_heavy_stack_v3_passes(rec: &mut CmdRecorder<'_>, scene: &SfxGpuScene<'
     }
 
     let grain_seed = le.heavy_stack_seed.wrapping_add(41);
+    let stroke_w = scene.v3_stroke_w_px.max(14.0);
     match le.heavy_stack_edge_mode {
         SfxV3EdgeMode::OneBit => {
             let grain_pct = if le.line_grain_pct > 0.5 { le.line_grain_pct } else { 14.0 };
-            apply_v3_edge_kasure_pass(rec, grain_pct, 100.0, grain_seed, 1.4, true);
+            apply_v3_edge_kasure_pass(rec, grain_pct, 100.0, grain_seed, le.v3_kasure_zone, stroke_w * 0.5, 1.4 / stroke_w, true);
         }
         SfxV3EdgeMode::Rough => {
             let dry = le.heavy_stack_dryness_pct.max(le.line_grain_pct);
-            apply_v3_edge_kasure_pass(rec, dry, le.heavy_stack_sharpness_pct, grain_seed, 2.0, false);
+            apply_v3_edge_kasure_pass(rec, dry, le.heavy_stack_sharpness_pct, grain_seed, le.v3_kasure_zone, stroke_w * 0.5, 2.0 / stroke_w, false);
         }
     }
     true
@@ -2800,12 +2804,7 @@ fn record_kakeami_v4_passes(rec: &mut CmdRecorder<'_>, scene: &SfxGpuScene<'_>) 
         let mut bp = rec.region.base_params();
         bp.p1[2] = stroke_w;
         bp.p1[3] = w_scale;
-        bp.p2 = [
-            scene.kakeami_grad_axis[0],
-            scene.kakeami_grad_axis[1],
-            scene.kakeami_grad_range[0],
-            scene.kakeami_grad_range[1].max(32.0),
-        ];
+        bp.p2 = [scene.kakeami_grad_axis[0], scene.kakeami_grad_axis[1], scene.kakeami_grad_range[0], scene.kakeami_grad_range[1].max(32.0)];
         bp.p3[0] = scene.kakeami_perp_range[0];
         bp.p3[1] = scene.kakeami_perp_range[1].max(32.0);
         bp.p3[2] = (le.kakeami_edge_balance_pct.clamp(0.0, 100.0) - 50.0) / 50.0 * 0.35;
@@ -2816,14 +2815,15 @@ fn record_kakeami_v4_passes(rec: &mut CmdRecorder<'_>, scene: &SfxGpuScene<'_>) 
     }
 
     let grain_seed = le.kakeami_seed.wrapping_add(53);
+    let hw_doc = le.line_width_px.max(2.0) * 0.5;
     match le.kakeami_edge_mode {
         SfxV3EdgeMode::OneBit => {
             let grain_pct = if le.line_grain_pct > 0.5 { le.line_grain_pct } else { 10.0 };
-            apply_v3_edge_kasure_pass(rec, grain_pct, 100.0, grain_seed, 0.9, true);
+            apply_v3_edge_kasure_pass(rec, grain_pct, 100.0, grain_seed, le.v3_kasure_zone, hw_doc, 0.9 / hw_doc.max(1.0), true);
         }
         SfxV3EdgeMode::Rough => {
             let dry = le.kakeami_dryness_pct.max(le.line_grain_pct);
-            apply_v3_edge_kasure_pass(rec, dry, le.kakeami_sharpness_pct, grain_seed, 0.85, false);
+            apply_v3_edge_kasure_pass(rec, dry, le.kakeami_sharpness_pct, grain_seed, le.v3_kasure_zone, hw_doc, 0.85 / hw_doc.max(1.0), false);
         }
     }
     true
@@ -3010,12 +3010,7 @@ mod tests {
         let poly = unit_square();
         let data = SfxData {
             fill: SfxFillSource::ShtackHatch {
-                spec: SfxShtackFillSpec {
-                    mode: SfxShtackFillMode::UkiyoBrush,
-                    overshoot_pct: 0.0,
-                    dryness_pct: 40.0,
-                    ..SfxShtackFillSpec::default()
-                },
+                spec: SfxShtackFillSpec { mode: SfxShtackFillMode::UkiyoBrush, overshoot_pct: 0.0, dryness_pct: 40.0, ..SfxShtackFillSpec::default() },
             },
             ..SfxData::default()
         };
@@ -3093,12 +3088,7 @@ mod tests {
                             position: pos,
                             join: SfxLineJoin::Round,
                             fill: SfxFillSource::ShtackHatch {
-                                spec: SfxShtackFillSpec {
-                                    mode,
-                                    overshoot_pct: overshoot,
-                                    dryness_pct: 35.0,
-                                    ..SfxShtackFillSpec::default()
-                                },
+                                spec: SfxShtackFillSpec { mode, overshoot_pct: overshoot, dryness_pct: 35.0, ..SfxShtackFillSpec::default() },
                             },
                             blend: SfxChannelBlend::Normal,
                             opacity: 1.0,
@@ -3110,11 +3100,7 @@ mod tests {
                             join: SfxLineJoin::Round,
                             fill: SfxFillSource::DryBrush {
                                 color: Color::BLACK,
-                                spec: SfxDryBrushSpec {
-                                    enabled: true,
-                                    engine: SfxDryBrushEngine::Vector,
-                                    ..SfxDryBrushSpec::default()
-                                },
+                                spec: SfxDryBrushSpec { enabled: true, engine: SfxDryBrushEngine::Vector, ..SfxDryBrushSpec::default() },
                             },
                             blend: SfxChannelBlend::Normal,
                             opacity: 1.0,
@@ -3339,12 +3325,7 @@ mod tests {
         let rib = [SfxGpuRibbonStrip { left: &strip_l, right: &strip_r }];
 
         // Style 3: HeavyStackV3 (all 4 modes × edge_bite 0/65 × OneBit/Rough)
-        for mode in [
-            SfxHeavyStackMode::Fude,
-            SfxHeavyStackMode::FgsfdsStack,
-            SfxHeavyStackMode::Kin,
-            SfxHeavyStackMode::FgsfdsFence,
-        ] {
+        for mode in [SfxHeavyStackMode::Fude, SfxHeavyStackMode::FgsfdsStack, SfxHeavyStackMode::Kin, SfxHeavyStackMode::FgsfdsFence] {
             for edge_bite_pct in [0.0_f32, 65.0] {
                 for edge_mode in [SfxV3EdgeMode::OneBit, SfxV3EdgeMode::Rough] {
                     let mut data = SfxData { fill: SfxFillSource::None, ..SfxData::default() };
@@ -3449,5 +3430,101 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn v3_edge_kasure_jfa_reach_covers_half_width_plus_2() {
+        // The GPU JFA for v3 kasure must reach at least `half_width_doc + 2.0`; an under-reached
+        // JFA leaves an un-dried full-width rim on hollow bands. `apply_v3_edge_kasure_pass`
+        // derives the reach from `half_width_doc` directly (not a fixed ~10-15 px).
+        let mut bufs = CpuRecordBuffers::new(256);
+        let mut rec = CmdRecorder {
+            bufs: &mut bufs,
+            cmds: Vec::new(),
+            accum_is_a: true,
+            region: test_region(512, 512),
+            full_bounds: Rect::from_xywh(0, 0, 256, 256),
+            auto_scale: 1.0,
+        };
+        let before = rec.cmds.len();
+        apply_v3_edge_kasure_pass(&mut rec, 60.0, 100.0, 7, SfxKasureZone::WholeStroke, 38.5, 0.0, true);
+        // JFA steps run with a reach of ceil((38.5+2)*px_per_doc) = ceil(40.5 * 2) = 81 px.
+        let expanded = rec.cmds.len() > before;
+        assert!(expanded, "kasure pass must record JFA + DryGrain commands");
+        let dry_uni_off: Vec<u32> = rec
+            .cmds
+            .iter()
+            .filter_map(|c| match *c {
+                GpuCmd::Quad { pipe: QuadPipe::DryGrain, uni_off, .. } => Some(uni_off),
+                _ => None,
+            })
+            .collect();
+        let jfa_steps = rec.cmds.iter().filter(|c| matches!(c, GpuCmd::Quad { pipe: QuadPipe::JfaStep, .. })).count();
+        // Read uniform payloads only after `rec` (and its borrow of `bufs`) is done.
+        let mut params: Vec<FxParams> = Vec::new();
+        for uni_off in dry_uni_off {
+            let start = uni_off as usize;
+            let raw = &bufs.uniforms[start..start + size_of::<FxParams>()];
+            params.push(*bytemuck::from_bytes(raw));
+        }
+        assert!(!params.is_empty(), "expected a DryGrain quad for v3 kasure");
+        let gp = &params[0];
+        assert_eq!(gp.u0[0], 1, "u0.x must select the edge-kasure branch");
+        assert_eq!(gp.u0[3], 1, "u0.w = zone_code(WholeStroke)");
+        assert_eq!(gp.p2[1], 38.5, "p2.y must carry half_width_doc");
+        assert_eq!(gp.p2[2], 0.0, "p2.z carries core_protect_frac");
+        // The recorded JFA passes must climb to reach >= 81 px (next power of two steps from 128).
+        assert!(jfa_steps >= 6, "81px reach needs at least 6 JFA steps, got {jfa_steps}");
+    }
+
+    #[test]
+    fn v3_kasure_zone_codes_packed_into_u0w() {
+        assert_eq!(zone_code(SfxKasureZone::WholeStroke), 1);
+        assert_eq!(zone_code(SfxKasureZone::EdgeOnly), 2);
+        assert_eq!(zone_code(SfxKasureZone::KeepRim), 3);
+    }
+
+    #[test]
+    fn fill_kasure_params_follow_line_style() {
+        let mut le = SfxLineEffect { style: SfxLineStyle::ShibufudeV3, line_width_px: 20.0, shibufude_core_protect_pct: 150.0, ..SfxLineEffect::default() };
+        assert!((fill_kasure_half_w_doc(&le) - 10.0).abs() < 1e-4);
+        assert!((fill_kasure_core_frac(&le) - 1.5).abs() < 1e-4);
+
+        le.style = SfxLineStyle::HeavyStackV3;
+        le.line_width_px = 0.0; // defaults to 14 min
+        assert!((fill_kasure_half_w_doc(&le) - 7.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn jfa_step_reach_matches_requested_max_radius() {
+        // Verify `run_jfa_steps` begins with `next_power_of_two(reach) >> 1`, so a requested
+        // reach of 81 px produces steps 64,32,16,8,4,2,1 = 7 steps.
+        let mut bufs = CpuRecordBuffers::new(256);
+        let mut rec = CmdRecorder {
+            bufs: &mut bufs,
+            cmds: Vec::new(),
+            accum_is_a: true,
+            region: test_region(512, 512),
+            full_bounds: Rect::from_xywh(0, 0, 256, 256),
+            auto_scale: 1.0,
+        };
+        let out = rec.run_jfa_from_mask_mode(TexSlot::Face, 1, 81.0, None);
+        assert!(out == TexSlot::JfaA || out == TexSlot::JfaB);
+        let offs: Vec<u32> = rec
+            .cmds
+            .iter()
+            .filter_map(|c| match *c {
+                GpuCmd::Quad { pipe: QuadPipe::JfaStep, uni_off, .. } => Some(uni_off),
+                _ => None,
+            })
+            .collect();
+        let mut steps: Vec<u32> = Vec::new();
+        for uni_off in offs {
+            let start = uni_off as usize;
+            let raw = &bufs.uniforms[start..start + size_of::<FxParams>()];
+            let p: FxParams = *bytemuck::from_bytes(raw);
+            steps.push(p.u0[3]);
+        }
+        assert!(steps.contains(&64) && steps.contains(&32) && steps.contains(&1), "steps: {steps:?}");
     }
 }

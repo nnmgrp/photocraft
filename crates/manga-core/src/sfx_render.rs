@@ -15,9 +15,9 @@ use std::f64::consts::PI;
 use photocraft_algo::comic_screentone::{ScreentoneMode, render_screentone_to_surface};
 use photocraft_color::PixelFormat;
 use photocraft_doc::sfx::{
-    SfxBlendEffect, SfxChannelBlend, SfxData, SfxDryBrushEngine, SfxDryBrushSpec, SfxFillSource, SfxHeavyStackMode, SfxLineEffect, SfxLineJoin,
-    SfxLineStyle, SfxShtackFillMode, SfxShtackFillSpec, SfxShtackFlowOvershoot, SfxShtackOvershootMode, SfxShtackVariant, SfxSpikeShape,
-    SfxStrokePosition, SfxStylePass,
+    SfxBlendEffect, SfxChannelBlend, SfxData, SfxDryBrushEngine, SfxDryBrushSpec, SfxFillSource, SfxHeavyStackMode, SfxKasureZone, SfxLineEffect, SfxLineJoin,
+    SfxLineStyle, SfxShtackFillMode, SfxShtackFillSpec, SfxShtackFlowOvershoot, SfxShtackOvershootMode, SfxShtackVariant, SfxSpikeShape, SfxStrokePosition,
+    SfxStylePass,
 };
 use photocraft_doc::{FillRule, LineCap, LineJoin, PathOp};
 use photocraft_geom::Rect;
@@ -30,11 +30,9 @@ use crate::sfx_geom::{PreparedSfx, build_sfx_geometry};
 use crate::sfx_heavy_stack::{build_heavy_stack_v3_vector, render_heavy_stack_v3_cpu};
 use crate::sfx_kakeami::{build_kakeami_v4_vector, render_kakeami_v4_cpu};
 use crate::sfx_shibufude::{build_shibufude_v3_vector, effective_shibufude_line_w, render_shibufude_v3_cpu};
-use crate::sfx_stroke_flow::{
-    FlowEndKind, FlowStroke, catmull_rom_resample_flow, catmull_rom_sample_closed_sweep, extract_glyph_flow_strokes,
-};
+use crate::sfx_stroke_flow::{FlowEndKind, FlowStroke, catmull_rom_resample_flow, catmull_rom_sample_closed_sweep, extract_glyph_flow_strokes};
 use crate::sfx_sugomi::{build_sugomi_v3_vector, compute_sugomi_band_w, render_sugomi_v3_cpu};
-use crate::sfx_v3_common::{RibbonStrip, normalize_glyph_winding_by_depth};
+use crate::sfx_v3_common::{EdgeKasureParams, RibbonStrip, apply_edge_kasure_breakup_doc, normalize_glyph_winding_by_depth};
 
 /// A closed ink polygon in document space.
 type InkPolygon = Vec<(f64, f64)>;
@@ -174,9 +172,8 @@ fn value_noise_2d(x: f32, y: f32, seed: u32) -> f32 {
     let fy = y - iy as f32;
     let ux = fx * fx * (3.0 - 2.0 * fx);
     let uy = fy * fy * (3.0 - 2.0 * fy);
-    let h = |px: i32, py: i32| -> f32 {
-        hash_u32((px as u32).wrapping_mul(374_761_393).wrapping_add((py as u32).wrapping_mul(668_265_263)).wrapping_add(seed))
-    };
+    let h =
+        |px: i32, py: i32| -> f32 { hash_u32((px as u32).wrapping_mul(374_761_393).wrapping_add((py as u32).wrapping_mul(668_265_263)).wrapping_add(seed)) };
     let a = h(ix, iy);
     let b = h(ix + 1, iy);
     let c = h(ix, iy + 1);
@@ -192,15 +189,10 @@ fn fbm_2d(x: f32, y: f32, seed: u32) -> f32 {
 /// Unlike a single smooth octave this has hard, pixel-scale intensity steps, so at high
 /// sharpness the dry-brush threshold punches clean holes instead of a soft gray haze.
 fn crisp_paper_grain(x: f32, y: f32, seed: u32) -> f32 {
-    let micro = value_noise_2d(x * 1.15, y * 1.15, seed);
+    let micro = value_noise_2d(x, y, seed);
     let ix = x.round() as i32;
     let iy = y.round() as i32;
-    let speckle = hash_u32(
-        (ix as u32)
-            .wrapping_mul(1_662_606_333)
-            .wrapping_add((iy as u32).wrapping_mul(84_348_833))
-            .wrapping_add(seed),
-    );
+    let speckle = hash_u32((ix as u32).wrapping_mul(1_662_606_333).wrapping_add((iy as u32).wrapping_mul(84_348_833)).wrapping_add(seed));
     let fiber = value_noise_2d(x * 0.45, y * 0.45, seed.wrapping_add(0x9E37));
     (micro * 0.55 + speckle * 0.25 + fiber * 0.20).clamp(0.0, 1.0)
 }
@@ -478,11 +470,7 @@ fn razor_bristle_poly(base: (f64, f64), dir: (f64, f64), length: f64, half_w: f6
     let nx = -dir.1;
     let ny = dir.0;
     let tip = (base.0 + dir.0 * length, base.1 + dir.1 * length);
-    vec![
-        (base.0 + nx * half_w, base.1 + ny * half_w),
-        tip,
-        (base.0 - nx * half_w, base.1 - ny * half_w),
-    ]
+    vec![(base.0 + nx * half_w, base.1 + ny * half_w), tip, (base.0 - nx * half_w, base.1 - ny * half_w)]
 }
 
 fn signed_area(pts: &[(f64, f64)]) -> f64 {
@@ -578,16 +566,9 @@ pub fn compute_render_bounds(data: &SfxData, geom: &PreparedSfx) -> Rect {
     let gh_box = (geom.warped_box[3] - geom.warped_box[1]).abs().max(24.0);
     let hatch_pad = |fill: &SfxFillSource| -> f64 {
         if let SfxFillSource::ShtackHatch { spec } = fill {
-            let max_len_scale = spec
-                .flow_overrides
-                .iter()
-                .filter(|ov| ov.enabled)
-                .map(|ov| f64::from(ov.length_scale.clamp(1.0, 3.0)))
-                .fold(1.0_f64, f64::max);
+            let max_len_scale = spec.flow_overrides.iter().filter(|ov| ov.enabled).map(|ov| f64::from(ov.length_scale.clamp(1.0, 3.0))).fold(1.0_f64, f64::max);
             let ov_pct = f64::from(spec.overshoot_pct).clamp(0.0, 45.0).max(if spec.flow_overrides.iter().any(|ov| ov.enabled) { 14.0 } else { 0.0 });
-            gh_box * (ov_pct / 100.0) * 1.55 * max_len_scale
-                + gh_box * (f64::from(spec.thickness_pct).clamp(0.4, 5.0) / 100.0)
-                + 6.0
+            gh_box * (ov_pct / 100.0) * 1.55 * max_len_scale + gh_box * (f64::from(spec.thickness_pct).clamp(0.4, 5.0) / 100.0) + 6.0
         } else {
             0.0
         }
@@ -1094,9 +1075,7 @@ fn scale_box(box4: [f64; 4], origin: [f64; 2], scale: f64) -> [f64; 4] {
 /// Geometry mapped into the proxy buffer around the target's origin. Pixel-sized effect widths
 /// are scaled separately in [`proxy_scaled_data`] so upsampled ink keeps its exact thickness.
 fn scaled_geometry(geom: &PreparedSfx, origin: [f64; 2], scale: f64) -> PreparedSfx {
-    let map_pt = |p: (f64, f64)| -> (f64, f64) {
-        (origin[0] + (p.0 - origin[0]) * scale, origin[1] + (p.1 - origin[1]) * scale)
-    };
+    let map_pt = |p: (f64, f64)| -> (f64, f64) { (origin[0] + (p.0 - origin[0]) * scale, origin[1] + (p.1 - origin[1]) * scale) };
     let map = |p: [f64; 2]| -> [f64; 2] {
         let q = map_pt((p[0], p[1]));
         [q.0, q.1]
@@ -1148,7 +1127,6 @@ fn proxy_scaled_data(data: &SfxData, scale: f64) -> SfxData {
         // `shtack_overshoot_px` and `shtack_thickness_px` are PERCENTAGES of the glyph height.
         // The proxy geometry already scales that height, so scaling either percentage here
         // would shrink the needles (and the stroke weight) a second time.
-
     }
     out.dry_brush.lic_length_px = px(out.dry_brush.lic_length_px);
     out.vector_shadow.distance_px = px(out.vector_shadow.distance_px);
@@ -1233,12 +1211,9 @@ fn upsample_rgba_to_surface(proxy: &[[f32; 4]], pw: usize, ph: usize, target: Re
     if sx0 > sx1 || sy0 > sy1 {
         return s;
     }
-    let first = |s: usize, sn: usize, tn: usize| -> usize {
-        (((s as f32 + 0.5) * tn as f32 / sn as f32 - 0.5).floor() as isize).clamp(0, tn as isize) as usize
-    };
-    let last = |s: usize, sn: usize, tn: usize| -> usize {
-        (((s as f32 + 0.5) * tn as f32 / sn as f32 + 0.5).ceil() as isize).clamp(0, tn as isize) as usize
-    };
+    let first =
+        |s: usize, sn: usize, tn: usize| -> usize { (((s as f32 + 0.5) * tn as f32 / sn as f32 - 0.5).floor() as isize).clamp(0, tn as isize) as usize };
+    let last = |s: usize, sn: usize, tn: usize| -> usize { (((s as f32 + 0.5) * tn as f32 / sn as f32 + 0.5).ceil() as isize).clamp(0, tn as isize) as usize };
     let x0 = first(sx0.saturating_sub(1), pw, tw);
     let x1 = last((sx1 + 1).min(pw - 1), pw, tw).max(x0 + 1).min(tw);
     let y0 = first(sy0.saturating_sub(1), ph, th);
@@ -1262,10 +1237,7 @@ fn upsample_rgba_to_surface(proxy: &[[f32; 4]], pw: usize, ph: usize, target: Re
             let base = (tx - x0) * ch;
             let mut px = [0.0_f32; 4];
             for c in 0..4 {
-                px[c] = p00[c] * (1.0 - wx) * (1.0 - wy)
-                    + p10[c] * wx * (1.0 - wy)
-                    + p01[c] * (1.0 - wx) * wy
-                    + p11[c] * wx * wy;
+                px[c] = p00[c] * (1.0 - wx) * (1.0 - wy) + p10[c] * wx * (1.0 - wy) + p01[c] * (1.0 - wx) * wy + p11[c] * wx * wy;
             }
             from_rgba_into(&format, px, &mut row_vals[base..base + ch]);
         }
@@ -1357,9 +1329,8 @@ fn build_spikes_polygons(geom: &PreparedSfx, le: &SfxLineEffect) -> Vec<Vec<(f64
                 let r1 = f64::from(hash_u32(c_seed.wrapping_add(19)));
                 let raw_center = ((c_i as f64 + 0.5 + (r0 - 0.5) * 0.55 * (0.35 + rand_amt)) * cluster_step).rem_euclid(total_len);
                 // Snap half the clusters toward nearby convex outer corners for authentic manga impact bursts.
-                let center_s = if let Some(&c_arc) = corner_arcs
-                    .iter()
-                    .find(|&&ca| (ca - raw_center).abs().min(total_len - (ca - raw_center).abs()) < cluster_step * 0.42)
+                let center_s = if let Some(&c_arc) =
+                    corner_arcs.iter().find(|&&ca| (ca - raw_center).abs().min(total_len - (ca - raw_center).abs()) < cluster_step * 0.42)
                 {
                     (c_arc + (r1 - 0.5) * base_size * 0.4).rem_euclid(total_len)
                 } else {
@@ -1374,18 +1345,8 @@ fn build_spikes_polygons(geom: &PreparedSfx, le: &SfxLineEffect) -> Vec<Vec<(f64
                     let rs1 = f64::from(hash_u32(s_seed.wrapping_add(37)));
                     let (arc_off, len_mult, wid_mult, tilt_rad) = match sub {
                         0 => (0.0, 1.05 + 0.42 * rs0 * rand_amt, 0.95 + 0.30 * rs1 * rand_amt, (rs0 - 0.5) * 0.14 * rand_amt),
-                        1 => (
-                            -base_size * (0.68 + 0.45 * rs0),
-                            0.46 + 0.34 * rs1,
-                            0.58 + 0.25 * rs0,
-                            -0.14 - 0.12 * rs1 * rand_amt,
-                        ),
-                        _ => (
-                            base_size * (0.68 + 0.45 * rs0),
-                            0.40 + 0.32 * rs1,
-                            0.52 + 0.24 * rs0,
-                            0.14 + 0.12 * rs1 * rand_amt,
-                        ),
+                        1 => (-base_size * (0.68 + 0.45 * rs0), 0.46 + 0.34 * rs1, 0.58 + 0.25 * rs0, -0.14 - 0.12 * rs1 * rand_amt),
+                        _ => (base_size * (0.68 + 0.45 * rs0), 0.40 + 0.32 * rs1, 0.52 + 0.24 * rs0, 0.14 + 0.12 * rs1 * rand_amt),
                     };
                     let target = (center_s + arc_off).rem_euclid(total_len);
                     let seg_idx = cum.partition_point(|&v| v <= target).saturating_sub(1).min(n - 1);
@@ -1424,11 +1385,7 @@ fn build_spikes_polygons(geom: &PreparedSfx, le: &SfxLineEffect) -> Vec<Vec<(f64
 
                     match le.spike_shape {
                         SfxSpikeShape::Triangle => {
-                            polys.push(vec![
-                                (base.0 + tx * hw, base.1 + ty * hw),
-                                tip,
-                                (base.0 - tx * hw, base.1 - ty * hw),
-                            ]);
+                            polys.push(vec![(base.0 + tx * hw, base.1 + ty * hw), tip, (base.0 - tx * hw, base.1 - ty * hw)]);
                         }
                         SfxSpikeShape::Square => {
                             let tip_w = hw * 0.68;
@@ -1749,9 +1706,7 @@ fn build_brush_stroke_polygons(geom: &PreparedSfx, le: &SfxLineEffect) -> Vec<Ve
                 continue;
             }
             let normal_sign = closed_ring_outward_sign(&pts, is_outer);
-            let c_seed = seed_base
-                .wrapping_add((g_i as u32).wrapping_mul(1103))
-                .wrapping_add((p_i as u32).wrapping_mul(211));
+            let c_seed = seed_base.wrapping_add((g_i as u32).wrapping_mul(1103)).wrapping_add((p_i as u32).wrapping_mul(211));
 
             // Integer harmonic counts so the closed loop has zero seam at s = 0 <-> total_len.
             let hand_cycles = (total_len / (gh * 0.45).max(32.0)).round().clamp(2.0, 8.0);
@@ -1771,9 +1726,17 @@ fn build_brush_stroke_polygons(geom: &PreparedSfx, le: &SfxLineEffect) -> Vec<Ve
                 let (bx, by, miter_out, miter_in) = clamped_closed_vertex_normal(&pts, i, normal_sign);
 
                 // 1. Low-frequency human hand wave (smooth 2-4 waves per stem, never a pixel saw).
-                let wave = (u * std::f64::consts::TAU * hand_cycles + phase_h).sin() * 0.65
-                    + (u * std::f64::consts::TAU * (hand_cycles * 2.0) - phase_p).cos() * 0.35;
-                let hand_off = wave * rough * base_w * 0.28;
+                let wave =
+                    (u * std::f64::consts::TAU * hand_cycles + phase_h).sin() * 0.65 + (u * std::f64::consts::TAU * (hand_cycles * 2.0) - phase_p).cos() * 0.35;
+                // Local straightness (chord/arc of the local neighbourhood): on straight walls the
+                // hand offset is damped so the two sides of a `!` stem stay parallel (no 250px
+                // cross-over "fangs").
+                let i_p = pts[(i + n - 1) % n];
+                let i_n = pts[(i + 1) % n];
+                let chord = (i_n.0 - i_p.0).hypot(i_n.1 - i_p.1);
+                let arc_l = (pts[i].0 - i_p.0).hypot(pts[i].1 - i_p.1) + (i_n.0 - pts[i].0).hypot(i_n.1 - pts[i].1);
+                let straight_i = (chord / (arc_l.max(1e-9))).clamp(0.0, 1.0);
+                let hand_off = wave * rough * base_w * 0.28 * (1.0 - 0.8 * straight_i);
 
                 // 2. Smooth calligraphic pressure breath + corner taper.
                 let press_wave = (u * std::f64::consts::TAU * press_cycles + phase_p).sin() * 0.6
@@ -1782,7 +1745,13 @@ fn build_brush_stroke_polygons(geom: &PreparedSfx, le: &SfxLineEffect) -> Vec<Ve
                 let p_mod = (1.0 + press_wave * 0.52 * press_var).clamp(0.38, 1.48) * c_taper;
 
                 // 3. Smooth dry-skip envelope (feathers down to a thin cone instead of chopping dashes).
-                let skip_raw = 0.5 + 0.5 * (u * std::f64::consts::TAU * skip_cycles + phase_d).sin() * 0.65
+                // 2D phase on the unit circle breaks left/right mirror symmetry on the vertical
+                // stroke of `!` so dry valleys never align across opposite walls.
+                let ang_c = u * std::f64::consts::TAU;
+                let skip_phase = f64::from(value_noise_2d((ang_c.cos() * 2.0 + 3.0) as f32, (ang_c.sin() * 2.0 + 7.0) as f32, c_seed.wrapping_add(7)));
+                let skip_raw = 0.5
+                    + 0.5 * (u * std::f64::consts::TAU * skip_cycles + phase_d).sin() * 0.65
+                    + (skip_phase - 0.5) * 0.9
                     + (f64::from(value_noise_1d((u * 14.0) as f32, c_seed.wrapping_add(7))) - 0.5) * 0.55;
                 let skip_thresh = dropout * 0.62;
                 let skip_taper = if dropout > 0.02 && skip_raw < skip_thresh {
@@ -1818,18 +1787,20 @@ fn build_brush_stroke_polygons(geom: &PreparedSfx, le: &SfxLineEffect) -> Vec<Ve
                         run_end += 1;
                     }
                     if run_end >= run_start + 2 {
-                        for side in [-1.0_f64, 1.0_f64] {
-                            let mut hair = Vec::with_capacity(run_end - run_start + 1);
-                            let span = (run_end - run_start) as f64;
-                            for (k, &(_, center, norm)) in dry_strands[run_start..=run_end].iter().enumerate() {
-                                let t = k as f64 / span;
-                                let taper = (PI * t).sin().max(0.15);
-                                let off = side * base_w * 0.32 * (0.7 + 0.3 * taper);
-                                hair.push((center.0 + norm.0 * off, center.1 + norm.1 * off, (base_w * 0.13 * taper).max(0.18)));
-                            }
-                            if let Some(poly) = ribbon_polygon_from_samples(&hair) {
-                                polys.push(poly);
-                            }
+                        // Pick ONE side per dry run (`rnd` from the run start) instead of bridging
+                        // BOTH walls: mirrored pairs on the `!` stem look like rail tracks.
+                        let rnd_side = f64::from(hash_u32(c_seed.wrapping_add(331).wrapping_add(run_start as u32)));
+                        let side = if rnd_side > 0.5 { 1.0 } else { -1.0 };
+                        let mut hair = Vec::with_capacity(run_end - run_start + 1);
+                        let span = (run_end - run_start) as f64;
+                        for (k, &(_, center, norm)) in dry_strands[run_start..=run_end].iter().enumerate() {
+                            let t = k as f64 / span;
+                            let taper = (PI * t).sin().max(0.15);
+                            let off = side * base_w * 0.32 * (0.7 + 0.3 * taper);
+                            hair.push((center.0 + norm.0 * off, center.1 + norm.1 * off, (base_w * 0.13 * taper).max(0.18)));
+                        }
+                        if let Some(poly) = ribbon_polygon_from_samples(&hair) {
+                            polys.push(poly);
                         }
                     }
                     run_start = run_end + 1;
@@ -1861,11 +1832,14 @@ fn build_brush_stroke_polygons(geom: &PreparedSfx, le: &SfxLineEffect) -> Vec<Ve
                     let jitter = 1.0 + (f64::from(hash_u32(e_seed.wrapping_add(19))) - 0.5) * 0.9 * ov_rand;
                     let tail_len = (overshoot * jitter).clamp(2.0, overshoot * 1.55);
                     let curve_dir = if hash_u32(e_seed.wrapping_add(37)) > 0.5 { 1.0 } else { -1.0 };
+                    // Keep the lateral bend proportional to the STROKE WIDTH (never `tail_len * 0.16`):
+                    // at 250px overshoots a wide curved "fang" would otherwise sweep across the stem.
+                    let bend_cap = (tail_len * 0.06).min(base_w * 1.4);
                     let mut flick = Vec::with_capacity(6);
                     for k in 0..6 {
                         let t = f64::from(k) / 5.0;
                         let s = tail_len * t;
-                        let bend = curve_dir * tail_len * 0.16 * t * t;
+                        let bend = curve_dir * bend_cap * t * t;
                         let hw = (base_w * 0.36 * (1.0 - t).powf(1.35)).max(0.15);
                         flick.push((p1.0 + tx * s + nx * bend, p1.1 + ty * s + ny * bend, hw));
                     }
@@ -2002,14 +1976,7 @@ fn needle_protrudes_outside(end_pt: (f64, f64), dir: (f64, f64), polylines: &[Po
 /// Extends a stroke past enabled ends along its end tangents (razor needles). Ends disabled by
 /// `OuterOnly` get only a tiny `seal_px` closure (~half stroke width) so corners meet cleanly
 /// with zero gap and zero interior overshoot.
-fn extend_stroke_ends_masked(
-    pts: &mut Vec<(f64, f64)>,
-    max_needle: f64,
-    seal_px: f64,
-    seed: u32,
-    ext_start: bool,
-    ext_end: bool,
-) {
+fn extend_stroke_ends_masked(pts: &mut Vec<(f64, f64)>, max_needle: f64, seal_px: f64, seed: u32, ext_start: bool, ext_end: bool) {
     if pts.len() < 2 {
         return;
     }
@@ -2044,13 +2011,7 @@ fn extend_stroke_ends_masked(
 /// - `FreeEnds` (`Края`): only acute outer silhouette tips shoot needles;
 /// - `OuterOnly` (`Стыки`): all convex outer-silhouette corners whose tangent exits into empty space shoot needles;
 /// - `All` (`Все`): every corner shoots needles.
-fn split_contour_at_corners(
-    simp: &[(f64, f64)],
-    is_outer: bool,
-    polylines: &[Polyline],
-    gh: f64,
-    mode: SfxShtackOvershootMode,
-) -> Vec<ShtackStroke> {
+fn split_contour_at_corners(simp: &[(f64, f64)], is_outer: bool, polylines: &[Polyline], gh: f64, mode: SfxShtackOvershootMode) -> Vec<ShtackStroke> {
     const COS_CORNER: f64 = 0.809;
     const COS_ACUTE_TIP: f64 = 0.18;
     let n = simp.len();
@@ -2312,7 +2273,16 @@ fn build_shtack_stroke_polygons(strokes: &[ShtackStroke], le: &SfxLineEffect, gh
         let max_samples = if gh < 130.0 { 18.0 } else { 36.0 };
         let min_samples = if gh < 130.0 { 6.0 } else { 10.0 };
         let samples_n = (seg_len / sample_step).round().clamp(min_samples, max_samples) as usize;
-        let max_needle = needle_px.min(seg_len * 0.95 + gh * 0.12);
+        // Short-segment damping: strokes much shorter than the glyph height lose their needle,
+        // splay and bow so compact tops/bottoms stay clean instead of exploding into brushes.
+        let dpi_scale = (gh / 120.0).clamp(1.0, 6.0);
+        let sd = ((seg_len - gh * 0.06) / (gh * 0.22)).clamp(0.0, 1.0);
+        let short_damp = sd * sd * (3.0 - 2.0 * sd);
+        let max_needle = (needle_px.min(seg_len * 0.95 + gh * 0.12)) * short_damp;
+        // Fractalized noise runs on the ARC length, not on a per-sample index, so passes on very
+        // short strokes keep the same texture scale as long walls (`cell_px` grows with step).
+        let cell_px = (sample_step * 3.0).max(gh * 0.045);
+        let cells = (seg_len / cell_px).max(2.0);
 
         for k in 0..bristles {
             let p_seed = s_seed.wrapping_add((k as u32).wrapping_mul(1_073));
@@ -2346,10 +2316,10 @@ fn build_shtack_stroke_polygons(strokes: &[ShtackStroke], le: &SfxLineEffect, gh
             };
             let side = if k >= 2 && (k - 2) % 2 == 0 { 1.0 } else { -1.0 };
             let rank = (k.saturating_sub(2) / 2) as f64;
-            let max_splay = half_w * (1.15 + 0.65 * rank) * (0.35 + 0.85 * split) * (0.85 + 0.3 * r1);
+            let max_splay = half_w * (1.15 + 0.65 * rank) * (0.35 + 0.85 * split) * (0.85 + 0.3 * r1) * short_damp;
             let tilt = (r2 - 0.5) * half_w * if core { 0.32 } else { 0.75 };
-            let bow_amp = (r3 - 0.5) * half_w * if core { 0.22 } else { 0.65 };
-            let jitter_amp = (if is_dry { dry * 1.8 } else { 0.28 }) * (gh / 120.0).clamp(1.0, 28.0);
+            let bow_amp = (r3 - 0.5) * half_w * if core { 0.22 } else { 0.65 } * short_damp;
+            let jitter_amp = (if is_dry { dry * 1.8 } else { 0.28 }) * dpi_scale;
 
             let mut samples = Vec::with_capacity(base.len());
             for (i, &p) in base.iter().enumerate() {
@@ -2363,17 +2333,10 @@ fn build_shtack_stroke_polygons(strokes: &[ShtackStroke], le: &SfxLineEffect, gh
                 let ny = tx / tl;
 
                 let tip_taper = (PI * t).sin().max(0.0).powf(0.55);
-                let taper = if core {
-                    tip_taper.max((t / 0.15).min((1.0 - t) / 0.15).clamp(0.0, 1.0))
-                } else {
-                    tip_taper
-                };
+                let taper = if core { tip_taper.max((t / 0.15).min((1.0 - t) / 0.15).clamp(0.0, 1.0)) } else { tip_taper };
                 let hw = (taper * width).max(0.14);
-                let jitter = if jitter_amp > 0.01 {
-                    (f64::from(value_noise_1d(t as f32 * 28.0 + (k as f32) * 3.7, p_seed)) - 0.5) * 2.0 * jitter_amp
-                } else {
-                    0.0
-                };
+                let jitter =
+                    if jitter_amp > 0.01 { (f64::from(value_noise_1d((t * cells) as f32 + (k as f32) * 3.7, p_seed)) - 0.5) * 2.0 * jitter_amp } else { 0.0 };
                 // Core passes weave tightly across the centerline; whiskers start near the core
                 // and peel outward nonlinearly toward one end so they never look like train tracks.
                 let lat_off = if core {
@@ -2396,7 +2359,7 @@ fn build_shtack_stroke_polygons(strokes: &[ShtackStroke], le: &SfxLineEffect, gh
 
 /// Deterministic crisp paper-grain + directional dry-streak breakup shared by Dry Pencil Shtack
 /// outlines and `Shtack Fill` interior hatching.
-fn apply_dry_grain_breakup(cov: &mut [f32], w: usize, h: usize, dryness_pct: f32, sharpness_pct: f32, seed_in: u32) {
+fn apply_dry_grain_breakup(cov: &mut [f32], w: usize, h: usize, bounds: Rect, dryness_pct: f32, sharpness_pct: f32, seed_in: u32) {
     let dryness = (f64::from(dryness_pct) / 100.0).clamp(0.0, 1.0);
     if dryness <= 0.001 || w == 0 || h == 0 {
         return;
@@ -2417,8 +2380,10 @@ fn apply_dry_grain_breakup(cov: &mut [f32], w: usize, h: usize, dryness_pct: f32
         let right = if px + 1 < w { src[i + 1] } else { cv };
         let min_nb = up.min(down).min(left).min(right);
         let edge = f64::from((cv * min_nb).clamp(0.0, 1.0));
-        let x = px as f32;
-        let y = py as f32;
+        // Grain is evaluated in DOCUMENT coordinates (matching `sfx.wgsl:fs_dry_grain_breakup`,
+        // which uses `pixel_doc_pos`), so CPU preview stays glued to GPU rendering under pan/zoom.
+        let x = (bounds.x0 as f32) + (px as f32) + 0.5;
+        let y = (bounds.y0 as f32) + (py as f32) + 0.5;
         let grain = f64::from(crisp_paper_grain(x, y, seed));
         let streak = f64::from(value_noise_2d(x * 0.12, y * 0.85, seed.wrapping_add(31)));
         let noise = (grain * 0.72 + streak * 0.28).clamp(0.0, 1.0);
@@ -2583,10 +2548,7 @@ impl FlowGlyphCtx<'_> {
     fn normalized_uv(&self, pt: (f64, f64)) -> [f32; 2] {
         let gw = (self.warped_bounds[2] - self.warped_bounds[0]).abs().max(1.0);
         let gh = (self.warped_bounds[3] - self.warped_bounds[1]).abs().max(1.0);
-        [
-            ((pt.0 - self.warped_bounds[0]) / gw) as f32,
-            ((pt.1 - self.warped_bounds[1]) / gh) as f32,
-        ]
+        [((pt.0 - self.warped_bounds[0]) / gw) as f32, ((pt.1 - self.warped_bounds[1]) / gh) as f32]
     }
 }
 
@@ -2615,14 +2577,7 @@ fn flow_end_enters_counter(end_pt: (f64, f64), dir: (f64, f64), r_end: f64, gctx
 }
 
 /// Automatic needle state before per-endpoint gizmo overrides.
-fn flow_end_default_enabled(
-    kind: FlowEndKind,
-    mode: SfxShtackFlowOvershoot,
-    end_pt: (f64, f64),
-    dir: (f64, f64),
-    r_end: f64,
-    gctx: &FlowGlyphCtx<'_>,
-) -> bool {
+fn flow_end_default_enabled(kind: FlowEndKind, mode: SfxShtackFlowOvershoot, end_pt: (f64, f64), dir: (f64, f64), r_end: f64, gctx: &FlowGlyphCtx<'_>) -> bool {
     match kind {
         FlowEndKind::ShortBridge => false,
         FlowEndKind::FreeTip => true,
@@ -2654,14 +2609,7 @@ fn rotate_unit_dir(dir: (f64, f64), angle_deg: f32) -> (f64, f64) {
 }
 
 /// Resolves effective state + angle/length overrides for one open stroke endpoint.
-fn resolve_flow_end(
-    kind: FlowEndKind,
-    spec: &SfxShtackFillSpec,
-    end_pt: (f64, f64),
-    dir: (f64, f64),
-    r_end: f64,
-    gctx: &FlowGlyphCtx<'_>,
-) -> ResolvedFlowEnd {
+fn resolve_flow_end(kind: FlowEndKind, spec: &SfxShtackFillSpec, end_pt: (f64, f64), dir: (f64, f64), r_end: f64, gctx: &FlowGlyphCtx<'_>) -> ResolvedFlowEnd {
     let uv = gctx.normalized_uv(end_pt);
     let default_enabled = flow_end_default_enabled(kind, spec.flow_overshoot, end_pt, dir, r_end, gctx);
     let dir_f = [dir.0 as f32, dir.1 as f32];
@@ -2676,14 +2624,7 @@ fn resolve_flow_end(
             length_scale: ov.length_scale.clamp(0.15, 3.0),
         }
     } else {
-        ResolvedFlowEnd {
-            enabled: default_enabled,
-            default_enabled,
-            overridden: false,
-            uv,
-            angle_offset_deg: 0.0,
-            length_scale: 1.0,
-        }
+        ResolvedFlowEnd { enabled: default_enabled, default_enabled, overridden: false, uv, angle_offset_deg: 0.0, length_scale: 1.0 }
     }
 }
 
@@ -2692,13 +2633,8 @@ pub fn extract_sfx_flow_handles(geom: &PreparedSfx, spec: &SfxShtackFillSpec) ->
     let mut handles = Vec::new();
     for glyph in &geom.glyphs {
         let gh = (glyph.warped_bounds[3] - glyph.warped_bounds[1]).abs().max(24.0);
-        let outer_rings: Vec<&[(f64, f64)]> = glyph
-            .polylines
-            .iter()
-            .enumerate()
-            .filter(|&(pi, _)| contour_is_outer(pi, &glyph.polylines))
-            .map(|(_, pl)| pl.pts.as_slice())
-            .collect();
+        let outer_rings: Vec<&[(f64, f64)]> =
+            glyph.polylines.iter().enumerate().filter(|&(pi, _)| contour_is_outer(pi, &glyph.polylines)).map(|(_, pl)| pl.pts.as_slice()).collect();
         let gctx = FlowGlyphCtx {
             glyph_index: glyph.glyph_index.min(usize::from(u16::MAX)) as u16,
             warped_bounds: glyph.warped_bounds,
@@ -2769,12 +2705,7 @@ pub fn extract_sfx_flow_handles(geom: &PreparedSfx, spec: &SfxShtackFillSpec) ->
 /// Synthesizes PaintTool SAI-style tapered pen strokes along one smooth open centerline:
 /// 4..=8 varied passes (rich overlapping black core + 1..3 thinner outer whiskers, no zebra),
 /// with only 2..3 sharp razor needles shooting past enabled ends (no broomstick).
-fn build_flow_open_stroke_polys(
-    stroke: &FlowStroke,
-    spec: &SfxShtackFillSpec,
-    gctx: &FlowGlyphCtx<'_>,
-    stroke_seed: u32,
-) -> Vec<InkPolygon> {
+fn build_flow_open_stroke_polys(stroke: &FlowStroke, spec: &SfxShtackFillSpec, gctx: &FlowGlyphCtx<'_>, stroke_seed: u32) -> Vec<InkPolygon> {
     let pts = &stroke.pts;
     if pts.len() < 2 {
         return Vec::new();
@@ -2852,16 +2783,8 @@ fn build_flow_open_stroke_polys(
                 0.0
             }
         };
-        let o0 = if res0.enabled && eff_needle0 > 0.1 {
-            eff_needle0 * f64::from(res0.length_scale) * needle_mult(r2)
-        } else {
-            0.0
-        };
-        let o1 = if res1.enabled && eff_needle1 > 0.1 {
-            eff_needle1 * f64::from(res1.length_scale) * needle_mult(r3)
-        } else {
-            0.0
-        };
+        let o0 = if res0.enabled && eff_needle0 > 0.1 { eff_needle0 * f64::from(res0.length_scale) * needle_mult(r2) } else { 0.0 };
+        let o1 = if res1.enabled && eff_needle1 > 0.1 { eff_needle1 * f64::from(res1.length_scale) * needle_mult(r3) } else { 0.0 };
 
         let mut ext = pts.clone();
         if o0 > 0.1 {
@@ -2933,11 +2856,7 @@ fn build_flow_open_stroke_polys(
                 (body_taper * body_hw).max(0.14)
             };
 
-            let tip_gather = if in_start_needle || in_end_needle {
-                0.55 + 0.45 * (PI * t).sin().max(0.0)
-            } else {
-                1.0
-            };
+            let tip_gather = if in_start_needle || in_end_needle { 0.55 + 0.45 * (PI * t).sin().max(0.0) } else { 1.0 };
             let noise = (f64::from(value_noise_1d(t as f32 * 16.0 + (k as f32) * 5.3, p_seed)) - 0.5) * 2.0 * wobble_scale;
             let off = (u_k * tip_gather + tilt * (t - 0.5) + bow * (PI * t).sin()) * local_r + noise;
             samples.push((p.0 + nx * off, p.1 + ny * off, hw));
@@ -3061,20 +2980,12 @@ fn build_flow_dot_polys(stroke: &FlowStroke, spec: &SfxShtackFillSpec, gh: f64, 
         let r1 = f64::from(hash_u32(p_seed.wrapping_add(19)));
         let r2 = f64::from(hash_u32(p_seed.wrapping_add(53)));
         let is_cross = k >= stroke_count - 2;
-        let ang = if is_cross {
-            base_ang + 1.15 + (r1 - 0.5) * 0.35
-        } else {
-            base_ang + (r1 - 0.5) * 0.32
-        };
+        let ang = if is_cross { base_ang + 1.15 + (r1 - 0.5) * 0.35 } else { base_ang + (r1 - 0.5) * 0.32 };
         let (sa, ca) = ang.sin_cos();
         let nx = -sa;
         let ny = ca;
         let main_n = (stroke_count - 2).max(1) as f64;
-        let u = if is_cross {
-            (r0 - 0.5) * 0.72
-        } else {
-            -0.68 + 1.36 * ((k as f64 + 0.5 + (r0 - 0.5) * 0.35) / main_n)
-        };
+        let u = if is_cross { (r0 - 0.5) * 0.72 } else { -0.68 + 1.36 * ((k as f64 + 0.5 + (r0 - 0.5) * 0.35) / main_n) };
         let chord = (1.0 - (u * 0.85).powi(2)).max(0.32).sqrt();
         let needle_boost = if k == 0 || k == stroke_count - 1 { overshoot_ratio * 0.65 } else { 0.08 };
         let ext = rad * (chord * 1.02 + needle_boost * (0.6 + 0.6 * r2));
@@ -3128,13 +3039,8 @@ fn build_shtack_flow_polygons(geom: &PreparedSfx, spec: &SfxShtackFillSpec) -> V
     let mut polys = Vec::new();
     for (gi, glyph) in geom.glyphs.iter().enumerate() {
         let gh = (glyph.warped_bounds[3] - glyph.warped_bounds[1]).abs().max(24.0);
-        let outer_rings: Vec<&[(f64, f64)]> = glyph
-            .polylines
-            .iter()
-            .enumerate()
-            .filter(|&(pi, _)| contour_is_outer(pi, &glyph.polylines))
-            .map(|(_, pl)| pl.pts.as_slice())
-            .collect();
+        let outer_rings: Vec<&[(f64, f64)]> =
+            glyph.polylines.iter().enumerate().filter(|&(pi, _)| contour_is_outer(pi, &glyph.polylines)).map(|(_, pl)| pl.pts.as_slice()).collect();
         let gctx = FlowGlyphCtx {
             glyph_index: glyph.glyph_index.min(usize::from(u16::MAX)) as u16,
             warped_bounds: glyph.warped_bounds,
@@ -3536,7 +3442,7 @@ fn render_shtack_fill_coverage(geom: &PreparedSfx, raw_base_cov: &[f32], bounds:
         let eff_dry = spec.dryness_pct.max(18.0);
         apply_ukiyo_kasure_breakup(&mut cov, w, h, eff_dry, spec.grain_sharpness_pct, spec.seed);
     } else if spec.dryness_pct > 0.5 {
-        apply_dry_grain_breakup(&mut cov, w, h, spec.dryness_pct, spec.grain_sharpness_pct, spec.seed);
+        apply_dry_grain_breakup(&mut cov, w, h, bounds, spec.dryness_pct, spec.grain_sharpness_pct, spec.seed);
     }
     cov
 }
@@ -3572,15 +3478,7 @@ fn apply_dry_brush_mask(base_cov: &mut [f32], geom: &PreparedSfx, bounds: Rect, 
     }
 }
 
-fn apply_dry_brush_sdf_physics(
-    base_cov: &mut [f32],
-    bounds: Rect,
-    w: usize,
-    h: usize,
-    db: &SfxDryBrushSpec,
-    is_binary: bool,
-    bristle_scale: f32,
-) {
+fn apply_dry_brush_sdf_physics(base_cov: &mut [f32], bounds: Rect, w: usize, h: usize, db: &SfxDryBrushSpec, is_binary: bool, bristle_scale: f32) {
     let sdf = compute_mask_sdf(base_cov, w, h);
     let inv_bs = 1.0 / bristle_scale.max(0.1);
     let ang = db.angle_deg.to_radians();
@@ -3772,10 +3670,7 @@ fn build_seg_contours(geom: &PreparedSfx) -> Vec<SegContour> {
                     let cx = (x0 + x1) * 0.5;
                     let cy = (y0 + y1) * 0.5;
                     let half = (c_span * 0.55).max(1.0);
-                    let chord = [
-                        (cx - dom_dir.0 * half, cy - dom_dir.1 * half),
-                        (cx + dom_dir.0 * half, cy + dom_dir.1 * half),
-                    ];
+                    let chord = [(cx - dom_dir.0 * half, cy - dom_dir.1 * half), (cx + dom_dir.0 * half, cy + dom_dir.1 * half)];
                     if let Some(sc) = make_seg_contour(&chord, false, (phase_idx as f64) * 37.0) {
                         phase_idx += 1;
                         contours.push(sc);
@@ -3908,15 +3803,7 @@ fn closest_curvilinear_sd(contours: &[SegContour], px: f64, py: f64, hint: &mut 
     (s_proj, v_proj, best_d2)
 }
 
-fn apply_dry_brush_seg(
-    base_cov: &mut [f32],
-    geom: &PreparedSfx,
-    bounds: Rect,
-    w: usize,
-    h: usize,
-    db: &SfxDryBrushSpec,
-    is_binary: bool,
-) {
+fn apply_dry_brush_seg(base_cov: &mut [f32], geom: &PreparedSfx, bounds: Rect, w: usize, h: usize, db: &SfxDryBrushSpec, is_binary: bool) {
     let bristle_scale = dry_bristle_scale(geom, db);
     let contours = build_seg_contours(geom);
     if contours.is_empty() {
@@ -3944,11 +3831,8 @@ fn apply_dry_brush_seg(
             }
             let px = (bounds.x0 + x as i32) as f64;
             let (s_doc, v_doc, best_d2) = closest_curvilinear_sd(&contours, px, py, &mut hint);
-            let (s_coord, v_dist) = if best_d2.is_finite() {
-                ((s_doc * inv_bs64) as f32, (v_doc * inv_bs64) as f32)
-            } else {
-                (((px + py) * inv_bs64) as f32, sdf[idx] * inv_bs)
-            };
+            let (s_coord, v_dist) =
+                if best_d2.is_finite() { ((s_doc * inv_bs64) as f32, (v_doc * inv_bs64) as f32) } else { (((px + py) * inv_bs64) as f32, sdf[idx] * inv_bs) };
             let w_off = (fbm_2d(s_coord * 0.035, v_dist * 0.035, seed.wrapping_add(17)) - 0.5) * warp;
             let bristle = value_noise_2d(s_coord * 0.024, (v_dist + w_off) * freq, seed);
             let paper = crisp_paper_grain((px as f32) * inv_bs, (py as f32) * inv_bs, seed.wrapping_add(113));
@@ -3966,15 +3850,7 @@ fn apply_dry_brush_seg(
     }
 }
 
-fn apply_dry_brush_etf_lic(
-    base_cov: &mut [f32],
-    bounds: Rect,
-    w: usize,
-    h: usize,
-    db: &SfxDryBrushSpec,
-    is_binary: bool,
-    bristle_scale: f32,
-) {
+fn apply_dry_brush_etf_lic(base_cov: &mut [f32], bounds: Rect, w: usize, h: usize, db: &SfxDryBrushSpec, is_binary: bool, bristle_scale: f32) {
     let n = w * h;
     let inv_bs = 1.0 / bristle_scale.max(0.1);
     let sdf = compute_mask_sdf(base_cov, w, h);
@@ -4123,8 +3999,7 @@ fn build_dry_brush_vector_cut_polys(geom: &PreparedSfx, db: &SfxDryBrushSpec) ->
             let mid_x = cx + px * off + ca * along_shift;
             let mid_y = cy + py * off + sa * along_shift;
             let user_size = f64::from((db.bristle_size_pct / 100.0).clamp(0.1, 5.0));
-            let half_w = (diag / count as f64 * 0.28 * dryness * user_size * (0.55 + 0.85 * r3))
-                .clamp(0.35 * bs, (4.8 * bs).max(diag * 0.11));
+            let half_w = (diag / count as f64 * 0.28 * dryness * user_size * (0.55 + 0.85 * r3)).clamp(0.35 * bs, (4.8 * bs).max(diag * 0.11));
             let bow = (r0 - 0.5) * half_w * 1.35;
 
             let mut streak = Vec::with_capacity(7);
@@ -4150,12 +4025,7 @@ fn build_dry_brush_vector_cut_polys(geom: &PreparedSfx, db: &SfxDryBrushSpec) ->
                 let gx = cx + f64::from(box_muller_gaussian(d_seed, d_seed.wrapping_add(7))) * gw * 0.28;
                 let gy = cy + f64::from(box_muller_gaussian(d_seed.wrapping_add(19), d_seed.wrapping_add(31))) * gh * 0.28;
                 let rad = ((0.75 + f64::from(hash_u32(d_seed.wrapping_add(53))) * 1.8 * dryness) * bs).clamp(0.6 * bs, 3.2 * bs);
-                cut_polys.push(vec![
-                    (gx - rad, gy),
-                    (gx, gy - rad),
-                    (gx + rad, gy),
-                    (gx, gy + rad),
-                ]);
+                cut_polys.push(vec![(gx - rad, gy), (gx, gy - rad), (gx + rad, gy), (gx, gy + rad)]);
             }
         }
     }
@@ -4209,8 +4079,7 @@ fn render_vector_shadow_pass(data: &SfxData, geom: &PreparedSfx, bounds: Rect, u
         let mut ex_ras = Rasterizer::new(false);
         for st in 1..=steps {
             let d = f64::from(sh.extrude_depth_px) * (st as f64 / steps as f64);
-            let polys: Vec<Vec<(f64, f64)>> =
-                geom.polylines.iter().map(|pl| pl.pts.iter().map(|&(x, y)| (x + cos_a * d, y + sin_a * d)).collect()).collect();
+            let polys: Vec<Vec<(f64, f64)>> = geom.polylines.iter().map(|pl| pl.pts.iter().map(|&(x, y)| (x + cos_a * d, y + sin_a * d)).collect()).collect();
             ex_ras.add_component(&polys, PathOp::Combine, FillRule::NonZero);
         }
         let ecov = ex_ras.render(bounds);
@@ -4288,11 +4157,7 @@ fn render_inner_glow_passes(data: &SfxData, base_cov: &[f32], w: usize, h: usize
 fn prepare_proxy_setup(orig_data: &SfxData, full_geom: &PreparedSfx, full_bounds: Rect, preview: bool) -> (Rect, PreparedSfx, f64, Option<SfxData>) {
     // Interactive slider / gizmo drags use a small proxy ceiling for a fast preview; the
     // committed render uses the full-resolution bounds (proxying only above 16 MP / 4096 px).
-    let (pw, ph, proxy_scale) = if preview {
-        proxy_target_with(full_bounds, PREVIEW_MAX_SIDE, PREVIEW_MAX_PIXELS)
-    } else {
-        proxy_target(full_bounds)
-    };
+    let (pw, ph, proxy_scale) = if preview { proxy_target_with(full_bounds, PREVIEW_MAX_SIDE, PREVIEW_MAX_PIXELS) } else { proxy_target(full_bounds) };
     if proxy_scale >= 1.0 {
         return (full_bounds, full_geom.clone(), 1.0, None);
     }
@@ -4497,6 +4362,8 @@ fn sfx_stage_key(data: &SfxData, dpi: f32, preview: bool) -> Vec<u8> {
     k.push("kakeami_stroke_width_pct", &le.kakeami_stroke_width_pct.to_bits());
     k.push("kakeami_wobble_pct", &le.kakeami_wobble_pct.to_bits());
     k.push("kakeami_edge_balance_pct", &le.kakeami_edge_balance_pct.to_bits());
+    k.push("v3_kasure_zone", &format!("{:?}", le.v3_kasure_zone));
+    k.push("v3_kasure_on_fill", &le.v3_kasure_on_fill);
     k.finish()
 }
 
@@ -4640,7 +4507,7 @@ fn rasterize_uncached_stages(geom: &PreparedSfx, le: &SfxLineEffect, cache_bound
                 } else {
                     100.0
                 };
-                apply_dry_grain_breakup(&mut shtack_cov, cw, ch, eff_dry, sharp, le.shtack_seed);
+                apply_dry_grain_breakup(&mut shtack_cov, cw, ch, cache_bounds, eff_dry, sharp, le.shtack_seed);
                 dry_ms += t.elapsed().as_secs_f64() * 1000.0;
             }
             line = Some(shtack_cov);
@@ -4667,15 +4534,12 @@ fn rasterize_uncached_stages(geom: &PreparedSfx, le: &SfxLineEffect, cache_bound
             dry_ms += t.elapsed().as_secs_f64() * 1000.0;
         }
     }
-    if !matches!(
-        le.style,
-        SfxLineStyle::Shtack | SfxLineStyle::ShibufudeV3 | SfxLineStyle::SugomiV3 | SfxLineStyle::HeavyStackV3 | SfxLineStyle::KakeamiV4
-    )
+    if !matches!(le.style, SfxLineStyle::Shtack | SfxLineStyle::ShibufudeV3 | SfxLineStyle::SugomiV3 | SfxLineStyle::HeavyStackV3 | SfxLineStyle::KakeamiV4)
         && le.line_grain_pct > 0.5
         && let Some(lcov) = line.as_mut()
     {
         let t = Instant::now();
-        apply_dry_grain_breakup(lcov, cw, ch, le.line_grain_pct, 100.0, le.shtack_seed);
+        apply_dry_grain_breakup(lcov, cw, ch, cache_bounds, le.line_grain_pct, 100.0, le.shtack_seed);
         if le.style == SfxLineStyle::OneBit {
             for c in lcov.iter_mut() {
                 *c = if *c >= 0.5 { 1.0 } else { 0.0 };
@@ -4687,13 +4551,7 @@ fn rasterize_uncached_stages(geom: &PreparedSfx, le: &SfxLineEffect, cache_bound
 }
 
 /// Evaluates Stage 1 (Halo dilation behind all letters) into `under_rgba` and returns elapsed ms.
-fn render_halo_pass(
-    data: &SfxData,
-    face_cov: Option<&[f32]>,
-    line_cov: Option<&[f32]>,
-    bounds: Rect,
-    under_rgba: &mut [[f32; 4]],
-) -> f64 {
+fn render_halo_pass(data: &SfxData, face_cov: Option<&[f32]>, line_cov: Option<&[f32]>, bounds: Rect, under_rgba: &mut [[f32; 4]]) -> f64 {
     let le = &data.line_effect;
     if le.halo_width_px <= 0.05 || data.blending.halo_opacity <= 1e-4 {
         return 0.0;
@@ -4717,13 +4575,7 @@ fn render_halo_pass(
             *c = if *c + j >= 0.48 { 1.0 } else { 0.0 };
         }
     }
-    composite_solid_blend(
-        under_rgba,
-        &halo_cov,
-        color_rgba(le.halo_color),
-        data.blending.halo_opacity,
-        data.blending.halo_blend,
-    );
+    composite_solid_blend(under_rgba, &halo_cov, color_rgba(le.halo_color), data.blending.halo_opacity, data.blending.halo_blend);
     halo_start.elapsed().as_secs_f64() * 1000.0
 }
 
@@ -4732,6 +4584,51 @@ struct FillPassCtx<'a> {
     base_cov: &'a [f32],
     bounds: Rect,
     is_binary: bool,
+    /// Apply the SFX v3 kasure breakup to the FILL coverage as an independent pass
+    /// (`SfxLineEffect::v3_kasure_on_fill`), never mixing with the Line pass.
+    kasure_fill: bool,
+    kasure_params: EdgeKasureParams,
+}
+
+/// Builds the v3 kasure parameters for a FILL-channel pass from the line effect's configured
+/// zone / half-width (`whole` = WholeStroke when `v3_kasure_zone` is unset for non-v3 styles).
+fn default_kasure_params(le: &SfxLineEffect) -> EdgeKasureParams {
+    let half_width = match le.style {
+        SfxLineStyle::ShibufudeV3 => effective_shibufude_line_w(le) * 0.5,
+        SfxLineStyle::SugomiV3 => {
+            let em = 120.0f64;
+            compute_sugomi_band_w(14.0, em, f64::from(le.sugomi_band_scale_pct)) as f32 * 0.5
+        }
+        SfxLineStyle::HeavyStackV3 => le.line_width_px.max(14.0) * 0.5,
+        SfxLineStyle::KakeamiV4 => le.line_width_px.max(2.0) * 0.5,
+        _ => le.line_width_px.max(2.0) * 0.5,
+    };
+    let zone = match le.style {
+        SfxLineStyle::ShibufudeV3 | SfxLineStyle::SugomiV3 | SfxLineStyle::HeavyStackV3 | SfxLineStyle::KakeamiV4 => le.v3_kasure_zone,
+        _ => SfxKasureZone::WholeStroke,
+    };
+    let core_frac = match le.style {
+        SfxLineStyle::ShibufudeV3 => le.shibufude_core_protect_pct.clamp(0.0, 200.0) / 100.0,
+        SfxLineStyle::SugomiV3 => 2.0 / half_width.max(1.0),
+        SfxLineStyle::HeavyStackV3 => 2.0 / half_width.max(1.0),
+        SfxLineStyle::KakeamiV4 => 0.9 / half_width.max(1.0),
+        _ => 1.0,
+    };
+    EdgeKasureParams {
+        dryness_pct: le.line_grain_pct.max(
+            if matches!(le.style, SfxLineStyle::ShibufudeV3 | SfxLineStyle::SugomiV3 | SfxLineStyle::HeavyStackV3 | SfxLineStyle::KakeamiV4) {
+                28.0
+            } else {
+                0.0
+            },
+        ),
+        sharpness_pct: 100.0,
+        seed: le.shibufude_seed.min(le.sugomi_seed).min(le.heavy_stack_seed).min(le.kakeami_seed).max(1),
+        zone,
+        half_width_px: half_width,
+        core_protect_frac: core_frac,
+        one_bit: true,
+    }
 }
 
 /// Evaluates one fill channel (`Primary` or `Secondary` blended fill) into `dst`.
@@ -4774,6 +4671,12 @@ fn render_fill_channel(
                 apply_dry_brush_mask(&mut cov, ctx.geom, ctx.bounds, w, h, db, ctx.is_binary);
                 dry_ms = t.elapsed().as_secs_f64() * 1000.0;
             }
+            if ctx.kasure_fill {
+                let t = Instant::now();
+                let p = ctx.kasure_params;
+                apply_edge_kasure_breakup_doc(&mut cov, ctx.bounds, p);
+                dry_ms += t.elapsed().as_secs_f64() * 1000.0;
+            }
             let paint = eval_fill_rgba(fill, ctx.bounds);
             composite_rgba_blend(dst, &cov, &paint, opacity, blend);
             dry_ms
@@ -4797,13 +4700,7 @@ fn shift_coverage(cov: &[f32], w: usize, h: usize, dx: f32, dy: f32) -> Vec<f32>
             let sx = x as f32 - dx;
             let x0 = sx.floor() as isize;
             let fx = sx - x0 as f32;
-            let sample = |ix: isize, iy: isize| -> f32 {
-                if ix >= 0 && iy >= 0 && ix < wi && iy < hi {
-                    cov[iy as usize * w + ix as usize]
-                } else {
-                    0.0
-                }
-            };
+            let sample = |ix: isize, iy: isize| -> f32 { if ix >= 0 && iy >= 0 && ix < wi && iy < hi { cov[iy as usize * w + ix as usize] } else { 0.0 } };
             let v00 = sample(x0, y0);
             let v10 = sample(x0 + 1, y0);
             let v01 = sample(x0, y0 + 1);
@@ -4826,13 +4723,7 @@ fn union_silhouette_cov(face_cov: Option<&[f32]>, line_cov: Option<&[f32]>, n: u
 }
 
 /// Stage 0B: Photoshop-style outer effects rendered BEHIND Halo & letters (`DropShadow`, `OuterGlow`).
-fn render_blend_effects_behind(
-    effects: &[SfxBlendEffect],
-    union_cov: &[f32],
-    w: usize,
-    h: usize,
-    dst: &mut [[f32; 4]],
-) {
+fn render_blend_effects_behind(effects: &[SfxBlendEffect], union_cov: &[f32], w: usize, h: usize, dst: &mut [[f32; 4]]) {
     for fx in effects.iter().rev() {
         if !fx.enabled() {
             continue;
@@ -4867,11 +4758,7 @@ fn render_blend_effects_behind(
                 if *opacity <= 1e-4 || (*spread_px <= 0.05 && *blur_px <= 0.05) {
                     continue;
                 }
-                let expanded = if *spread_px > 0.05 {
-                    dilate_coverage_approx(union_cov, w, h, *spread_px)
-                } else {
-                    union_cov.to_vec()
-                };
+                let expanded = if *spread_px > 0.05 { dilate_coverage_approx(union_cov, w, h, *spread_px) } else { union_cov.to_vec() };
                 let gcov = if *blur_px > 0.1 { blur_coverage(&expanded, w, h, *blur_px) } else { expanded };
                 composite_solid_blend(dst, &gcov, color_rgba(*color), *opacity, *blend);
             }
@@ -4881,12 +4768,7 @@ fn render_blend_effects_behind(
 }
 
 /// Stage 1B: Outside Strokes from `SfxBlending::effects` (rendered over Halo, just outside letters).
-fn render_blend_outside_strokes(
-    effects: &[SfxBlendEffect],
-    union_cov: &[f32],
-    ctx: &FillPassCtx<'_>,
-    dst: &mut [[f32; 4]],
-) -> f64 {
+fn render_blend_outside_strokes(effects: &[SfxBlendEffect], union_cov: &[f32], ctx: &FillPassCtx<'_>, dst: &mut [[f32; 4]]) -> f64 {
     let w = ctx.bounds.width() as usize;
     let h = ctx.bounds.height() as usize;
     let mut ms = 0.0_f64;
@@ -4897,7 +4779,22 @@ fn render_blend_outside_strokes(
         {
             let dilated = dilate_coverage_approx(union_cov, w, h, *width_px);
             let ring_cov: Vec<f32> = dilated.iter().zip(union_cov.iter()).map(|(&d, &u)| (d - u).clamp(0.0, 1.0)).collect();
-            let sctx = FillPassCtx { geom: ctx.geom, base_cov: &ring_cov, bounds: ctx.bounds, is_binary: ctx.is_binary };
+            let sctx = FillPassCtx {
+                geom: ctx.geom,
+                base_cov: &ring_cov,
+                bounds: ctx.bounds,
+                is_binary: ctx.is_binary,
+                kasure_fill: false,
+                kasure_params: EdgeKasureParams {
+                    dryness_pct: 0.0,
+                    sharpness_pct: 0.0,
+                    seed: 0,
+                    zone: SfxKasureZone::WholeStroke,
+                    half_width_px: 0.0,
+                    core_protect_frac: 0.0,
+                    one_bit: false,
+                },
+            };
             ms += render_fill_channel(fill, &sctx, None, *opacity, *blend, dst);
         }
     }
@@ -4957,17 +4854,28 @@ fn render_inside_or_center_stroke(
     let w = ctx.bounds.width() as usize;
     let h = ctx.bounds.height() as usize;
     match fx {
-        SfxBlendEffect::Stroke { width_px, position: SfxStrokePosition::Inside, fill, blend, opacity, .. }
-            if *width_px > 0.05 && *opacity > 1e-4 =>
-        {
+        SfxBlendEffect::Stroke { width_px, position: SfxStrokePosition::Inside, fill, blend, opacity, .. } if *width_px > 0.05 && *opacity > 1e-4 => {
             let sdf = cached_sdf.get_or_insert_with(|| compute_mask_sdf(ctx.base_cov, w, h));
             let ring_cov: Vec<f32> = ctx.base_cov.iter().zip(sdf.iter()).map(|(&bc, &d)| ((width_px + 0.5 - d).clamp(0.0, 1.0)) * bc).collect();
-            let sctx = FillPassCtx { geom: ctx.geom, base_cov: &ring_cov, bounds: ctx.bounds, is_binary: ctx.is_binary };
+            let sctx = FillPassCtx {
+                geom: ctx.geom,
+                base_cov: &ring_cov,
+                bounds: ctx.bounds,
+                is_binary: ctx.is_binary,
+                kasure_fill: false,
+                kasure_params: EdgeKasureParams {
+                    dryness_pct: 0.0,
+                    sharpness_pct: 0.0,
+                    seed: 0,
+                    zone: SfxKasureZone::WholeStroke,
+                    half_width_px: 0.0,
+                    core_protect_frac: 0.0,
+                    one_bit: false,
+                },
+            };
             render_fill_channel(fill, &sctx, None, *opacity, *blend, dst)
         }
-        SfxBlendEffect::Stroke { width_px, position: SfxStrokePosition::Center, fill, blend, opacity, .. }
-            if *width_px > 0.05 && *opacity > 1e-4 =>
-        {
+        SfxBlendEffect::Stroke { width_px, position: SfxStrokePosition::Center, fill, blend, opacity, .. } if *width_px > 0.05 && *opacity > 1e-4 => {
             let half = (*width_px * 0.5).max(0.5);
             let dilated = dilate_coverage_approx(union_cov, w, h, half);
             let u_sdf = compute_mask_sdf(union_cov, w, h);
@@ -4976,7 +4884,22 @@ fn render_inside_or_center_stroke(
                 .zip(union_cov.iter().zip(u_sdf.iter()))
                 .map(|(&dl, (&uc, &d))| (dl - uc).clamp(0.0, 1.0).max(((half + 0.5 - d).clamp(0.0, 1.0)) * uc))
                 .collect();
-            let sctx = FillPassCtx { geom: ctx.geom, base_cov: &ring_cov, bounds: ctx.bounds, is_binary: ctx.is_binary };
+            let sctx = FillPassCtx {
+                geom: ctx.geom,
+                base_cov: &ring_cov,
+                bounds: ctx.bounds,
+                is_binary: ctx.is_binary,
+                kasure_fill: false,
+                kasure_params: EdgeKasureParams {
+                    dryness_pct: 0.0,
+                    sharpness_pct: 0.0,
+                    seed: 0,
+                    zone: SfxKasureZone::WholeStroke,
+                    half_width_px: 0.0,
+                    core_protect_frac: 0.0,
+                    one_bit: false,
+                },
+            };
             render_fill_channel(fill, &sctx, None, *opacity, *blend, dst)
         }
         _ => 0.0,
@@ -5140,9 +5063,7 @@ fn data_uses_seg_dry_brush(data: &SfxData) -> bool {
         || fill_uses_seg_dry_brush(&data.fill)
         || data.blending.secondary_fill.as_ref().is_some_and(fill_uses_seg_dry_brush)
         || data.blending.effects.iter().any(|fx| match fx {
-            SfxBlendEffect::FillOverlay { enabled: true, fill, .. } | SfxBlendEffect::Stroke { enabled: true, fill, .. } => {
-                fill_uses_seg_dry_brush(fill)
-            }
+            SfxBlendEffect::FillOverlay { enabled: true, fill, .. } | SfxBlendEffect::Stroke { enabled: true, fill, .. } => fill_uses_seg_dry_brush(fill),
             _ => false,
         })
 }
@@ -5371,15 +5292,7 @@ fn sfx_geom_sig(data: &SfxData, dpi: f32) -> u64 {
         data.leading_scale.to_bits(),
         data.vertical,
     );
-    let warp_part = (
-        data.warp_mode,
-        &data.free_transform,
-        &data.mesh,
-        &data.spline,
-        &data.per_glyph,
-        &data.liquify_strokes,
-        dpi.to_bits(),
-    );
+    let warp_part = (data.warp_mode, &data.free_transform, &data.mesh, &data.spline, &data.per_glyph, &data.liquify_strokes, dpi.to_bits());
     hash_serialize(&(text_part, warp_part))
 }
 
@@ -5439,12 +5352,7 @@ fn sfx_line_vec_sig(le: &SfxLineEffect) -> u64 {
         le.sugomi_cleft_dip_pct.to_bits(),
         le.sugomi_seed,
     );
-    let v3c_part = (
-        le.sugomi_band_scale_pct.to_bits(),
-        le.sugomi_inner_tooth_pct.to_bits(),
-        le.sugomi_spike_pitch_pct.to_bits(),
-        le.sugomi_lean_pct.to_bits(),
-    );
+    let v3c_part = (le.sugomi_band_scale_pct.to_bits(), le.sugomi_inner_tooth_pct.to_bits(), le.sugomi_spike_pitch_pct.to_bits(), le.sugomi_lean_pct.to_bits());
     let v3d_part = (
         le.heavy_stack_tail_pct.to_bits(),
         le.heavy_stack_slit_pct.to_bits(),
@@ -5456,6 +5364,7 @@ fn sfx_line_vec_sig(le: &SfxLineEffect) -> u64 {
         le.kakeami_wobble_pct.to_bits(),
         le.kakeami_edge_balance_pct.to_bits(),
     );
+    let v3e_part = (le.v3_kasure_zone, le.v3_kasure_on_fill);
     let v3b_part = (
         le.heavy_stack_mode,
         le.heavy_stack_intensity_pct.to_bits(),
@@ -5467,7 +5376,7 @@ fn sfx_line_vec_sig(le: &SfxLineEffect) -> u64 {
         le.kakeami_feather_pct.to_bits(),
         le.kakeami_seed,
     );
-    hash_serialize(&(base_part, pen_part, brush_part, shtack_part, v3_part, v3b_part, v3c_part, v3d_part))
+    hash_serialize(&(base_part, pen_part, brush_part, shtack_part, v3_part, v3b_part, v3c_part, v3d_part, v3e_part))
 }
 
 fn fill_vector_only_sig(fill: &SfxFillSource) -> u64 {
@@ -5492,11 +5401,7 @@ fn fill_vector_only_sig(fill: &SfxFillSource) -> u64 {
 }
 
 fn sfx_fill_vec_sig(data: &SfxData) -> u64 {
-    let prim_vec = if data.dry_brush.enabled && data.dry_brush.engine == SfxDryBrushEngine::Vector {
-        hash_serialize(&data.dry_brush)
-    } else {
-        0
-    };
+    let prim_vec = if data.dry_brush.enabled && data.dry_brush.engine == SfxDryBrushEngine::Vector { hash_serialize(&data.dry_brush) } else { 0 };
     let eff_sigs: Vec<(usize, u64)> = data
         .blending
         .effects
@@ -5514,12 +5419,7 @@ fn sfx_fill_vec_sig(data: &SfxData) -> u64 {
             (s != 0).then_some((i, s))
         })
         .collect();
-    hash_serialize(&(
-        fill_vector_only_sig(&data.fill),
-        data.blending.secondary_fill.as_ref().map_or(0, fill_vector_only_sig),
-        prim_vec,
-        eff_sigs,
-    ))
+    hash_serialize(&(fill_vector_only_sig(&data.fill), data.blending.secondary_fill.as_ref().map_or(0, fill_vector_only_sig), prim_vec, eff_sigs))
 }
 
 /// Incremental multi-level vector cache for 60 FPS GPU SFX previews on 12K×17K documents.
@@ -5640,14 +5540,12 @@ pub fn render_sfx_with_options(data: &SfxData, engine: &mut TextEngine, format: 
 
     // --- Geometry (skipped on a geometry/stroke cache hit) -------------------------------
     let mut cache_hit = false;
-    let cached_geom = SFX_STAGE_CACHE.with(|cell| {
-        match cell.borrow().as_ref() {
-            Some(c) if c.key == key => {
-                cache_hit = true;
-                Some(c.full_geom.clone())
-            }
-            _ => None,
+    let cached_geom = SFX_STAGE_CACHE.with(|cell| match cell.borrow().as_ref() {
+        Some(c) if c.key == key => {
+            cache_hit = true;
+            Some(c.full_geom.clone())
         }
+        _ => None,
     });
     let (full_geom, geom_ms) = if cache_hit {
         (cached_geom.unwrap_or_else(|| build_sfx_geometry(data, engine, dpi)), 0.0)
@@ -5693,15 +5591,9 @@ pub fn render_sfx_with_options(data: &SfxData, engine: &mut TextEngine, format: 
     // --- Stylized line / Shtack polygons + rasterization (skipped on cache hit) -----------
     let strokes_start = Instant::now();
     let cached_coverages: Option<(Vec<f32>, Option<Vec<f32>>)> = SFX_STAGE_CACHE.with(|cell| {
-        cell.borrow()
-            .as_ref()
-            .filter(|c| c.key == key && c.proxy_scale == proxy_scale && c.cache_bounds == cache_bounds)
-            .map(|c| {
-                (
-                    embed_coverage(&c.raw_base_cov, c.cache_bounds, bounds),
-                    c.line_or_shtack_cov.as_ref().map(|v| embed_coverage(v, c.cache_bounds, bounds)),
-                )
-            })
+        cell.borrow().as_ref().filter(|c| c.key == key && c.proxy_scale == proxy_scale && c.cache_bounds == cache_bounds).map(|c| {
+            (embed_coverage(&c.raw_base_cov, c.cache_bounds, bounds), c.line_or_shtack_cov.as_ref().map(|v| embed_coverage(v, c.cache_bounds, bounds)))
+        })
     });
     let cached_coverages_hit = cached_coverages.is_some();
     let (raw_base_cov, line_cov) = match cached_coverages {
@@ -5720,17 +5612,10 @@ pub fn render_sfx_with_options(data: &SfxData, engine: &mut TextEngine, format: 
             SFX_STAGE_CACHE.with(|cell| {
                 *cell.borrow_mut() = Some(entry);
             });
-            (
-                embed_coverage(&raw, cache_bounds, bounds),
-                line.as_ref().map(|v| embed_coverage(v, cache_bounds, bounds)),
-            )
+            (embed_coverage(&raw, cache_bounds, bounds), line.as_ref().map(|v| embed_coverage(v, cache_bounds, bounds)))
         }
     };
-    let strokes_ms = if cached_coverages_hit {
-        0.0
-    } else {
-        strokes_start.elapsed().as_secs_f64() * 1000.0
-    };
+    let strokes_ms = if cached_coverages_hit { 0.0 } else { strokes_start.elapsed().as_secs_f64() * 1000.0 };
 
     let mut face_cov = raw_base_cov;
     if le.style == SfxLineStyle::OneBit {
@@ -5751,7 +5636,14 @@ pub fn render_sfx_with_options(data: &SfxData, engine: &mut TextEngine, format: 
     render_stroke_passes(data, &geom, bounds, &mut under_rgba);
 
     // Stage 1 (Pass 1 — Outer Blending FX + Halo / Ореол + Outside Strokes)
-    let stage1_ctx = FillPassCtx { geom: &geom, base_cov: &face_cov, bounds, is_binary: le.style == SfxLineStyle::OneBit };
+    let stage1_ctx = FillPassCtx {
+        geom: &geom,
+        base_cov: &face_cov,
+        bounds,
+        is_binary: le.style == SfxLineStyle::OneBit,
+        kasure_fill: false,
+        kasure_params: default_kasure_params(le),
+    };
     let OuterFxResult { primary_shtack_cov, union_cov, halo_ms, extra_dry_ms } =
         render_outer_fx_and_halo(data, &stage1_ctx, line_cov.as_deref(), hollow_interior, &mut under_rgba);
     dry_ms += extra_dry_ms;
@@ -5778,9 +5670,7 @@ pub fn render_sfx_with_options(data: &SfxData, engine: &mut TextEngine, format: 
                 *o = [1.0, 1.0, 1.0, ca];
             }
         }
-        if !hollow_interior
-            && let Some(lc) = &line_cov
-        {
+        if !hollow_interior && let Some(lc) = &line_cov {
             composite_solid_blend(&mut under_rgba, lc, color_rgba(le.line_color), blending.line_opacity, blending.line_blend);
         }
         let under = finish_sfx_surface(&under_rgba, bounds, full_bounds, proxy_scale, format);
@@ -5792,7 +5682,14 @@ pub fn render_sfx_with_options(data: &SfxData, engine: &mut TextEngine, format: 
         {
             composite_solid_blend(&mut under_rgba, lc, color_rgba(le.line_color), blending.line_opacity, blending.line_blend);
         }
-        let ctx = FillPassCtx { geom: &geom, base_cov: &face_cov, bounds, is_binary: le.style == SfxLineStyle::OneBit };
+        let ctx = FillPassCtx {
+            geom: &geom,
+            base_cov: &face_cov,
+            bounds,
+            is_binary: le.style == SfxLineStyle::OneBit,
+            kasure_fill: le.v3_kasure_on_fill,
+            kasure_params: default_kasure_params(le),
+        };
         if let (Some(sc), SfxFillSource::ShtackHatch { spec }) = (&primary_shtack_cov, &data.fill) {
             if blending.fill_opacity > 1e-4 {
                 composite_solid_blend(&mut under_rgba, sc, color_rgba(spec.color), blending.fill_opacity, blending.fill_blend);
@@ -5829,14 +5726,7 @@ pub fn render_sfx_with_options(data: &SfxData, engine: &mut TextEngine, format: 
 
     #[cfg(test)]
     LAST_SFX_TIMINGS.with(|t| {
-        *t.borrow_mut() = SfxStageTimings {
-            cache_hit,
-            geom_ms,
-            strokes_ms,
-            dry_ms,
-            halo_ms,
-            total_ms: total_start.elapsed().as_secs_f64() * 1000.0,
-        };
+        *t.borrow_mut() = SfxStageTimings { cache_hit, geom_ms, strokes_ms, dry_ms, halo_ms, total_ms: total_start.elapsed().as_secs_f64() * 1000.0 };
     });
 
     log::info!(
@@ -5863,16 +5753,12 @@ mod tests {
     use photocraft_doc::sfx::SfxDistress;
     use photocraft_tone::{PatternType, ScreentoneSpec};
 
+    use crate::sfx_geom::PreparedGlyph;
+
     // --- ТЗ-1 Задача 1: `SfxVectorCache::get_or_update` must rebuild ALL v3/v4 line geometry ---
 
     fn cache_test_data(style: SfxLineStyle) -> SfxData {
-        let mut data = SfxData {
-            text: "BAM".to_owned(),
-            size_pt: 200.0,
-            origin: [40.0, 40.0],
-            fill: SfxFillSource::None,
-            ..SfxData::default()
-        };
+        let mut data = SfxData { text: "BAM".to_owned(), size_pt: 200.0, origin: [40.0, 40.0], fill: SfxFillSource::None, ..SfxData::default() };
         data.line_effect.style = style;
         data.line_effect.halo_width_px = 0.0;
         data
@@ -5926,10 +5812,7 @@ mod tests {
         let sc2 = cache.get_or_update(&data, &mut engine, 72.0).clone();
         assert!(!sc2.line_polygons.is_empty(), "band must survive a line_width_px drag");
         assert!(!sc2.shibufude_splatter_polygons.is_empty(), "splatter must survive a line_width_px drag");
-        assert!(
-            (scene_checksum(&sc2) - scene_checksum(&sc1)).abs() > 1e-6,
-            "a thicker band must change the geometry"
-        );
+        assert!((scene_checksum(&sc2) - scene_checksum(&sc1)).abs() > 1e-6, "a thicker band must change the geometry");
     }
 
     #[test]
@@ -5950,10 +5833,7 @@ mod tests {
         assert!(!sc1.line_polygons.is_empty(), "spiky ring must be rebuilt incrementally");
         assert!((scene_checksum(&sc1) - sum0).abs() > 1e-6, "lean/spike-amp drag must change the spiky geometry");
         assert!(!sc1.sugomi_inner_teeth_polygons.is_empty(), "hollow inner teeth must be extracted");
-        assert!(
-            (sc1.sugomi_band_w_px - sc0.sugomi_band_w_px).abs() < 1e-4,
-            "band width only depends on band_scale/stroke width, not on lean/spike-amp"
-        );
+        assert!((sc1.sugomi_band_w_px - sc0.sugomi_band_w_px).abs() < 1e-4, "band width only depends on band_scale/stroke width, not on lean/spike-amp");
     }
 
     #[test]
@@ -5984,10 +5864,7 @@ mod tests {
         data.line_effect.heavy_stack_intensity_pct = (data.line_effect.heavy_stack_intensity_pct + 25.0).min(100.0);
         let sc2 = cache.get_or_update(&data, &mut engine, 72.0).clone();
         assert!(!sc2.v3_body_ribbons.is_empty(), "body ribbons must survive the intensity drag");
-        assert!(
-            (scene_checksum(&sc2) - scene_checksum(&sc1)).abs() > 1e-6,
-            "intensity drag must change the geometry"
-        );
+        assert!((scene_checksum(&sc2) - scene_checksum(&sc1)).abs() > 1e-6, "intensity drag must change the geometry");
     }
 
     #[test]
@@ -6061,20 +5938,12 @@ mod tests {
     #[test]
     fn render_sfx_beyond_16mp_upsamples_from_proxy_and_keeps_ink() {
         let mut engine = TextEngine::new();
-        let data = SfxData {
-            text: "BOOM!".to_owned(),
-            size_pt: 6_000.0,
-            origin: [120.0, 120.0],
-            ..SfxData::default()
-        };
+        let data = SfxData { text: "BOOM!".to_owned(), size_pt: 6_000.0, origin: [120.0, 120.0], ..SfxData::default() };
         let out = render_sfx(&data, &mut engine, PixelFormat::RGBA8, 72.0);
         let bounds = out.bounds();
         assert!(!bounds.is_empty(), "a large SFX layer must never vanish");
         assert!(bounds.width() as usize * bounds.height() as usize > MAX_RENDER_PIXELS, "bbox must exceed 16 MP");
-        assert!(
-            bounds.width() > MAX_RENDER_EXTENT as u32 || bounds.height() > MAX_RENDER_EXTENT as u32,
-            "bbox must exceed 8192 px on at least one axis"
-        );
+        assert!(bounds.width() > MAX_RENDER_EXTENT as u32 || bounds.height() > MAX_RENDER_EXTENT as u32, "bbox must exceed 8192 px on at least one axis");
         let SfxRenderOutput::Single { surface, .. } = out else {
             panic!("default SFX has no negative-invert pass");
         };
@@ -6233,10 +6102,7 @@ mod tests {
         let (sai, sai_bounds, wb, _) = render_shtack_bam(SfxShtackVariant::SaiPenSketch, 0.0, 26.0);
         let ink = sai.content_bounds();
         assert!(!ink.is_empty(), "SAI pen produced no ink");
-        let overshot = ink.x0 < wb[0] as i32 - 2
-            || ink.y0 < wb[1] as i32 - 2
-            || ink.x1 > wb[2] as i32 + 2
-            || ink.y1 > wb[3] as i32 + 2;
+        let overshot = ink.x0 < wb[0] as i32 - 2 || ink.y0 < wb[1] as i32 - 2 || ink.x1 > wb[2] as i32 + 2 || ink.y1 > wb[3] as i32 + 2;
         assert!(overshot, "SAI pen needles must extend past the raw glyph bounds");
 
         let (sai_dark, _, _) = shtack_ink_stats(&sai, sai_bounds);
@@ -6360,10 +6226,7 @@ mod tests {
         let (_, hollow_visible, hf) = shtack_ink_stats(&hollow, hb);
         let (_, filled_visible, ff) = shtack_ink_stats(&filled, fb);
         assert!(hf && ff, "coverage must stay finite in both fill modes");
-        assert!(
-            filled_visible > hollow_visible,
-            "filled interior must cover more pixels ({filled_visible}) than hollow sketch ({hollow_visible})"
-        );
+        assert!(filled_visible > hollow_visible, "filled interior must cover more pixels ({filled_visible}) than hollow sketch ({hollow_visible})");
     }
 
     /// Prints exact stage timings with `--nocapture` and checks the cache / preview / no-halo paths.
@@ -6371,12 +6234,7 @@ mod tests {
     fn shtack_render_stage_benchmarks() {
         let dpi = 72.0_f32;
         let mut engine = TextEngine::new();
-        let mut data = SfxData {
-            text: "BAM!".to_owned(),
-            size_pt: 220.0,
-            origin: [60.0, 60.0],
-            ..SfxData::default()
-        };
+        let mut data = SfxData { text: "BAM!".to_owned(), size_pt: 220.0, origin: [60.0, 60.0], ..SfxData::default() };
         data.line_effect.style = SfxLineStyle::Shtack;
         data.line_effect.shtack_bristles = 5;
         data.line_effect.shtack_overshoot_px = 20.0;
@@ -6481,13 +6339,7 @@ mod tests {
         let mut engine = TextEngine::new();
         let mut counts = Vec::new();
         for pct in [0.5_f32, 1.5_f32] {
-            let mut data = SfxData {
-                text: "!".to_owned(),
-                size_pt: 220.0,
-                origin: [60.0, 60.0],
-                fill: SfxFillSource::None,
-                ..SfxData::default()
-            };
+            let mut data = SfxData { text: "!".to_owned(), size_pt: 220.0, origin: [60.0, 60.0], fill: SfxFillSource::None, ..SfxData::default() };
             data.line_effect.style = SfxLineStyle::Shtack;
             data.line_effect.halo_width_px = 0.0;
             data.line_effect.shtack_dryness_pct = 0.0;
@@ -6530,12 +6382,7 @@ mod tests {
         for variant in [SfxShtackVariant::SaiPenSketch, SfxShtackVariant::DryPencil] {
             let mut engine = TextEngine::new();
             // 1. Filled interior: center of the `!` dot must be solid dark with zero winding hole.
-            let mut data = SfxData {
-                text: "!".to_owned(),
-                size_pt: 220.0,
-                origin: [60.0, 60.0],
-                ..SfxData::default()
-            };
+            let mut data = SfxData { text: "!".to_owned(), size_pt: 220.0, origin: [60.0, 60.0], ..SfxData::default() };
             data.line_effect.style = SfxLineStyle::Shtack;
             data.line_effect.shtack_variant = variant;
             data.line_effect.halo_width_px = 8.0;
@@ -6566,11 +6413,7 @@ mod tests {
             let SfxRenderOutput::Single { surface: surf_h, .. } = out_h else {
                 panic!("expected Single output for hollow {variant:?}");
             };
-            assert!(
-                surf_h.sample_channel(cx, cy, 3) < 0.25,
-                "{variant:?}: hollow dot center should stay open, got alpha={}",
-                surf_h.sample_channel(cx, cy, 3)
-            );
+            assert!(surf_h.sample_channel(cx, cy, 3) < 0.25, "{variant:?}: hollow dot center should stay open, got alpha={}", surf_h.sample_channel(cx, cy, 3));
         }
     }
 
@@ -6578,13 +6421,7 @@ mod tests {
     #[test]
     fn shtack_overshoot_mode_outer_only_keeps_interior_clean() {
         let mut engine = TextEngine::new();
-        let mut outer = SfxData {
-            text: "BAM!".to_owned(),
-            size_pt: 220.0,
-            origin: [60.0, 60.0],
-            fill: SfxFillSource::None,
-            ..SfxData::default()
-        };
+        let mut outer = SfxData { text: "BAM!".to_owned(), size_pt: 220.0, origin: [60.0, 60.0], fill: SfxFillSource::None, ..SfxData::default() };
         outer.line_effect.style = SfxLineStyle::Shtack;
         outer.line_effect.halo_width_px = 0.0;
         outer.line_effect.shtack_dryness_pct = 0.0;
@@ -6606,10 +6443,7 @@ mod tests {
         let (dark_outer, _, fin_o) = shtack_ink_stats(&s_outer, b_outer);
         let (dark_all, _, fin_a) = shtack_ink_stats(&s_all, b_all);
         assert!(fin_o && fin_a && dark_outer > 0);
-        assert!(
-            dark_outer < dark_all,
-            "OuterOnly must omit interior counter/concave needles: outer={dark_outer} vs all={dark_all}"
-        );
+        assert!(dark_outer < dark_all, "OuterOnly must omit interior counter/concave needles: outer={dark_outer} vs all={dark_all}");
     }
 
     /// Dry Brush Seg keeps smooth `O` as a single continuous closed contour while splitting multi-stem
@@ -6618,12 +6452,7 @@ mod tests {
     fn dry_seg_junction_cover_targets_b_and_leaves_o_untouched() {
         let mut engine = TextEngine::new();
         for (txt, expect_multi_walls) in [("B", true), ("O", false)] {
-            let mut data = SfxData {
-                text: txt.to_owned(),
-                size_pt: 240.0,
-                origin: [40.0, 40.0],
-                ..SfxData::default()
-            };
+            let mut data = SfxData { text: txt.to_owned(), size_pt: 240.0, origin: [40.0, 40.0], ..SfxData::default() };
             data.line_effect.halo_width_px = 0.0;
             let geom = build_sfx_geometry(&data, &mut engine, 72.0);
             let contours = build_seg_contours(&geom);
@@ -6635,12 +6464,7 @@ mod tests {
                     geom.polylines.len()
                 );
             } else {
-                assert_eq!(
-                    contours.len(),
-                    geom.polylines.len(),
-                    "smooth glyph '{txt}' should preserve 1 continuous contour per ring, got {}",
-                    contours.len()
-                );
+                assert_eq!(contours.len(), geom.polylines.len(), "smooth glyph '{txt}' should preserve 1 continuous contour per ring, got {}", contours.len());
             }
         }
     }
@@ -6668,8 +6492,8 @@ mod tests {
             let a = std::f64::consts::TAU * i as f64 / n as f64;
             let px = ccx + radius * a.cos();
             let py = ccy + radius * a.sin();
-            let (_, _, _, _, s, d2) = closest_on_seg_contour(&contours[0], px, py, f64::INFINITY)
-                .unwrap_or((f64::NAN, f64::NAN, f64::NAN, f64::NAN, f64::NAN, f64::NAN));
+            let (_, _, _, _, s, d2) =
+                closest_on_seg_contour(&contours[0], px, py, f64::INFINITY).unwrap_or((f64::NAN, f64::NAN, f64::NAN, f64::NAN, f64::NAN, f64::NAN));
             assert!(s.is_finite() && d2.is_finite(), "non-finite curvilinear sample at {i}");
             assert!(d2.sqrt() < 0.01, "a probe on the contour must map to ~0 distance");
             if let Some(prev) = last_s {
@@ -6683,12 +6507,7 @@ mod tests {
 
         // Full-render smoke: Dry: Seg on a round glyph stays finite and keeps ink.
         let mut engine = TextEngine::new();
-        let mut data = SfxData {
-            text: "O".to_owned(),
-            size_pt: 180.0,
-            origin: [60.0, 60.0],
-            ..SfxData::default()
-        };
+        let mut data = SfxData { text: "O".to_owned(), size_pt: 180.0, origin: [60.0, 60.0], ..SfxData::default() };
         data.line_effect.halo_width_px = 0.0;
         data.dry_brush.enabled = true;
         data.dry_brush.engine = SfxDryBrushEngine::SdfSeg;
@@ -6707,13 +6526,7 @@ mod tests {
     #[test]
     fn sharpness_100_punches_exact_zero_gaps() {
         let mut engine = TextEngine::new();
-        let mut data = SfxData {
-            text: "BAM!".to_owned(),
-            size_pt: 180.0,
-            origin: [60.0, 60.0],
-            fill: SfxFillSource::None,
-            ..SfxData::default()
-        };
+        let mut data = SfxData { text: "BAM!".to_owned(), size_pt: 180.0, origin: [60.0, 60.0], fill: SfxFillSource::None, ..SfxData::default() };
         data.line_effect.style = SfxLineStyle::Shtack;
         data.line_effect.shtack_variant = SfxShtackVariant::DryPencil;
         data.line_effect.halo_width_px = 0.0;
@@ -7122,13 +6935,7 @@ mod tests {
 
         let mut steered = base.clone();
         if let SfxFillSource::ShtackHatch { spec: sp } = &mut steered.fill {
-            sp.set_flow_override_vector(
-                top_left.glyph_index,
-                top_left.uv,
-                [top_left.base_dir[0] as f32, top_left.base_dir[1] as f32],
-                45.0,
-                2.4,
-            );
+            sp.set_flow_override_vector(top_left.glyph_index, top_left.uv, [top_left.base_dir[0] as f32, top_left.base_dir[1] as f32], 45.0, 2.4);
         }
         let SfxRenderOutput::Single { surface: s_steered, bounds: b_steered, .. } = render_sfx(&steered, &mut engine, PixelFormat::RGBA8, 72.0) else {
             panic!("expected Single");
@@ -7146,10 +6953,7 @@ mod tests {
             }
             n
         };
-        assert!(
-            far_left_ink(&s_steered, b_steered) > far_left_ink(&s_base, b_base),
-            "steered 2.4x needle must push ink much farther left than baseline"
-        );
+        assert!(far_left_ink(&s_steered, b_steered) > far_left_ink(&s_base, b_base), "steered 2.4x needle must push ink much farther left than baseline");
     }
 
     /// Photoshop-style Manga Blending FX (`Bevel`, `Stroke`, `InnerShadow`, `FillOverlay(DryBrush)`,
@@ -7195,10 +6999,7 @@ mod tests {
             SfxBlendEffect::FillOverlay {
                 enabled: true,
                 is_pattern: true,
-                fill: SfxFillSource::DryBrush {
-                    color: Color::BLACK,
-                    spec: SfxDryBrushSpec { enabled: true, dryness_pct: 45.0, ..SfxDryBrushSpec::default() },
-                },
+                fill: SfxFillSource::DryBrush { color: Color::BLACK, spec: SfxDryBrushSpec { enabled: true, dryness_pct: 45.0, ..SfxDryBrushSpec::default() } },
                 blend: SfxChannelBlend::Multiply,
                 opacity: 0.7,
             },
@@ -7264,10 +7065,7 @@ mod tests {
                 text: text.to_owned(),
                 size_pt: 200.0,
                 origin: [40.0, 40.0],
-                fill: SfxFillSource::DryBrush {
-                    color: Color::BLACK,
-                    spec: SfxDryBrushSpec::for_engine(SfxDryBrushEngine::SdfSeg),
-                },
+                fill: SfxFillSource::DryBrush { color: Color::BLACK, spec: SfxDryBrushSpec::for_engine(SfxDryBrushEngine::SdfSeg) },
                 ..SfxData::default()
             };
             data.line_effect.style = SfxLineStyle::Clean;
@@ -7317,13 +7115,7 @@ mod tests {
     #[test]
     fn one_bit_line_with_paper_grain_remains_strictly_binary() {
         let mut engine = TextEngine::new();
-        let mut d = SfxData {
-            text: "B".to_owned(),
-            size_pt: 180.0,
-            origin: [40.0, 40.0],
-            fill: SfxFillSource::None,
-            ..SfxData::default()
-        };
+        let mut d = SfxData { text: "B".to_owned(), size_pt: 180.0, origin: [40.0, 40.0], fill: SfxFillSource::None, ..SfxData::default() };
         d.line_effect.style = SfxLineStyle::OneBit;
         d.line_effect.line_width_px = 14.0;
         d.line_effect.line_grain_pct = 60.0;
@@ -7354,13 +7146,7 @@ mod tests {
     fn rebuilt_gpen_brush_shtack_spikes_and_vector_dry_brush_render_cleanly() {
         let mut engine = TextEngine::new();
         for style in [SfxLineStyle::GPenNib, SfxLineStyle::BrushStroke, SfxLineStyle::Shtack, SfxLineStyle::Spikes] {
-            let mut d = SfxData {
-                text: "BAM!".to_owned(),
-                size_pt: 180.0,
-                origin: [40.0, 40.0],
-                fill: SfxFillSource::None,
-                ..SfxData::default()
-            };
+            let mut d = SfxData { text: "BAM!".to_owned(), size_pt: 180.0, origin: [40.0, 40.0], fill: SfxFillSource::None, ..SfxData::default() };
             d.line_effect.style = style;
             d.line_effect.line_width_px = 14.0;
             d.line_effect.line_grain_pct = 25.0;
@@ -7382,10 +7168,7 @@ mod tests {
             origin: [40.0, 40.0],
             fill: SfxFillSource::DryBrush {
                 color: Color::BLACK,
-                spec: SfxDryBrushSpec {
-                    dryness_pct: 85.0,
-                    ..SfxDryBrushSpec::for_engine(SfxDryBrushEngine::Vector)
-                },
+                spec: SfxDryBrushSpec { dryness_pct: 85.0, ..SfxDryBrushSpec::for_engine(SfxDryBrushEngine::Vector) },
             },
             ..SfxData::default()
         };
@@ -7409,13 +7192,7 @@ mod tests {
     #[test]
     fn compute_render_bounds_contains_fence_slats_at_45deg() {
         use crate::sfx_heavy_stack::build_heavy_stack_v3_vector;
-        let mut data = SfxData {
-            text: "I".to_owned(),
-            size_pt: 200.0,
-            origin: [40.0, 40.0],
-            fill: SfxFillSource::None,
-            ..SfxData::default()
-        };
+        let mut data = SfxData { text: "I".to_owned(), size_pt: 200.0, origin: [40.0, 40.0], fill: SfxFillSource::None, ..SfxData::default() };
         data.line_effect.style = SfxLineStyle::HeavyStackV3;
         data.line_effect.heavy_stack_mode = SfxHeavyStackMode::FgsfdsFence;
         data.line_effect.heavy_stack_fence_angle_deg = 45.0;
@@ -7447,13 +7224,7 @@ mod tests {
     #[test]
     fn compute_render_bounds_contains_fude_tail_ribbons_at_200pct() {
         use crate::sfx_heavy_stack::build_heavy_stack_v3_vector;
-        let mut data = SfxData {
-            text: "!".to_owned(),
-            size_pt: 220.0,
-            origin: [60.0, 60.0],
-            fill: SfxFillSource::None,
-            ..SfxData::default()
-        };
+        let mut data = SfxData { text: "!".to_owned(), size_pt: 220.0, origin: [60.0, 60.0], fill: SfxFillSource::None, ..SfxData::default() };
         data.line_effect.style = SfxLineStyle::HeavyStackV3;
         data.line_effect.heavy_stack_mode = SfxHeavyStackMode::Fude;
         data.line_effect.heavy_stack_tail_pct = 200.0;
@@ -7478,6 +7249,158 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn shtack_short_segment_has_smooth_straight_end() {
+        // A short horizontal top bar (`seg_len << gh`) must keep its end caps smooth: the new
+        // `short_damp` shrinks needle, splay and bow so the thin end doesn't explode into long
+        // crossed whiskers. We check no polygon vertex of the shortest stroke projects far past
+        // its own chord.
+        let strokes = vec![ShtackStroke { pts: vec![(0.0, 0.0), (7.0, 0.0), (14.0, 0.0)], ext_start: true, ext_end: true }];
+        let le = SfxLineEffect {
+            style: SfxLineStyle::Shtack,
+            shtack_variant: SfxShtackVariant::SaiPenSketch,
+            shtack_overshoot_mode: SfxShtackOvershootMode::All,
+            shtack_overshoot_px: 40.0,
+            shtack_thickness_px: 2.0,
+            shtack_split_pct: 90.0,
+            shtack_bristles: 6,
+            shtack_seed: 7,
+            ..SfxLineEffect::default()
+        };
+        let gh = 110.0_f64;
+        let polys = build_shtack_stroke_polygons(&strokes, &le, gh);
+        assert!(!polys.is_empty(), "short stroke must still produce geometry");
+        // Baseline chord runs x=0..14; with damping the end whiskers may extend only a bit
+        // (max_needle ~ 6px after short_damp, plus splay/bow damped to near zero).
+        for poly in &polys {
+            for &(x, y) in poly {
+                assert!(x > -9.0 && x < 23.0 && y > -8.0 && y < 8.0, "short-stroke whisker exploded past the chord: ({x:.1}, {y:.1})");
+            }
+        }
+    }
+
+    #[test]
+    fn brush_stroke_dry_valleys_desync_across_walls() {
+        // On a tall straight `!` stem the dry-skip envelope is phase-modulated by 2D noise on
+        // the unit circle, so dry valleys on the left wall do not align with those on the right
+        // wall (old code was mirror-symmetric). We render the brush outline of a tall rectangle
+        // and compare the coverage gaps column-by-column.
+        use photocraft_vector::Polyline;
+
+        let ring = vec![(20.0, 0.0), (36.0, 0.0), (36.0, 200.0), (20.0, 200.0)];
+        let mut geom = PreparedSfx::default();
+        geom.rest_box = [20.0, 0.0, 36.0, 200.0];
+        geom.warped_box = [20.0, 0.0, 36.0, 200.0];
+        geom.world_corners = [[20.0, 0.0], [36.0, 0.0], [36.0, 200.0], [20.0, 200.0]];
+        geom.glyphs = vec![PreparedGlyph {
+            glyph_index: 0,
+            rest_bounds: [20.0, 0.0, 36.0, 200.0],
+            rest_center: [28.0, 100.0],
+            warped_bounds: [20.0, 0.0, 36.0, 200.0],
+            warped_center: [28.0, 100.0],
+            arc_angle_rad: 0.0,
+            quad_doc: [[20.0, 0.0], [36.0, 0.0], [36.0, 200.0], [20.0, 200.0]],
+            polylines: vec![Polyline { pts: ring, knot: vec![true; 4], closed: true }],
+        }];
+        geom.polylines = geom.glyphs[0].polylines.clone();
+
+        for seed in [1u32, 5, 9] {
+            let le = SfxLineEffect {
+                style: SfxLineStyle::BrushStroke,
+                line_width_px: 10.0,
+                ink_brush_dropout_pct: 80.0,
+                ink_brush_roughness_pct: 60.0,
+                ink_brush_pressure_pct: 70.0,
+                ink_brush_seed: seed,
+                ..SfxLineEffect::default()
+            };
+            let polys = build_brush_stroke_polygons(&geom, &le);
+            let bounds = Rect::from_xywh(0, 0, 60, 220);
+            let cov = rasterize_polygon_list(&polys, bounds);
+            // Count (y, column) dry dips on each wall: left wall around x=22..24, right around x=34..36.
+            let dry_dips = |x0: usize, x1: usize| -> usize {
+                let mut dips = 0;
+                for y in 20..200 {
+                    let mut mid: f32 = 0.0;
+                    for x in x0..x1 {
+                        mid = mid.max(cov[y * 60 + x]);
+                    }
+                    if mid < 0.35 {
+                        dips += 1;
+                    }
+                }
+                dips
+            };
+            let left = dry_dips(20, 24);
+            let right = dry_dips(34, 38);
+            assert!(
+                (left as i64 - right as i64).abs() >= 2 || (left == 0 && right == 0),
+                "dry valleys must desync across walls (seed {seed}: left={left}, right={right})"
+            );
+        }
+    }
+
+    #[test]
+    fn brush_stroke_250px_overshoot_bend_is_bounded() {
+        // At 250px overshoot the lateral bend must be capped by the stroke width
+        // (`min(tail*0.06, base_w*1.4)`), so no wide curved "fangs" sweep sideways. We measure
+        // the Hausdorff distance of every emitted vertex to the ORIGINAL contour — on a straight
+        // vertical stem, a pure along-axis tail adds little lateral reach; a side-sweeping fang
+        // would add tail_len*0.16 ≈ 40px of lateral reach.
+        use photocraft_vector::Polyline;
+
+        let ring = vec![(20.0, 0.0), (36.0, 0.0), (36.0, 200.0), (20.0, 200.0)];
+        let mut geom = PreparedSfx::default();
+        geom.rest_box = [20.0, 0.0, 36.0, 200.0];
+        geom.warped_box = [20.0, 0.0, 36.0, 200.0];
+        geom.world_corners = [[20.0, 0.0], [36.0, 0.0], [36.0, 200.0], [20.0, 200.0]];
+        geom.glyphs = vec![PreparedGlyph {
+            glyph_index: 0,
+            rest_bounds: [20.0, 0.0, 36.0, 200.0],
+            rest_center: [28.0, 100.0],
+            warped_bounds: [20.0, 0.0, 36.0, 200.0],
+            warped_center: [28.0, 100.0],
+            arc_angle_rad: 0.0,
+            quad_doc: [[20.0, 0.0], [36.0, 0.0], [36.0, 200.0], [20.0, 200.0]],
+            polylines: vec![Polyline { pts: ring, knot: vec![true; 4], closed: true }],
+        }];
+        geom.polylines = geom.glyphs[0].polylines.clone();
+
+        for seed in [2u32, 6, 13] {
+            let le = SfxLineEffect {
+                style: SfxLineStyle::BrushStroke,
+                line_width_px: 10.0,
+                ink_brush_overshoot_px: 250.0,
+                ink_brush_overshoot_count_pct: 100.0,
+                ink_brush_overshoot_random_pct: 100.0,
+                ink_brush_seed: seed,
+                ..SfxLineEffect::default()
+            };
+            let polys = build_brush_stroke_polygons(&geom, &le);
+            // Vertical wall polygons (height > 30px) must stay narrow: their x-extent is the
+            // stroke width plus the bend cap (`min(250*0.06, 14*1.4) = 15px`), NOT an un-bounded
+            // 250*0.16 = 40px fang sweeping sideways.
+            let mut max_wall_x_extent = 0.0_f64;
+            let mut wall_count = 0usize;
+            for poly in &polys {
+                let (mut min_x, mut max_x) = (f64::INFINITY, f64::NEG_INFINITY);
+                let (mut min_y, mut max_y) = (f64::INFINITY, f64::NEG_INFINITY);
+                for &(x, y) in poly {
+                    min_x = min_x.min(x);
+                    max_x = max_x.max(x);
+                    min_y = min_y.min(y);
+                    max_y = max_y.max(y);
+                }
+                if max_y - min_y > 30.0 {
+                    wall_count += 1;
+                    max_wall_x_extent = max_wall_x_extent.max(max_x - min_x);
+                }
+            }
+            assert!(wall_count > 0, "seed {seed}: expected vertical wall polygons to measure");
+            assert!(max_wall_x_extent < 30.0, "250px overshoot bend too large (seed {seed}, vertical wall x-extent {max_wall_x_extent:.1}px)");
         }
     }
 }

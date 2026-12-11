@@ -14,8 +14,8 @@ use photocraft_geom::Rect;
 
 use crate::sfx_geom::PreparedSfx;
 use crate::sfx_v3_common::{
-    EdgeKasureParams, PolyRing, VectorGlyphSdf, apply_edge_kasure_breakup_doc, classify_glyph_contours, clean_closed_ring, exact_sdf, h1,
-    polyline_resample, rasterize_polygons_max, value_noise_2d,
+    EdgeKasureParams, PolyRing, VectorGlyphSdf, apply_edge_kasure_breakup_doc, classify_glyph_contours, clean_closed_ring, exact_sdf, h1, polyline_resample,
+    rasterize_polygons_max, value_noise_2d,
 };
 
 pub const SHIBUFUDE_MITER_LIMIT: f64 = 2.8;
@@ -39,11 +39,6 @@ pub fn shibufude_band_hw(le: &SfxLineEffect, line_w: f64) -> (f64, f64) {
 #[inline]
 pub fn effective_shibufude_miter(le: &SfxLineEffect) -> f64 {
     f64::from(le.shibufude_miter_limit).clamp(1.2, 5.0)
-}
-
-#[inline]
-pub fn shibufude_core_protect_px(le: &SfxLineEffect, base: f32) -> f32 {
-    base * (le.shibufude_core_protect_pct.clamp(0.0, 200.0) / 100.0)
 }
 
 /// Clean angular (`角`) stroke band: convex segment quads + analytical miter-clip joins (`miter_limit = 2.8`).
@@ -107,21 +102,14 @@ pub fn build_kado_base_polys(contour_groups: &[Vec<PolyRing>], vsdf: &VectorGlyp
                 if turn.abs() < 1e-4 {
                     continue;
                 }
-                let (u0, u1, d) = if turn > 0.0 {
-                    (n0, n1, hw_out)
-                } else {
-                    ((-n0.0, -n0.1), (-n1.0, -n1.1), hw_in)
-                };
+                let (u0, u1, d) = if turn > 0.0 { (n0, n1, hw_out) } else { ((-n0.0, -n0.1), (-n1.0, -n1.1), hw_in) };
                 let q0 = (p.0 + u0.0 * d, p.1 + u0.1 * d);
                 let q1 = (p.0 + u1.0 * d, p.1 + u1.1 * d);
                 let bis = (u0.0 + u1.0, u0.1 + u1.1);
                 let bl = bis.0.hypot(bis.1);
                 if !bl.is_finite() || bl < 1e-5 {
                     let cap_d = d * miter_limit.min(1.5);
-                    push_finite(
-                        &mut polys,
-                        vec![p, q0, (q0.0 + t0.0 * cap_d, q0.1 + t0.1 * cap_d), (q1.0 + t0.0 * cap_d, q1.1 + t0.1 * cap_d), q1],
-                    );
+                    push_finite(&mut polys, vec![p, q0, (q0.0 + t0.0 * cap_d, q0.1 + t0.1 * cap_d), (q1.0 + t0.0 * cap_d, q1.1 + t0.1 * cap_d), q1]);
                     continue;
                 }
                 let u_bis = (bis.0 / bl, bis.1 / bl);
@@ -146,7 +134,11 @@ pub fn build_kado_base_polys(contour_groups: &[Vec<PolyRing>], vsdf: &VectorGlyp
 
 /// Pure 2D SDF perturbation (`shibufude_v3.py:285-336`) evaluated in **document coordinates**
 /// (1:1 identical to `sfx.wgsl:fs_shibufude_perturb`).
-pub fn perturb_shibufude_sdf_doc(band_sdf: &[f32], bounds: Rect, line_w: f32, roughness_pct: f32, seed: u32) -> Vec<f32> {
+///
+/// `kado` mirrors the GPU `u0.x == 0` branch: angular Kado profiles use sharper facet/angle
+/// noise (half warp amplitude, weaker radial, zero micro-wrinkle, deeper chip/bump powers)
+/// while soft Maru keeps the legacy round profile.
+pub fn perturb_shibufude_sdf_doc(band_sdf: &[f32], bounds: Rect, line_w: f32, roughness_pct: f32, seed: u32, kado: bool) -> Vec<f32> {
     let w = bounds.width() as usize;
     let h = bounds.height() as usize;
     let rough = (roughness_pct / 100.0).clamp(0.0, 1.0);
@@ -156,8 +148,12 @@ pub fn perturb_shibufude_sdf_doc(band_sdf: &[f32], bounds: Rect, line_w: f32, ro
     let lw = line_w.max(4.0);
     let inv_w = 1.0 / lw;
     let wf = 0.32 * inv_w;
-    let warp_amp = lw * 0.45 * rough;
-    let r_amp = 0.36 + 0.64 * rough;
+    let (warp_amp, r_amp, n_fine_w, n_micro_w, chip_thr, chip_pow, bump_pow) = if kado {
+        (lw * 0.45 * rough * 0.45, (0.36 + 0.64 * rough) * 0.60, 0.07, 0.0, 0.70, 2.6, 2.4)
+    } else {
+        (lw * 0.45 * rough, 0.36 + 0.64 * rough, 1.38, 2.85, 0.65, 1.6, 1.7)
+    };
+    let chip_denom = 1.0 - chip_thr;
     let s_warp1 = seed.wrapping_mul(97).wrapping_add(11);
     let s_warp2 = seed.wrapping_mul(97).wrapping_add(29);
     let s_mul = seed.wrapping_mul(131);
@@ -181,18 +177,17 @@ pub fn perturb_shibufude_sdf_doc(band_sdf: &[f32], bounds: Rect, line_w: f32, ro
 
             let n_low = (rot_noise(xs, ys, 0.37, 0.18, 17) - 0.5) * 2.0;
             let n_mid = (rot_noise(px, py, 1.09, 0.54, 41) - 0.5) * 2.0;
-            let n_fine = (rot_noise(px, py, 1.93, 1.38, 89) - 0.5) * 2.0;
-            let n_micro = (rot_noise(xs, ys, 2.61, 2.85, 151) - 0.5) * 2.0;
+            let n_fine = (rot_noise(px, py, 1.93, n_fine_w, 89) - 0.5) * 2.0;
+            let n_micro = if n_micro_w > 0.0 { (rot_noise(xs, ys, 2.61, n_micro_w, 151) - 0.5) * 2.0 } else { 0.0 };
 
             let c1 = rot_noise(px, py, 0.73, 0.78, 211);
             let c2 = rot_noise(px, py, 2.29, 1.72, 277);
             let c_mix = c1 * 0.62 + c2 * 0.38;
-            let chip = (c_mix - 0.65).max(0.0) / 0.35;
+            let chip = (c_mix - chip_thr).max(0.0) / chip_denom;
             let bump = (0.30 - c_mix).max(0.0) / 0.30;
 
-            let disp = ((n_low * 0.26 + n_mid * 0.21 + n_fine * 0.125 + n_micro * 0.065) * lw * r_amp
-                + bump.powf(1.7) * (lw * 0.24 * rough)
-                - chip.powf(1.6) * (lw * 0.40 * rough))
+            let disp = ((n_low * 0.26 + n_mid * 0.21 + n_fine * 0.125 + n_micro * 0.065) * lw * r_amp + bump.powf(bump_pow) * (lw * 0.24 * rough)
+                - chip.powf(chip_pow) * (lw * 0.40 * rough))
                 .clamp(-lw * 0.36, lw * 0.42);
             out[row + x] = band_sdf[row + x] - disp;
         }
@@ -293,8 +288,9 @@ pub fn build_shibufude_splatter(contour_groups: &[Vec<PolyRing>], vsdf: &VectorG
             }
             let inv_curv = 1.0 / (max_curv + 1e-6);
 
-            let n_clusters = ((total / (line_w * 4.4).max(54.0) * splat_pct) as usize).max(3);
-            let min_gap = (line_w * 2.1).max(24.0);
+            let splat_spacing = (line_w * 4.4).max(54.0);
+            let n_clusters = ((total / splat_spacing * splat_pct.powf(1.25)).ceil().max(3.0)) as usize;
+            let min_gap = (line_w * 2.1).max(24.0) * (1.0 - 0.55 * splat_pct);
             let cs_seed = seed.wrapping_mul(2749).wrapping_add(ci.wrapping_mul(313));
             let mut used_arcs: Vec<f64> = Vec::new();
 
@@ -320,9 +316,7 @@ pub fn build_shibufude_splatter(contour_groups: &[Vec<PolyRing>], vsdf: &VectorG
                 };
 
                 let a_c = arc[c_idx];
-                let too_close = used_arcs
-                    .iter()
-                    .any(|&u| (((a_c - u + total * 0.5).rem_euclid(total)) - total * 0.5).abs() < min_gap);
+                let too_close = used_arcs.iter().any(|&u| (((a_c - u + total * 0.5).rem_euclid(total)) - total * 0.5).abs() < min_gap);
                 if too_close {
                     continue;
                 }
@@ -333,9 +327,9 @@ pub fn build_shibufude_splatter(contour_groups: &[Vec<PolyRing>], vsdf: &VectorG
                 let c_seed = cs_seed.wrapping_add(ku.wrapping_mul(23));
                 let is_rich = h1(c_seed.wrapping_add(4)) > 0.42;
                 let n_drops = if is_rich {
-                    5 + (9.0 * h1(c_seed.wrapping_add(2)) * splat_pct) as usize
+                    (5.0 + (9.0 * h1(c_seed.wrapping_add(2)) * splat_pct)).round() as usize
                 } else {
-                    3 + (4.5 * h1(c_seed.wrapping_add(2)) * splat_pct) as usize
+                    (3.0 + (4.5 * h1(c_seed.wrapping_add(2)) * splat_pct)).round() as usize
                 };
 
                 for j in 0..n_drops {
@@ -360,11 +354,15 @@ pub fn build_shibufude_splatter(contour_groups: &[Vec<PolyRing>], vsdf: &VectorG
                     let mut cy = py + ang.sin() * (hw_out + 1.8 + rr);
                     let want = min_glyph_clear + 1.4 + 0.52 * rad;
                     let mut gs = vsdf.signed_distance((cx, cy));
-                    if gs < want {
-                        let push = want - gs;
+                    // Up to 2 outward pushes along the contour normal before giving up on a drop;
+                    // single push frequently lands right on the band's own clearance threshold.
+                    let mut push_budget = 2usize;
+                    while gs < want && push_budget > 0 {
+                        let push = (want - gs).max(1.0);
                         cx += nx * push;
                         cy += ny * push;
                         gs = vsdf.signed_distance((cx, cy));
+                        push_budget -= 1;
                     }
                     if gs < min_glyph_clear + 0.5 * rad {
                         continue;
@@ -394,11 +392,7 @@ pub fn build_shibufude_splatter(contour_groups: &[Vec<PolyRing>], vsdf: &VectorG
 
 /// Extracts `Kado` band quads/joins (empty for `Maru`) and CPU-validated しぶき splatter polygons.
 pub fn build_shibufude_v3_vector(geom: &PreparedSfx, le: &SfxLineEffect) -> (Vec<PolyRing>, Vec<PolyRing>) {
-    let groups: Vec<Vec<PolyRing>> = geom
-        .glyphs
-        .iter()
-        .map(|g| g.polylines.iter().map(|pl| pl.pts.clone()).collect())
-        .collect();
+    let groups: Vec<Vec<PolyRing>> = geom.glyphs.iter().map(|g| g.polylines.iter().map(|pl| pl.pts.clone()).collect()).collect();
     let vsdf = VectorGlyphSdf::from_prepared(geom);
     let line_w = f64::from(effective_shibufude_line_w(le));
     let (hw_out, hw_in) = shibufude_band_hw(le, line_w);
@@ -435,7 +429,8 @@ pub fn render_shibufude_v3_cpu(geom: &PreparedSfx, face_cov: &[f32], bounds: Rec
         }
     };
 
-    let eff_sdf = perturb_shibufude_sdf_doc(&band_sdf, bounds, line_w, le.shibufude_roughness_pct, le.shibufude_seed);
+    let eff_sdf =
+        perturb_shibufude_sdf_doc(&band_sdf, bounds, line_w, le.shibufude_roughness_pct, le.shibufude_seed, le.shibufude_profile == SfxShibufudeProfile::Kado);
     let mut cov: Vec<f32> = eff_sdf.into_iter().map(|d| (0.5 - d).clamp(0.0, 1.0)).collect();
 
     if !splat_polys.is_empty() {
@@ -457,7 +452,9 @@ pub fn render_shibufude_v3_cpu(geom: &PreparedSfx, face_cov: &[f32], bounds: Rec
                     dryness_pct: grain_pct,
                     sharpness_pct: 100.0,
                     seed: le.shibufude_seed,
-                    core_protect_px: shibufude_core_protect_px(le, 1.8),
+                    zone: le.v3_kasure_zone,
+                    half_width_px: line_w * 0.5,
+                    core_protect_frac: (le.shibufude_core_protect_pct.clamp(0.0, 200.0) / 100.0),
                     one_bit: true,
                 },
             );
@@ -471,7 +468,9 @@ pub fn render_shibufude_v3_cpu(geom: &PreparedSfx, face_cov: &[f32], bounds: Rec
                     dryness_pct: dry,
                     sharpness_pct: le.shibufude_sharpness_pct,
                     seed: le.shibufude_seed,
-                    core_protect_px: shibufude_core_protect_px(le, 2.9),
+                    zone: le.v3_kasure_zone,
+                    half_width_px: line_w * 0.5,
+                    core_protect_frac: (le.shibufude_core_protect_pct.clamp(0.0, 200.0) / 100.0),
                     one_bit: false,
                 },
             );
@@ -482,7 +481,9 @@ pub fn render_shibufude_v3_cpu(geom: &PreparedSfx, face_cov: &[f32], bounds: Rec
 
 #[cfg(test)]
 mod tests {
-    use super::{SHIBUFUDE_MITER_LIMIT, build_kado_base_polys};
+    use photocraft_doc::sfx::{SfxLineEffect, SfxLineStyle};
+
+    use super::{SHIBUFUDE_MITER_LIMIT, build_kado_base_polys, build_shibufude_splatter, perturb_shibufude_sdf_doc};
     use crate::sfx_v3_common::VectorGlyphSdf;
 
     #[test]
@@ -589,11 +590,51 @@ mod tests {
 
                 let cov = render_shibufude_v3_cpu(&geom, &face, bounds, &le);
                 assert!(!cov.is_empty());
-                assert!(
-                    cov.iter().all(|c| c.is_finite() && (0.0..=1.0).contains(c)),
-                    "non-finite coverage at bias {bias} / {profile:?}"
-                );
+                assert!(cov.iter().all(|c| c.is_finite() && (0.0..=1.0).contains(c)), "non-finite coverage at bias {bias} / {profile:?}");
             }
         }
+    }
+
+    #[test]
+    fn splatter_100_drops_ge_2x_of_52() {
+        // At 100% splatter the new cluster formula `(total/spacing) * pct^1.25` with min 3
+        // clusters must produce at least 2× the droplets of the old 52%-batch. A 480px ring
+        // at line_w 14 gives ~4 clusters at 100% vs ~2 at 52%.
+        let ring: Vec<(f64, f64)> = (0..96)
+            .map(|k| {
+                let a = k as f64 / 96.0 * std::f64::consts::TAU;
+                (70.0 + 76.0 * a.cos(), 70.0 + 76.0 * a.sin())
+            })
+            .collect();
+        let groups = vec![vec![ring]];
+        let vsdf = VectorGlyphSdf::from_contour_groups(&groups);
+        let mut le = SfxLineEffect::default();
+        le.style = SfxLineStyle::ShibufudeV3;
+        le.shibufude_spread_px = 26.0;
+        le.shibufude_splat_size_pct = 110.0;
+        le.shibufude_seed = 3;
+        le.shibufude_splatter_pct = 52.0;
+        let p52 = build_shibufude_splatter(&groups, &vsdf, 14.0, &le).len();
+        le.shibufude_splatter_pct = 100.0;
+        let p100 = build_shibufude_splatter(&groups, &vsdf, 14.0, &le).len();
+        assert!(p100 >= p52 * 2, "100% splatter must emit >= 2× droplets of 52% (got {p100} vs {p52})");
+    }
+
+    #[test]
+    fn kado_perturb_differs_from_maru() {
+        use photocraft_geom::Rect;
+
+        let w = 120usize;
+        let h = 120usize;
+        let bounds = Rect::from_xywh(0, 0, w as u32, h as u32);
+        let sdf = vec![-6.0_f32; w * h];
+        let kado = perturb_shibufude_sdf_doc(&sdf, bounds, 16.0, 90.0, 7, true);
+        let maru = perturb_shibufude_sdf_doc(&sdf, bounds, 16.0, 90.0, 7, false);
+        let delta: f64 = kado.iter().zip(maru.iter()).map(|(a, b)| f64::from((a - b).abs())).sum::<f64>() / (w * h) as f64;
+        assert!(delta > 0.01, "Kado and Maru perturbations must differ (mean |delta| = {delta:.4})");
+        // The Kado perturbation is deliberately weaker (half warp/radial, no micro), so its L1
+        // deviation from the base SDF must be smaller than Maru's.
+        let l1 = |v: &[f32]| -> f64 { v.iter().map(|x| f64::from((x + 6.0).abs())).sum::<f64>() / (w * h) as f64 };
+        assert!(l1(&kado) < l1(&maru), "Kado perturbation must be weaker than Maru");
     }
 }
